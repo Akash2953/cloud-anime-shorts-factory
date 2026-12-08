@@ -513,7 +513,7 @@ def render_manga(
             music_path=None,
             total_s=timeline.total_s,
         )
-    except Exception:
+    except (ImportError, ModuleNotFoundError):
         audio_graph = ""
 
     cmd = _build_ffmpeg_cmd(
@@ -539,7 +539,8 @@ def render_manga(
 
     try:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            for beat in timeline.beats:
+            futures = []
+            for beat_index, beat in enumerate(timeline.beats):
                 duration = beat.end_s - beat.start_s
                 n_frames = math.ceil(duration * fps)
                 shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
@@ -548,11 +549,20 @@ def render_manga(
                     if beat.shot_index < len(frames)
                     else None
                 )
-                _render_beat_frames(
-                    proc, beat, n_frames, frame_path, shot,
+                fut = pool.submit(
+                    _render_beat_frames,
+                    beat, n_frames, frame_path, shot,
                     fps=fps, accent=accent, bw_screentone=bw_screentone,
-                    preview_dir=preview_dir, beat_index=timeline.beats.index(beat),
+                    preview_dir=preview_dir, beat_index=beat_index,
                 )
+                futures.append(fut)
+            # Write frames to proc.stdin in beat order on the main thread.
+            for fut in futures:
+                raw_bytes = fut.result()
+                try:
+                    proc.stdin.write(raw_bytes)
+                except (BrokenPipeError, OSError):
+                    break
     except BrokenPipeError:
         pass  # ffmpeg exited early; _encode will catch the failure.
     finally:
@@ -567,7 +577,6 @@ def render_manga(
 
 
 def _render_beat_frames(
-    proc: subprocess.Popen,
     beat,
     n_frames: int,
     frame_path: Path | None,
@@ -578,8 +587,8 @@ def _render_beat_frames(
     bw_screentone: bool,
     preview_dir: Path | None,
     beat_index: int,
-) -> None:
-    """Render all frames for one beat and write them to *proc.stdin*."""
+) -> bytes:
+    """Render all frames for one beat and return raw RGB bytes."""
     # Load or synthesize the source image.
     if frame_path and Path(frame_path).exists():
         src_img = Image.open(frame_path).convert("RGB")
@@ -591,6 +600,7 @@ def _render_beat_frames(
     is_climax = layout in ("climax_burst", "cold_open")
     push_in = (beat_index % 2 == 0)
 
+    frames_data = bytearray()
     for fi in range(n_frames):
         # Cover-crop to 1080x1920.
         frame = cover_crop(src_img, WIDTH, HEIGHT)
@@ -618,7 +628,6 @@ def _render_beat_frames(
             frame.save(Path(preview_dir) / f"beat_{beat_index:03d}.png")
 
         raw = frame.convert("RGB").tobytes()
-        try:
-            proc.stdin.write(raw)
-        except (BrokenPipeError, OSError):
-            return
+        frames_data.extend(raw)
+
+    return bytes(frames_data)
