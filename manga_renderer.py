@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import math
 import subprocess
+import threading
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Sequence
@@ -539,6 +540,10 @@ def render_manga(
 
     try:
         with ProcessPoolExecutor(max_workers=workers) as pool:
+            # Semaphore caps in-flight futures at `workers` so at most
+            # `workers` beats' worth of raw RGB bytes are held in memory
+            # at once (each beat buffer can be ~1.5 GB at 1080p/24fps).
+            sem = threading.Semaphore(workers)
             futures = []
             for beat_index, beat in enumerate(timeline.beats):
                 duration = beat.end_s - beat.start_s
@@ -549,6 +554,7 @@ def render_manga(
                     if beat.shot_index < len(frames)
                     else None
                 )
+                sem.acquire()
                 fut = pool.submit(
                     _render_beat_frames,
                     beat, n_frames, frame_path, shot,
@@ -557,8 +563,11 @@ def render_manga(
                 )
                 futures.append(fut)
             # Write frames to proc.stdin in beat order on the main thread.
+            # Release the semaphore after each beat is drained so the next
+            # submission can proceed, keeping at most `workers` buffers live.
             for fut in futures:
                 raw_bytes = fut.result()
+                sem.release()
                 try:
                     proc.stdin.write(raw_bytes)
                 except (BrokenPipeError, OSError):
