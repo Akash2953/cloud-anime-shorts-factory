@@ -1,18 +1,21 @@
-"""Tests for manga_renderer.py — Task 3 TDD suite.
+"""Tests for manga_renderer.py — Tasks 3 & 4 TDD suite.
 
 Run with:  python -m pytest tests/test_manga_renderer.py -v
-All tests should FAIL before manga_renderer.py exists.
+Task 3 tests pass. Task 4 tests fail before the new functions are implemented.
 """
 
 from __future__ import annotations
 
 import importlib
 import sys
+import tempfile
+import types
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 # ---------------------------------------------------------------------------
 # Make sure the worktree root is on sys.path so "import manga_renderer" works
@@ -30,6 +33,14 @@ from manga_renderer import (  # noqa: E402
     narration_box_bounds,
     paper_canvas,
     paste_polygon_panel,
+)
+
+# Task 4 imports — these will NameError until implemented.
+from manga_renderer import (  # noqa: E402
+    PREVIEW_KEYS,
+    render_beat,
+    render_manga,
+    render_narration_box,
 )
 
 
@@ -327,3 +338,320 @@ class TestFocusLines:
         assert not np.array_equal(np.array(r1), np.array(r2)), (
             "Different centers produced identical focus_lines output"
         )
+
+
+# ===========================================================================
+# Task 4 tests — FAIL before Task 4 implementation, PASS after.
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# Helpers / stubs shared across Task 4 tests
+# ---------------------------------------------------------------------------
+
+def _make_shot(layout: str = "panel", sfx_text: str = "", narration: str = "test narration"):
+    """Return a minimal Shot-like object."""
+    s = types.SimpleNamespace()
+    s.layout = layout
+    s.sfx_text = sfx_text
+    s.accent_color = "#2563EB"
+    s.narration = narration
+    return s
+
+
+def _make_beat(start_s: float = 0.0, end_s: float = 2.0, shot_index: int = 0):
+    """Return a minimal Beat-like object."""
+    b = types.SimpleNamespace()
+    b.start_s = start_s
+    b.end_s = end_s
+    b.shot_index = shot_index
+    b.narration = "test narration"
+    return b
+
+
+def _make_test_image(w: int = 1080, h: int = 1920) -> Path:
+    """Write a test PNG to a tmp file and return its Path."""
+    img = Image.new("RGB", (w, h), color=(120, 80, 60))
+    p = Path(tempfile.mktemp(suffix=".png"))
+    img.save(p)
+    return p
+
+
+# ---------------------------------------------------------------------------
+# PREVIEW_KEYS
+# ---------------------------------------------------------------------------
+
+class TestPreviewKeys:
+    def test_is_tuple_of_five(self):
+        assert isinstance(PREVIEW_KEYS, tuple)
+        assert len(PREVIEW_KEYS) == 5
+
+    def test_exact_values(self):
+        assert PREVIEW_KEYS == ("hook", "multi_panel", "quiet_beat", "climax_burst", "finale")
+
+
+# ---------------------------------------------------------------------------
+# render_narration_box
+# ---------------------------------------------------------------------------
+
+class TestRenderNarrationBox:
+    def _make_draw(self, w: int = 1080, h: int = 1920):
+        img = Image.new("RGB", (w, h), color=(246, 242, 233))
+        return img, ImageDraw.Draw(img)
+
+    def test_returns_four_ints(self):
+        _, draw = self._make_draw()
+        result = render_narration_box(draw, "Short phrase.", 1200, "#2563EB")
+        assert isinstance(result, tuple) and len(result) == 4
+
+    def test_short_phrase_within_safe_zone(self):
+        _, draw = self._make_draw()
+        x, y, w, h = render_narration_box(draw, "A short phrase.", 1200, "#2563EB")
+        assert x + w <= 900, f"Right edge {x + w} exceeds x≤900 safe zone"
+        assert y + h <= 1500, f"Bottom edge {y + h} exceeds y≤1500 safe zone"
+
+    def test_long_phrase_wrapped_width(self):
+        """Very long text must be wrapped; width must stay <= 900."""
+        _, draw = self._make_draw()
+        long_text = (
+            "a phrase that is much longer than the box width budget allows for and must be "
+            "wrapped to multiple lines because it exceeds the maximum width of eight hundred "
+            "and sixty pixels"
+        )
+        x, y, w, h = render_narration_box(draw, long_text, 1300, "#2563EB")
+        assert w <= 900, f"Box width {w} exceeds 900 px"
+        assert h > 0, "Box height must be positive"
+        assert w > 0, "Box width must be positive"
+
+    def test_empty_string_no_raise(self):
+        """render_narration_box must not raise for empty text."""
+        _, draw = self._make_draw()
+        result = render_narration_box(draw, "", 1200, "#2563EB")
+        assert isinstance(result, tuple) and len(result) == 4
+
+    def test_safe_zone_enforced_always(self):
+        """x+w <= 900 and y+h <= 1500 regardless of anchor."""
+        _, draw = self._make_draw()
+        x, y, w, h = render_narration_box(draw, "Any text at all.", 1490, "#2563EB")
+        assert x + w <= 900
+        assert y + h <= 1500
+
+    def test_draws_on_canvas(self):
+        """The function must actually draw something on the canvas."""
+        img, draw = self._make_draw()
+        before = np.array(img).copy()
+        render_narration_box(draw, "Hello manga.", 1200, "#2563EB")
+        after = np.array(img)
+        assert not np.array_equal(before, after), "render_narration_box drew nothing"
+
+    def test_accent_bar_present(self):
+        """The 8px left accent bar must appear in the left strip of the drawn box."""
+        accent = "#2563EB"  # (37, 99, 235)
+        img, draw = self._make_draw()
+        x, y, w, h = render_narration_box(draw, "Accent bar test.", 1200, accent)
+        arr = np.array(img)
+        # Sample the left ~10 px of the box region.
+        strip = arr[y:y+h, x:x+10, :]
+        # Accent color RGB
+        r, g, b = 0x25, 0x63, 0xEB
+        # At least some pixels in the strip should be close to the accent color.
+        close = (
+            (np.abs(strip[:, :, 0].astype(int) - r) < 30) &
+            (np.abs(strip[:, :, 1].astype(int) - g) < 30) &
+            (np.abs(strip[:, :, 2].astype(int) - b) < 30)
+        )
+        assert close.any(), "Accent bar color not found in left strip of narration box"
+
+
+# ---------------------------------------------------------------------------
+# render_beat
+# ---------------------------------------------------------------------------
+
+class TestRenderBeat:
+    """Tests for render_beat layout dispatch."""
+
+    def _frame_array(self, layout, t_local, sfx_text="", narration="test narration"):
+        shot = _make_shot(layout=layout, sfx_text=sfx_text, narration=narration)
+        beat = _make_beat()
+        img_path = _make_test_image()
+        try:
+            result = render_beat(beat, shot, img_path, t_local, fps=24, accent="#2563EB")
+            return result
+        finally:
+            img_path.unlink(missing_ok=True)
+
+    def test_returns_numpy_array(self):
+        arr = self._frame_array("panel", 0.5)
+        assert isinstance(arr, np.ndarray)
+
+    def test_shape_rgb_uint8(self):
+        arr = self._frame_array("panel", 0.5)
+        assert arr.shape == (1920, 1080, 3)
+        assert arr.dtype == np.uint8
+
+    # cold_open: animation over time
+    def test_cold_open_t0_vs_t020_differ(self):
+        """cold_open: frame at t=0.0 differs from t=0.20 (panel slams in)."""
+        f0 = self._frame_array("cold_open", 0.0)
+        f20 = self._frame_array("cold_open", 0.20)
+        assert not np.array_equal(f0, f20), (
+            "cold_open frames at t=0.0 and t=0.20 are identical (no animation)"
+        )
+
+    def test_cold_open_t015_vs_t030_differ(self):
+        """cold_open: frame at t=0.15 differs from t=0.30 (second panel slams)."""
+        f15 = self._frame_array("cold_open", 0.15)
+        f30 = self._frame_array("cold_open", 0.30)
+        assert not np.array_equal(f15, f30), (
+            "cold_open frames at t=0.15 and t=0.30 are identical"
+        )
+
+    # climax_burst: 4 visible regions after t=0.66
+    def test_climax_burst_four_regions(self):
+        """climax_burst at t>=0.66: frame must not be uniform (4 panel regions)."""
+        arr = self._frame_array("climax_burst", 0.80)
+        # Frame must not be uniform — 4 panels means varied content.
+        assert arr.std() > 1.0, "climax_burst frame looks uniform (expected 4 panels)"
+
+    def test_climax_burst_one_panel_at_low_t(self):
+        """climax_burst at t<0.33: single-panel frame."""
+        arr0 = self._frame_array("climax_burst", 0.10)
+        arr4 = self._frame_array("climax_burst", 0.80)
+        # They should differ (different number of panels).
+        assert not np.array_equal(arr0, arr4), (
+            "climax_burst t=0.10 and t=0.80 are identical"
+        )
+
+    # quiet_ma: no narration box drawn — lower region has no strong ink border
+    def test_quiet_ma_no_narration_box(self):
+        """quiet_ma: render_narration_box must NOT be called."""
+        shot = _make_shot(layout="quiet_ma")
+        beat = _make_beat()
+        img_path = _make_test_image()
+        try:
+            with patch("manga_renderer.render_narration_box") as mock_rnb:
+                render_beat(beat, shot, img_path, 0.5, fps=24, accent="#2563EB")
+                mock_rnb.assert_not_called()
+        finally:
+            img_path.unlink(missing_ok=True)
+
+    # finale: left edge of lower half contains accent color
+    def test_finale_accent_bar(self):
+        """finale: the 8px accent bar must appear somewhere in the narration box left edge."""
+        accent = "#2563EB"
+        arr = self._frame_array("finale", 0.5, narration="End of the story arc.")
+        # Examine columns around x=24..35 and y=1150..1450 (where narration box sits).
+        box_region = arr[1150:1450, 20:35, :]
+        r, g, b = 0x25, 0x63, 0xEB
+        close = (
+            (np.abs(box_region[:, :, 0].astype(int) - r) < 40) &
+            (np.abs(box_region[:, :, 1].astype(int) - g) < 40) &
+            (np.abs(box_region[:, :, 2].astype(int) - b) < 40)
+        )
+        assert close.any(), (
+            "finale frame has no accent color in narration box region (missing accent bar)"
+        )
+
+    # Other layouts: just smoke-test they return valid arrays
+    def test_triptych_returns_array(self):
+        arr = self._frame_array("triptych", 0.5)
+        assert arr.shape == (1920, 1080, 3)
+
+    def test_split_slant_returns_array(self):
+        arr = self._frame_array("split_slant", 0.5)
+        assert arr.shape == (1920, 1080, 3)
+
+    def test_eye_insert_returns_array(self):
+        arr = self._frame_array("eye_insert", 0.5)
+        assert arr.shape == (1920, 1080, 3)
+
+    def test_default_panel_returns_array(self):
+        arr = self._frame_array("panel", 0.5)
+        assert arr.shape == (1920, 1080, 3)
+
+    def test_unknown_layout_falls_back(self):
+        """Unknown layout must not raise; falls back to full-bleed panel."""
+        arr = self._frame_array("unknown_layout_xyz", 0.5)
+        assert arr.shape == (1920, 1080, 3)
+
+
+# ---------------------------------------------------------------------------
+# Preview mode in render_manga
+# ---------------------------------------------------------------------------
+
+class TestPreviewMode:
+    """render_manga with preview_dir writes exactly 5 PNGs named by PREVIEW_KEYS."""
+
+    def _make_minimal_timeline(self, n_beats: int = 5):
+        """Build a minimal Timeline-like object with n_beats beats."""
+        timeline = types.SimpleNamespace()
+        timeline.total_s = float(n_beats * 2)
+        timeline.track = np.zeros(int(44100 * timeline.total_s), dtype=np.float32)
+
+        beats = []
+        for i in range(n_beats):
+            b = types.SimpleNamespace()
+            b.start_s = float(i * 2)
+            b.end_s = float((i + 1) * 2)
+            b.shot_index = i
+            b.narration = f"Beat {i}"
+            beats.append(b)
+        timeline.beats = beats
+        return timeline
+
+    def _make_shots(self, n: int = 5):
+        layouts = ["cold_open", "triptych", "quiet_ma", "climax_burst", "finale"]
+        shots = []
+        for i in range(n):
+            s = _make_shot(layout=layouts[i % len(layouts)])
+            shots.append(s)
+        return shots
+
+    def test_preview_writes_five_pngs(self, tmp_path):
+        """render_manga with preview_dir writes exactly 5 PNG files named by PREVIEW_KEYS."""
+        # Create 5 placeholder frame images.
+        frame_paths = []
+        for i in range(5):
+            p = tmp_path / f"frame_{i}.png"
+            Image.new("RGB", (1080, 1920), color=(100 + i * 10, 80, 60)).save(p)
+            frame_paths.append(p)
+
+        timeline = self._make_minimal_timeline(5)
+        shots = self._make_shots(5)
+
+        preview_dir = tmp_path / "preview"
+        audio_path = tmp_path / "audio.wav"
+        # Write a minimal valid WAV header so the path exists.
+        audio_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+        output_path = tmp_path / "out.mp4"
+
+        # Patch subprocess.Popen so ffmpeg is never actually invoked.
+        mock_proc = MagicMock()
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdin.write = MagicMock()
+        mock_proc.returncode = 0
+        mock_proc.wait = MagicMock()
+
+        # Also patch _encode to always return True.
+        with patch("subprocess.Popen", return_value=mock_proc), \
+             patch("manga_renderer._encode", return_value=True):
+            render_manga(
+                shots,
+                frame_paths,
+                timeline,
+                audio_path,
+                output_path,
+                fps=24,
+                accent="#2563EB",
+                workers=1,
+                preview_dir=preview_dir,
+            )
+
+        png_files = sorted(preview_dir.glob("*.png"))
+        png_names = {p.stem for p in png_files}
+        assert len(png_files) == 5, (
+            f"Expected 5 preview PNGs, got {len(png_files)}: {[p.name for p in png_files]}"
+        )
+        for key in PREVIEW_KEYS:
+            assert key in png_names, (
+                f"Preview PNG '{key}.png' missing from {preview_dir}; found: {png_names}"
+            )

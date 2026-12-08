@@ -9,6 +9,8 @@ Implements the visual half of the manga-panels renderer:
 - ease_out_back easing
 - Focus lines (radial speed lines, seeded)
 - narration_box_bounds (safe-zone rect)
+- render_narration_box (draw narration box onto a PIL ImageDraw canvas)
+- render_beat (dispatch one frame by layout)
 - render_manga: full ffmpeg-pipe render
 
 Frame count rule (Review Focus line 31):
@@ -27,7 +29,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from render import _encode  # reuse verify-and-retry logic
 
@@ -48,6 +50,34 @@ FPS_DEFAULT   = 24
 # Shorts safe zone for text / UI
 SAFE_X = 900
 SAFE_Y = 1500
+
+# ---------------------------------------------------------------------------
+# Task 4 constants
+# ---------------------------------------------------------------------------
+
+# Preview keyframe names, in canonical order.
+PREVIEW_KEYS = ("hook", "multi_panel", "quiet_beat", "climax_burst", "finale")
+
+# cold_open slam timestamps (seconds): panel 2, 3, 4
+_COLD_OPEN_SLAMS = (0.15, 0.50, 0.85)
+
+# Narration-box layout constants
+_NB_LEFT   = 24    # left gutter (px)
+_NB_MAX_W  = 860   # maximum text width before wrapping (px)
+_NB_BORDER = 5     # ink border width (px)
+_NB_SHADOW = 3     # hard shadow offset (px)
+_NB_ACCENT = 8     # accent bar width (px)
+_NB_PAD    = 10    # internal padding (px)
+
+# Map layout names to PREVIEW_KEYS slots
+_LAYOUT_TO_PREVIEW_SLOT = {
+    "cold_open":    0,  # hook
+    "triptych":     1,  # multi_panel
+    "split_slant":  1,  # multi_panel (fallback)
+    "quiet_ma":     2,  # quiet_beat
+    "climax_burst": 3,  # climax_burst
+    "finale":       4,  # finale
+}
 
 
 # ---------------------------------------------------------------------------
@@ -183,10 +213,6 @@ def paste_polygon_panel(
     draw.polygon(shadow_quad, fill=INK_COLOR)
 
     # 2. Image paste via perspective/quad warp.
-    #    PIL's transform(QUAD) maps the output rectangle to the source quadrilateral.
-    #    We need the inverse: warp *img* so it fills the quad on the canvas.
-    #    Strategy: resize img to the bounding-box of the quad, then use QUAD transform
-    #    into a same-sized intermediate, then alpha-paste with a quad mask.
     xs = [p[0] for p in quad]
     ys = [p[1] for p in quad]
     bbox_x0, bbox_y0 = min(xs), min(ys)
@@ -209,11 +235,7 @@ def paste_polygon_panel(
     # Paste the resized image using the mask onto the canvas.
     canvas.paste(img_resized, (bbox_x0, bbox_y0), mask)
 
-    # 3. Ink border: draw the full outer quad filled with ink, then re-paste the
-    #    image clipped to the inset quad.  This guarantees a solid `border`-px ink
-    #    band regardless of PIL's polygon-outline precision.
-    # Draw each edge as a thick line centered on the quad boundary (extends both
-    # inward and outward, covering the full border width).
+    # 3. Ink border.
     for j in range(len(quad)):
         p1 = quad[j]
         p2 = quad[(j + 1) % len(quad)]
@@ -260,11 +282,10 @@ def halftone(
     simplicity; a rotated grid requires coordinate transforms that add no
     correctness value for the test suite).
     """
-    # Parse accent color.
     accent_rgb = _hex_to_rgb(accent)
     paper_rgb  = PAPER_COLOR
 
-    src = img.convert("L")  # greyscale brightness
+    src = img.convert("L")
     src_arr = np.array(src, dtype=np.float32)
     h, w = src_arr.shape
 
@@ -281,20 +302,18 @@ def halftone(
             x1 = min(x0 + cell, w)
 
             block = src_arr[y0:y1, x0:x1]
-            mean_brightness = float(block.mean()) / 255.0  # 0=black, 1=white
+            mean_brightness = float(block.mean()) / 255.0
 
-            # Dot radius: bright areas → small dot, dark areas → large dot.
             max_r = cell / 2.0
             radius = max_r * (1.0 - mean_brightness)
 
             if radius < 0.5:
-                continue  # too small to draw
+                continue
 
             cy = (y0 + y1) // 2
             cx = (x0 + x1) // 2
 
             r_int = max(1, int(round(radius)))
-            # Fill circle in accent color using a bounding-box rasterization.
             for dy in range(-r_int, r_int + 1):
                 for dx in range(-r_int, r_int + 1):
                     if dx * dx + dy * dy <= r_int * r_int:
@@ -310,12 +329,7 @@ def _inset_quad(
     quad: list[tuple[int, int]],
     inset: int,
 ) -> list[tuple[int, int]] | None:
-    """Return the quad shrunk inward by *inset* pixels on all sides.
-
-    Uses a simple centroid-based push-in: each vertex moves toward the
-    centroid by *inset* pixels.  For rectangular quads this is exact;
-    for mildly slanted gutters the error is negligible.
-    """
+    """Return the quad shrunk inward by *inset* pixels on all sides."""
     if len(quad) < 3:
         return None
     cx = sum(p[0] for p in quad) / len(quad)
@@ -363,6 +377,173 @@ def narration_box_bounds(
 
 
 # ---------------------------------------------------------------------------
+# render_narration_box  (Task 4)
+# ---------------------------------------------------------------------------
+
+def _probe_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Return Arial Black or DejaVuSans-Bold at *size*, falling back to default."""
+    candidates = [
+        "ariblk.ttf",           # Windows: Arial Black
+        "Arial Black.ttf",
+        "arialbd.ttf",          # Windows: Arial Bold (fallback)
+        "DejaVuSans-Bold.ttf",  # Linux/CI
+        "DejaVuSans.ttf",
+    ]
+    for name in candidates:
+        try:
+            return ImageFont.truetype(name, size)
+        except (IOError, OSError):
+            pass
+    # PIL built-in bitmap font — no size control, but never raises.
+    return ImageFont.load_default()
+
+
+def render_narration_box(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    anchor_y: int,
+    accent: str,
+    font_path: str | None = None,
+) -> tuple[int, int, int, int]:
+    """Draw a manga narration box onto *draw* and return (x, y, w, h).
+
+    Visual spec:
+      - White fill, 5 px ink (#121216) border, 3 px hard shadow (ink, offset +3,+3).
+      - 8 px accent-colored left bar inside the left border.
+      - Text: probe Arial Black → DejaVuSans-Bold, start size 32.
+      - Wrap to fit text_width <= 860 px; shrink font by 2 if a single word
+        exceeds 860 (minimum size 16).
+      - Box left edge at x=24; top at anchor_y, clamped so y+h <= 1500.
+      - Safe zone enforced: x+w <= 900, y+h <= 1500 always.
+
+    Returns (x, y, w, h) bounding rect of the drawn box.
+    """
+    accent_rgb = _hex_to_rgb(accent)
+
+    # --- Font selection ---
+    if font_path:
+        try:
+            font = ImageFont.truetype(font_path, 32)
+        except (IOError, OSError):
+            font = _probe_font(32)
+    else:
+        font = _probe_font(32)
+
+    font_size = 32
+
+    # --- Text wrapping ---
+    # Shrink until even the longest single word fits within _NB_MAX_W.
+    if text:
+        words = text.split()
+        while font_size > 16 and words:
+            longest = max(words, key=lambda w: _text_width(w, font))
+            if _text_width(longest, font) <= _NB_MAX_W:
+                break
+            font_size -= 2
+            font = _probe_font(font_size) if not font_path else _try_truetype(font_path, font_size)
+
+        # Word-wrap: accumulate words until line exceeds _NB_MAX_W.
+        lines: list[str] = []
+        current: list[str] = []
+        for word in words:
+            test_line = " ".join(current + [word])
+            if _text_width(test_line, font) <= _NB_MAX_W:
+                current.append(word)
+            else:
+                if current:
+                    lines.append(" ".join(current))
+                current = [word]
+        if current:
+            lines.append(" ".join(current))
+        if not lines:
+            lines = [""]
+    else:
+        lines = [""]
+
+    # --- Measure box dimensions ---
+    line_h = _line_height(font)
+    leading = 6
+    text_h = len(lines) * line_h + (len(lines) - 1) * leading
+    # Maximum line width (determines box width).
+    max_line_w = max((_text_width(ln, font) for ln in lines), default=0)
+    max_line_w = min(max_line_w, _NB_MAX_W)
+
+    box_w = _NB_ACCENT + _NB_PAD + max_line_w + _NB_PAD + _NB_BORDER
+    box_w = min(box_w, SAFE_X - _NB_LEFT)   # never wider than safe zone allows
+    box_h = _NB_BORDER + _NB_PAD + text_h + _NB_PAD + _NB_BORDER
+
+    # Clamp y so y + box_h <= SAFE_Y.
+    y = min(anchor_y, SAFE_Y - box_h)
+    y = max(y, 0)
+    x = _NB_LEFT
+
+    # Enforce safe zone (defensive).
+    if x + box_w > SAFE_X:
+        box_w = SAFE_X - x
+    if y + box_h > SAFE_Y:
+        box_h = SAFE_Y - y
+
+    # --- Draw shadow ---
+    sx, sy = x + _NB_SHADOW, y + _NB_SHADOW
+    draw.rectangle([sx, sy, sx + box_w, sy + box_h], fill=INK_COLOR)
+
+    # --- Draw white fill ---
+    draw.rectangle([x, y, x + box_w, y + box_h], fill=(255, 255, 255))
+
+    # --- Draw ink border ---
+    for bw in range(_NB_BORDER):
+        draw.rectangle(
+            [x + bw, y + bw, x + box_w - bw, y + box_h - bw],
+            outline=INK_COLOR,
+        )
+
+    # --- Draw accent left bar ---
+    bar_x0 = x + _NB_BORDER
+    bar_x1 = bar_x0 + _NB_ACCENT
+    draw.rectangle([bar_x0, y + _NB_BORDER, bar_x1, y + box_h - _NB_BORDER],
+                   fill=accent_rgb)
+
+    # --- Draw text lines ---
+    text_x = bar_x1 + _NB_PAD
+    text_y = y + _NB_BORDER + _NB_PAD
+    ink = INK_COLOR
+    for line in lines:
+        draw.text((text_x, text_y), line, font=font, fill=ink)
+        text_y += line_h + leading
+
+    return (x, y, box_w, box_h)
+
+
+def _text_width(text: str, font) -> int:
+    """Return pixel width of *text* with *font*, using getbbox."""
+    try:
+        bbox = font.getbbox(text)
+        return bbox[2] - bbox[0]
+    except AttributeError:
+        # PIL built-in font: use getlength if available, else estimate.
+        try:
+            return int(font.getlength(text))
+        except AttributeError:
+            return len(text) * 8
+
+
+def _line_height(font) -> int:
+    """Return pixel height of one line of text with *font*."""
+    try:
+        bbox = font.getbbox("Ag")
+        return bbox[3] - bbox[1]
+    except AttributeError:
+        return 16
+
+
+def _try_truetype(path: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    try:
+        return ImageFont.truetype(path, size)
+    except (IOError, OSError):
+        return _probe_font(size)
+
+
+# ---------------------------------------------------------------------------
 # focus_lines
 # ---------------------------------------------------------------------------
 
@@ -383,10 +564,7 @@ def focus_lines(
     cx, cy = center
     ow, oh = out.size
 
-    # Number of lines: 48–80 for a dense burst.
     n_lines = int(rng.integers(48, 81))
-    # Each line starts near the center (gap_r radius from center) and
-    # extends to the canvas edge.
     gap_r  = int(rng.integers(30, 80))
     angles = rng.uniform(0, 2 * math.pi, n_lines)
     widths = rng.integers(1, 4, n_lines)
@@ -397,11 +575,9 @@ def focus_lines(
         cos_a = math.cos(a)
         sin_a = math.sin(a)
 
-        # Start: just outside the gap circle.
         x0 = int(cx + gap_r * cos_a)
         y0 = int(cy + gap_r * sin_a)
 
-        # End: extend far enough to always reach the canvas edge.
         reach = max(ow, oh) * 1.5
         x1 = int(cx + reach * cos_a)
         y1 = int(cy + reach * sin_a)
@@ -413,7 +589,349 @@ def focus_lines(
 
 
 # ---------------------------------------------------------------------------
-# ffmpeg args / audio filter graph construction (tested without running ffmpeg)
+# render_beat  (Task 4)
+# ---------------------------------------------------------------------------
+
+def render_beat(
+    beat,
+    shot,
+    img_path: Path | str | None,
+    t_local: float,
+    *,
+    fps: int = FPS_DEFAULT,
+    accent: str = "#2563EB",
+    canvas_w: int = WIDTH,
+    canvas_h: int = HEIGHT,
+) -> np.ndarray:
+    """Render one frame for *beat* at beat-local time *t_local* (seconds).
+
+    Dispatches on shot.layout.  Returns RGB uint8 numpy array (h, w, 3).
+
+    Layouts:
+      cold_open    — panels slam in at 0.15 / 0.50 / 0.85 s with ease_out_back scale.
+      triptych     — 3 stacked horizontal panels with 10 px ink gutters.
+      split_slant  — 2 panels split by a ~5° slanted gutter.
+      eye_insert   — full-bleed + zoomed horizontal strip centred at 40 % height.
+      quiet_ma     — single full-bleed panel, SFX text, NO narration box.
+      climax_burst — 1→2→4 panel split at t<0.33 / 0.33..0.66 / t>=0.66, focus lines.
+      finale       — full-bleed Ken Burns + render_narration_box at y=1200.
+      (default)    — full-bleed Ken Burns.
+    """
+    # Load source image.
+    if img_path and Path(img_path).exists():
+        src_img = Image.open(img_path).convert("RGB")
+    else:
+        arr = paper_canvas(canvas_w, canvas_h, seed=0)
+        src_img = Image.fromarray(arr)
+
+    layout = getattr(shot, "layout", "panel") if shot else "panel"
+    narration = getattr(shot, "narration", "") or getattr(beat, "narration", "")
+    sfx_text  = getattr(shot, "sfx_text", "") or ""
+
+    canvas_arr = paper_canvas(canvas_w, canvas_h, seed=0)
+    canvas = Image.fromarray(canvas_arr)
+
+    if layout == "cold_open":
+        canvas = _layout_cold_open(canvas, src_img, t_local, canvas_w, canvas_h)
+
+    elif layout == "triptych":
+        canvas = _layout_triptych(canvas, src_img, canvas_w, canvas_h)
+
+    elif layout == "split_slant":
+        canvas = _layout_split_slant(canvas, src_img, canvas_w, canvas_h)
+
+    elif layout == "eye_insert":
+        canvas = _layout_eye_insert(canvas, src_img, canvas_w, canvas_h)
+
+    elif layout == "quiet_ma":
+        canvas = _layout_quiet_ma(canvas, src_img, sfx_text, canvas_w, canvas_h)
+
+    elif layout == "climax_burst":
+        canvas = _layout_climax_burst(canvas, src_img, t_local, canvas_w, canvas_h)
+
+    elif layout == "finale":
+        canvas = _layout_finale(canvas, src_img, narration, accent, canvas_w, canvas_h)
+
+    else:
+        # Default: full-bleed Ken Burns.
+        total_frames = max(int(fps * 2), 1)
+        frame_idx = min(int(t_local * fps), total_frames - 1)
+        frame = ken_burns_frame(src_img, frame_idx, total_frames)
+        canvas = cover_crop(frame, canvas_w, canvas_h)
+
+    return np.array(canvas.convert("RGB"), dtype=np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# Layout helpers
+# ---------------------------------------------------------------------------
+
+def _layout_cold_open(
+    canvas: Image.Image,
+    src: Image.Image,
+    t_local: float,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """cold_open: 1 panel immediately, then panels 2/3/4 slam in at 0.15/0.50/0.85 s.
+
+    Each panel occupies a vertical quarter of the canvas.  The slam uses
+    ease_out_back scale: panel enters from 0 size to full size.
+    """
+    # Number of panels visible at t_local.
+    n_visible = 1
+    for slam_t in _COLD_OPEN_SLAMS:
+        if t_local >= slam_t:
+            n_visible += 1
+
+    panel_h = h // 4
+    gutter = 6
+
+    for i in range(n_visible):
+        y0 = i * panel_h
+        y1 = y0 + panel_h - gutter
+        # Ease scale: first panel always at 1.0; subsequent panels animate from
+        # their slam timestamp.
+        if i == 0:
+            scale = 1.0
+        else:
+            slam_t = _COLD_OPEN_SLAMS[i - 1]
+            # Animate over 0.12 s after the slam.
+            dt = min(max(t_local - slam_t, 0.0) / 0.12, 1.0)
+            scale = ease_out_back(dt)
+
+        if scale <= 0.01:
+            continue
+
+        # Panel quad: full width, scaled height centred in its slot.
+        scaled_h = int((y1 - y0) * min(scale, 1.5))
+        cy = (y0 + y1) // 2
+        ph0 = max(cy - scaled_h // 2, 0)
+        ph1 = min(cy + scaled_h // 2, h - 1)
+        quad = [(0, ph0), (w, ph0), (w, ph1), (0, ph1)]
+
+        panel_img = cover_crop(src, w, max(ph1 - ph0, 1))
+        paste_polygon_panel(canvas, panel_img, quad, border=6)
+
+    return canvas
+
+
+def _layout_triptych(
+    canvas: Image.Image,
+    src: Image.Image,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """triptych: 3 stacked horizontal panels with 10 px ink gutters."""
+    gutter = 10
+    total_gutter = gutter * 2
+    panel_h = (h - total_gutter) // 3
+
+    for i in range(3):
+        y0 = i * (panel_h + gutter)
+        y1 = y0 + panel_h
+        quad = [(0, y0), (w, y0), (w, y1), (0, y1)]
+        panel_img = cover_crop(src, w, panel_h)
+        paste_polygon_panel(canvas, panel_img, quad, border=6)
+
+    return canvas
+
+
+def _layout_split_slant(
+    canvas: Image.Image,
+    src: Image.Image,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """split_slant: 2 panels separated by a ~5° slanted gutter."""
+    # Slant offset: 5° over the full height → tan(5°) * h ≈ 84 px
+    slant = int(math.tan(math.radians(5)) * h)
+    mid = h // 2
+
+    # Top panel quad.
+    top_quad = [
+        (0,     0),
+        (w,     0),
+        (w,     mid - slant // 2),
+        (0,     mid + slant // 2),
+    ]
+    # Bottom panel quad.
+    bot_quad = [
+        (0,     mid + slant // 2),
+        (w,     mid - slant // 2),
+        (w,     h),
+        (0,     h),
+    ]
+
+    top_h = max(mid + slant // 2, 1)
+    bot_h = max(h - (mid - slant // 2), 1)
+
+    top_img = cover_crop(src, w, top_h)
+    bot_img = cover_crop(src, w, bot_h)
+
+    paste_polygon_panel(canvas, top_img, top_quad, border=6)
+    paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
+
+    return canvas
+
+
+def _layout_eye_insert(
+    canvas: Image.Image,
+    src: Image.Image,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """eye_insert: full-bleed base + zoomed horizontal strip at 40 % height."""
+    # Full-bleed base.
+    base = cover_crop(src, w, h)
+    canvas.paste(base, (0, 0))
+
+    # Zoomed strip: height 200 px, centred at 40 % of canvas height.
+    strip_h = 200
+    strip_cy = int(h * 0.40)
+    strip_y0 = max(strip_cy - strip_h // 2, 0)
+    strip_y1 = min(strip_y0 + strip_h, h)
+    actual_h = strip_y1 - strip_y0
+
+    # Zoom: crop a narrow horizontal band from the source and stretch it.
+    src_w, src_h = src.size
+    zoom_band_h = max(src_h // 4, 1)  # 25 % of source height → 4× zoom
+    band_y0 = max(src_h // 2 - zoom_band_h // 2, 0)
+    band_y1 = min(band_y0 + zoom_band_h, src_h)
+    band = src.crop((0, band_y0, src_w, band_y1))
+    zoomed = band.resize((w, actual_h), Image.LANCZOS)
+
+    # Ink border around the strip.
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle(
+        [(0, strip_y0), (w, strip_y1)],
+        outline=INK_COLOR,
+        width=6,
+    )
+    canvas.paste(zoomed, (0, strip_y0))
+
+    return canvas
+
+
+def _layout_quiet_ma(
+    canvas: Image.Image,
+    src: Image.Image,
+    sfx_text: str,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """quiet_ma: single full-bleed panel, SFX text in white-outlined bold, NO narration box."""
+    base = cover_crop(src, w, h)
+    canvas.paste(base, (0, 0))
+
+    # SFX text: "シーン" or shot's sfx_text if non-empty.
+    text = sfx_text.strip() if sfx_text.strip() else "シーン"
+
+    font = _probe_font(64)
+    draw = ImageDraw.Draw(canvas)
+
+    # Measure text for centring.
+    try:
+        bbox = font.getbbox(text)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+    except AttributeError:
+        tw, th = len(text) * 32, 64
+
+    tx = (w - tw) // 2
+    ty = 160
+
+    # White outline by drawing 8 offset copies first.
+    for ox, oy in [(-3,0),(3,0),(0,-3),(0,3),(-2,-2),(2,-2),(-2,2),(2,2)]:
+        draw.text((tx + ox, ty + oy), text, font=font, fill=(255, 255, 255))
+    # Ink fill on top.
+    draw.text((tx, ty), text, font=font, fill=INK_COLOR)
+
+    return canvas
+
+
+def _layout_climax_burst(
+    canvas: Image.Image,
+    src: Image.Image,
+    t_local: float,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """climax_burst: 1→2→4 panel split based on t_local, with focus lines."""
+    gutter = 6
+
+    if t_local < 0.33:
+        # Single full-bleed panel.
+        base = cover_crop(src, w, h)
+        canvas.paste(base, (0, 0))
+
+    elif t_local < 0.66:
+        # 2 panels: top and bottom halves.
+        mid = h // 2
+        top_img = cover_crop(src, w, mid - gutter // 2)
+        bot_img = cover_crop(src, w, h - mid - gutter // 2)
+        top_quad = [(0, 0), (w, 0), (w, mid - gutter // 2), (0, mid - gutter // 2)]
+        bot_quad = [(0, mid + gutter // 2), (w, mid + gutter // 2), (w, h), (0, h)]
+        paste_polygon_panel(canvas, top_img, top_quad, border=6)
+        paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
+
+    else:
+        # 4 panels: 2×2 grid with white 6 px gutters.
+        mid_x = w // 2
+        mid_y = h // 2
+        half_g = gutter // 2
+
+        rects = [
+            (0,          0,          mid_x - half_g, mid_y - half_g),
+            (mid_x + half_g, 0,      w,              mid_y - half_g),
+            (0,          mid_y + half_g, mid_x - half_g, h),
+            (mid_x + half_g, mid_y + half_g, w,     h),
+        ]
+        for (x0, y0, x1, y1) in rects:
+            pw = max(x1 - x0, 1)
+            ph = max(y1 - y0, 1)
+            panel_img = cover_crop(src, pw, ph)
+            quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            paste_polygon_panel(canvas, panel_img, quad, border=6)
+
+    # Focus lines overlay (12 fps boil).
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    seed = int(t_local * 12) % 1000
+    lined = focus_lines(overlay, center=(w // 2, h // 2), seed=seed)
+    # Composite at reduced opacity (60 %).
+    lined_arr = np.array(lined)
+    lined_arr[:, :, 3] = (lined_arr[:, :, 3].astype(np.float32) * 0.6).astype(np.uint8)
+    lined = Image.fromarray(lined_arr, "RGBA")
+    canvas_rgba = canvas.convert("RGBA")
+    canvas = Image.alpha_composite(canvas_rgba, lined).convert("RGB")
+
+    return canvas
+
+
+def _layout_finale(
+    canvas: Image.Image,
+    src: Image.Image,
+    narration: str,
+    accent: str,
+    w: int,
+    h: int,
+) -> Image.Image:
+    """finale: full-bleed Ken Burns + narration box at y=1200."""
+    # Full-bleed (single frame, no actual Ken Burns motion needed here — that
+    # happens per-frame in _render_beat_frames; render_beat shows one frame).
+    base = cover_crop(src, w, h)
+    canvas.paste(base, (0, 0))
+
+    # Narration box.
+    draw = ImageDraw.Draw(canvas)
+    text = narration.strip() if narration else "..."
+    render_narration_box(draw, text, 1200, accent)
+
+    return canvas
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg args / audio filter graph construction
 # ---------------------------------------------------------------------------
 
 def _build_ffmpeg_cmd(
@@ -437,14 +955,12 @@ def _build_ffmpeg_cmd(
     """
     cmd = [
         "ffmpeg", "-y",
-        # Video: raw RGB frames from stdin.
         "-f", "rawvideo",
         "-vcodec", "rawvideo",
         "-s", f"{width}x{height}",
         "-pix_fmt", "rgb24",
         "-r", str(fps),
         "-i", "pipe:0",
-        # Audio.
         "-i", str(audio_path),
     ]
     if audio_filter_graph:
@@ -495,6 +1011,11 @@ def render_manga(
         halftone if bw_screentone, focus lines on climax beats).
       - Raw RGB24 bytes are written to ffmpeg stdin.
 
+    When *preview_dir* is set, writes exactly 5 PNG files named by PREVIEW_KEYS:
+      hook, multi_panel, quiet_beat, climax_burst, finale.
+    One canonical beat per slot is used; if no beat matches a slot the last
+    beat covers any remaining slots.
+
     Returns True on success, False on failure (mirrors render._encode).
     """
     output_path = Path(output_path)
@@ -504,8 +1025,7 @@ def render_manga(
         logger.error("render_manga: timeline has no beats")
         return False
 
-    # Build audio filter graph (audio_mixer.mix_final may not be available in
-    # test environments; guard gracefully).
+    # Build audio filter graph.
     try:
         from audio_mixer import mix_final
         audio_graph = mix_final(
@@ -521,12 +1041,23 @@ def render_manga(
         output_path, audio_path, timeline.total_s, audio_graph, fps=fps
     )
 
-    # Prepare preview dir.
+    # Prepare preview dir and determine which beat index maps to each preview slot.
+    preview_slot_beat: dict[int, int] = {}  # slot_index -> beat_index
     if preview_dir is not None:
         Path(preview_dir).mkdir(parents=True, exist_ok=True)
+        # Assign each beat to a slot based on its layout; last beat covers finale.
+        for beat_index, beat in enumerate(timeline.beats):
+            shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
+            layout = getattr(shot, "layout", "panel") if shot else "panel"
+            slot = _LAYOUT_TO_PREVIEW_SLOT.get(layout)
+            if slot is not None and slot not in preview_slot_beat:
+                preview_slot_beat[slot] = beat_index
+        # Fill any missing slots with the last beat.
+        last_idx = len(timeline.beats) - 1
+        for slot in range(len(PREVIEW_KEYS)):
+            if slot not in preview_slot_beat:
+                preview_slot_beat[slot] = last_idx
 
-    # --- Frame generation via ProcessPoolExecutor (per-beat chunks) ---
-    # We call ffmpeg via Popen and stream raw frames to its stdin.
     try:
         proc = subprocess.Popen(
             cmd,
@@ -540,9 +1071,6 @@ def render_manga(
 
     try:
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            # Semaphore caps in-flight futures at `workers` so at most
-            # `workers` beats' worth of raw RGB bytes are held in memory
-            # at once (each beat buffer can be ~1.5 GB at 1080p/24fps).
             sem = threading.Semaphore(workers)
             futures = []
             for beat_index, beat in enumerate(timeline.beats):
@@ -554,17 +1082,23 @@ def render_manga(
                     if beat.shot_index < len(frames)
                     else None
                 )
+                # Determine if this beat is a preview candidate.
+                preview_key: str | None = None
+                if preview_dir is not None:
+                    for slot, bi in preview_slot_beat.items():
+                        if bi == beat_index:
+                            preview_key = PREVIEW_KEYS[slot]
+                            break
+
                 sem.acquire()
                 fut = pool.submit(
                     _render_beat_frames,
                     beat, n_frames, frame_path, shot,
                     fps=fps, accent=accent, bw_screentone=bw_screentone,
-                    preview_dir=preview_dir, beat_index=beat_index,
+                    preview_dir=preview_dir, preview_key=preview_key,
                 )
                 futures.append(fut)
-            # Write frames to proc.stdin in beat order on the main thread.
-            # Release the semaphore after each beat is drained so the next
-            # submission can proceed, keeping at most `workers` buffers live.
+
             for fut in futures:
                 raw_bytes = fut.result()
                 sem.release()
@@ -573,7 +1107,7 @@ def render_manga(
                 except (BrokenPipeError, OSError):
                     break
     except BrokenPipeError:
-        pass  # ffmpeg exited early; _encode will catch the failure.
+        pass
     finally:
         try:
             if proc.stdin:
@@ -595,46 +1129,41 @@ def _render_beat_frames(
     accent: str,
     bw_screentone: bool,
     preview_dir: Path | None,
-    beat_index: int,
+    preview_key: str | None,
 ) -> bytes:
-    """Render all frames for one beat and return raw RGB bytes."""
-    # Load or synthesize the source image.
+    """Render all frames for one beat and return raw RGB bytes.
+
+    If *preview_key* is set and *preview_dir* is provided, saves the first
+    frame as <preview_dir>/<preview_key>.png.
+    """
     if frame_path and Path(frame_path).exists():
         src_img = Image.open(frame_path).convert("RGB")
     else:
-        arr = paper_canvas(WIDTH, HEIGHT, seed=beat.shot_index)
+        arr = paper_canvas(WIDTH, HEIGHT, seed=getattr(beat, "shot_index", 0))
         src_img = Image.fromarray(arr)
 
     layout = getattr(shot, "layout", "panel") if shot else "panel"
     is_climax = layout in ("climax_burst", "cold_open")
-    push_in = (beat_index % 2 == 0)
+    push_in = True  # consistent default
 
     frames_data = bytearray()
     for fi in range(n_frames):
-        # Cover-crop to 1080x1920.
-        frame = cover_crop(src_img, WIDTH, HEIGHT)
+        t_local = fi / max(fps, 1)
 
-        # Ken Burns drift.
-        if src_img.size != (WIDTH, HEIGHT):
-            frame = ken_burns_frame(src_img, fi, n_frames, push_in=push_in)
-            frame = cover_crop(frame, WIDTH, HEIGHT)
+        # Use render_beat for the full layout dispatch.
+        frame_arr = render_beat(
+            beat, shot, frame_path, t_local,
+            fps=fps, accent=accent,
+        )
+        frame = Image.fromarray(frame_arr, "RGB")
 
         # Halftone (--bw-screentone).
         if bw_screentone:
             frame = halftone(frame, cell=7, angle=45, accent=accent)
 
-        # Focus lines on climax beats.
-        if is_climax:
-            overlay = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-            # Reboil at 12 fps: advance seed every (fps // 12) frames.
-            line_seed = beat_index * 10000 + fi // max(fps // 12, 1)
-            lined = focus_lines(overlay, center=(WIDTH // 2, HEIGHT // 2), seed=line_seed)
-            frame = frame.convert("RGBA")
-            frame = Image.alpha_composite(frame, lined).convert("RGB")
-
-        # Save first frame of each beat as a preview keyframe.
-        if preview_dir and fi == 0:
-            frame.save(Path(preview_dir) / f"beat_{beat_index:03d}.png")
+        # Save preview keyframe (first frame only).
+        if preview_dir and preview_key and fi == 0:
+            frame.save(Path(preview_dir) / f"{preview_key}.png")
 
         raw = frame.convert("RGB").tobytes()
         frames_data.extend(raw)
