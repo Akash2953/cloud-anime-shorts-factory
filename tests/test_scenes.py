@@ -306,6 +306,7 @@ def detailed_reply(n: int, *, complete: bool = True) -> str:
     for i in range(1, n + 1):
         extra = ("- Place: a flooded walkway\n- Story object: a paper lantern\n"
                  "- Narrative role: build_tension\n- Audio notes: rain\n- Transition: cut\n"
+                 "- Layout: panel\n- SFX text: ドンッ\n- Accent color: #E0405A\n"
                  if complete else "")
         blocks.append(
             f"\nShot {i}:\n- Duration: 3\n- Shot type: wide\n- Character on screen: no\n"

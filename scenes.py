@@ -74,6 +74,46 @@ CAMERA_MOVES = (
     "tracking_left", "tracking_right", "crane_up", "crane_down", "handheld", "zoom_in",
 )
 
+# The frame compositions the manga-panels renderer can lay out. `panel` is the plain single-frame
+# fallback, so a shot with no stated layout is still renderable.
+LAYOUTS = (
+    "cold_open", "split_slant", "triptych", "eye_insert", "quiet_ma", "climax_burst",
+    "finale", "panel",
+)
+
+
+def default_layout(role: str) -> str:
+    """The layout a shot's narrative job implies, when the planner did not name one.
+
+    `panel` for every unlisted role, so an unknown role or an empty string degrades to the
+    plain single-frame layout instead of crashing the renderer.
+    """
+    return {
+        "establish_context": "cold_open",
+        "emotional_beat": "quiet_ma",
+        "deliver_payload": "climax_burst",
+        "resolution": "finale",
+        "call_to_action": "finale",
+    }.get((role or "").strip().lower(), "panel")
+
+
+# Saturated, Shorts-friendly accents. The accent is one flat colour in an otherwise
+# black-and-white panel, so it has to read on a phone screen at arm's length.
+ACCENT_PALETTE = (
+    "#E0405A", "#FF6B35", "#FFC145", "#7CB518", "#2EC4B6", "#3A86FF",
+    "#7B2FBF", "#E060A5", "#F2545B", "#19D3C5", "#FF9F1C", "#B5179E",
+)
+
+
+def next_accent(seed: str) -> str:
+    """A stable accent colour for one story: same seed, same colour, no LLM call.
+
+    Seeded like make_character so every part of an arc shares the accent while different
+    arcs draw different ones. The renderer falls back to this when a shot has no accent set.
+    """
+    rng = random.Random(f"accent-{seed or 'arc'}")
+    return rng.choice(ACCENT_PALETTE)
+
 STYLE = (
     "Anime key visual, 2D cel-shaded illustration, clean bold lineart, saturated flat colours, "
     "cinematic lighting, no text, no watermark"
@@ -278,6 +318,9 @@ Shot N:
 - Narration: "<2-3 full sentences of connected prose: what she does, what it costs her, what she has just understood>"     (or "none" if silent; Shot 1's Narration must begin with the Hook sentence, word for word)
 - Audio notes: "<music/SFX/ambient or silence>"
 - Transition: <cut|fade|dissolve>
+- Layout: <cold_open|split_slant|triptych|eye_insert|quiet_ma|climax_burst|finale|panel>
+- SFX text: "<short onomatopoeia or sound word rendered over the frame, or none>"
+- Accent color: <one saturated #RRGGBB hex accent for the frame, or none>
 - Image prompt ref: Image N
 ```
 
@@ -306,6 +349,15 @@ story, and never copy the shape of these failures as if it were a template.
 A "This is the story of…" frame is allowed, but only when the words after it already carry the
 contradiction or the cost — a boy who sold memories and forgot his own sister — never a bare
 name, and never as the whole of the hook's content.
+
+**Retention rules.** The Short is watched, not read, so the story is paced against the thumb:
+- The first 2.5 seconds are an in-medias-res hook: open inside the story's most charged moment,
+  mid-action, never on scenery or setup. The Hook sentence lands there.
+- Every 8-10 seconds the tension escalates: a new fact, a reversal, or a cost the character
+  cannot take back. No stretch of the plan may sit at one heat for longer than that.
+- The final 3 seconds pay the hook off by looping back to its opening line — the last thing the
+  narrator says answers or echoes the first thing they said, so the Short closes the loop it
+  opened instead of trailing off.
 
 **Before the count line, state the story's name:**
 ```
@@ -346,7 +398,14 @@ where her face, body or hands are visible (including body-part inserts).
 **Place, Story object, Narrative role.** `Place` is a location a painter could stand in, not a
 sentence: "a flooded brick alley", "the gap between two vending machines". `Story object` is the
 single drawable thing the frame is about, or `no object`. `Narrative role` is the job this cut
-does for the story, and must be one of the listed values, spelled exactly."""
+does for the story, and must be one of the listed values, spelled exactly.
+
+**Layout, SFX text, Accent color.** `Layout` is how the renderer composes the frame on screen,
+and must be one of the listed values, spelled exactly — `cold_open` for the opening beat,
+`quiet_ma` for a held emotional beat, `climax_burst` for the payload, `finale` for the close,
+`panel` when a plain single frame serves the cut. `SFX text` is one short sound word the frame
+carries (ドンッ, ザワ…) or `none`. `Accent color` is one saturated `#RRGGBB` hex the frame's
+world is keyed to, or `none`."""
 )
 
 
@@ -373,6 +432,11 @@ class Shot:
     transition: str = ""
     image_prompt_ref: int = 0
     image_generation_prompt: str = ""
+    # Manga-panels extras (consumed by the panels renderer; optional everywhere so old
+    # state.json dicts still load):
+    layout: str = "panel"
+    sfx_text: str = ""
+    accent_color: str = ""
 
     @property
     def speech(self) -> str:
@@ -405,6 +469,7 @@ class Shot:
             "image_prompt_ref": self.image_prompt_ref,
             "image_generation_prompt": self.image_generation_prompt,
             "audio_notes": self.audio_notes,
+            "layout": self.layout, "sfx_text": self.sfx_text, "accent_color": self.accent_color,
         }
 
     @classmethod
@@ -419,6 +484,9 @@ class Shot:
             image_prompt_ref=int(d.get("image_prompt_ref", 0)),
             image_generation_prompt=d.get("image_generation_prompt", ""),
             audio_notes=d.get("audio_notes", ""),
+            layout=d.get("layout", "panel"),
+            sfx_text=d.get("sfx_text", ""),
+            accent_color=d.get("accent_color", ""),
         )
 
 
@@ -587,6 +655,9 @@ _SHOT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Action", ("- action:",)),
     ("Narration", ("- narration:",)),
     ("Image prompt ref", ("- image prompt ref:",)),
+    ("Layout", ("- layout:", "- layout :")),
+    ("SFX text", ("- sfx text:", "- sfx :")),
+    ("Accent color", ("- accent color:", "- accent :")),
 )
 
 PLAN_REPAIR_ROUNDS = 2
@@ -747,6 +818,9 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
         audio_notes = ""
         transition = "cut"
         img_ref = 0
+        layout = ""  # empty means "not written": the role's default decides, not "panel"
+        sfx_text = ""
+        accent_color = ""
 
         for line in block.splitlines():
             line = line.strip()
@@ -784,6 +858,15 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
                 m = re.search(r"(\d+)", line)
                 if m:
                     img_ref = int(m.group(1))
+            elif lower.startswith(("- layout:", "- layout :")):
+                candidate = line.split(":", 1)[1].strip().strip('"').lower().replace(" ", "_")
+                layout = candidate if candidate in LAYOUTS else ""
+            elif lower.startswith(("- sfx text:", "- sfx :")):
+                sfx_text = line.split(":", 1)[1].strip().strip('"')
+            elif lower.startswith("- accent color:"):
+                candidate = line.split(":", 1)[1].strip()
+                m = re.fullmatch(r"(#[0-9A-Fa-f]{6})", candidate)
+                accent_color = m.group(1) if m else ""
 
         # Skip shots without narration (unless explicitly "none")
         if not narration and img_ref == 0:
@@ -792,13 +875,14 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
         if has_character is None:  # model omitted the field: read the frame description
             has_character = _infer_character(visual_desc, action)
 
+        role = _coerce(role, NARRATIVE_ROLES, "") or _infer_role(img_ref)
         shot = Shot(
             narration=narration or "none",
             shot_size=shot_type,
             place=place or _shorten(visual_desc) or "a rainy city street",
             action=action or "she watches",
             story_object=story_object or "no object",
-            narrative_role=_coerce(role, NARRATIVE_ROLES, "") or _infer_role(img_ref),
+            narrative_role=role,
             camera=camera_movement.replace(" ", "_"),
             character=has_character,
             seconds=duration,
@@ -806,6 +890,9 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
             audio_notes=audio_notes,
             transition=transition,
             image_prompt_ref=img_ref,
+            layout=layout or default_layout(role),
+            sfx_text=sfx_text,
+            accent_color=accent_color,
         )
         shots.append(shot)
 
