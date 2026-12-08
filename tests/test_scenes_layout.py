@@ -137,6 +137,11 @@ class TestParseDetailedLayout(unittest.TestCase):
         shots, _ = parse_detailed_response(text)
         self.assertEqual(shots[0].layout, "triptych")
 
+    def test_sfx_none_sentinel_normalizes_to_empty(self):
+        text = BLOCK.replace("- SFX text: ドンッ", "- SFX text: none")
+        shots, _ = parse_detailed_response(text)
+        self.assertEqual(shots[0].sfx_text, "")
+
 
 class TestPromptContract(unittest.TestCase):
     def test_detailed_prompt_mentions_new_lines(self):

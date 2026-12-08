@@ -863,6 +863,8 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
                 layout = candidate if candidate in LAYOUTS else ""
             elif lower.startswith(("- sfx text:", "- sfx :")):
                 sfx_text = line.split(":", 1)[1].strip().strip('"')
+                if sfx_text.lower().strip(" .\"'") in SILENT_MARKERS:
+                    sfx_text = ""  # "none" is the planner's way of saying no SFX, not a word to draw
             elif lower.startswith("- accent color:"):
                 candidate = line.split(":", 1)[1].strip()
                 m = re.fullmatch(r"(#[0-9A-Fa-f]{6})", candidate)
