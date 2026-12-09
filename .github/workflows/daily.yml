@@ -9,6 +9,12 @@ on:
     # (orchestrator quota_spent_today), and the concurrency group serialises the two triggers.
     - cron: '0 20 * * *'  # 8 h later: publishes only if nothing went out today
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Bypass the daily-upload quota guard (one-off manual publish; scheduled runs never set this)'
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: write        # needed to commit state.json back
@@ -104,6 +110,12 @@ jobs:
           # Delete frames/captions/audio/MP4 after a successful upload. The runner is destroyed
           # anyway, but keeping the knob explicit means a self-hosted runner behaves the same.
           CLEANUP_AFTER_UPLOAD: ${{ vars.CLEANUP_AFTER_UPLOAD || 'true' }}
+          # Daily image-generation ceiling (one frame per beat + retries). Raise the repo
+          # variable to give a manual run headroom; scheduled runs use the default.
+          MAX_IMAGE_ATTEMPTS: ${{ vars.MAX_IMAGE_ATTEMPTS || '16' }}
+          # Manual-only quota override (workflow_dispatch `force` input). `inputs` is
+          # empty on schedule events, so cron runs never set this and stay guarded.
+          FORCE_UPLOAD: ${{ inputs.force || 'false' }}
           # 'auto' = the planner chooses each story's arc length (PARTS_MIN..PARTS_MAX)
           SERIES_PARTS: ${{ vars.SERIES_PARTS || '1' }}
           PARTS_MIN: ${{ vars.PARTS_MIN || '1' }}

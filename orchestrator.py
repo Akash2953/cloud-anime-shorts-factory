@@ -194,7 +194,8 @@ def uploads_today(state: dict) -> int:
 
 
 def quota_spent_today(state: dict, *, part: int | None = None,
-                      plan_only: bool = False, render_only: bool = False) -> bool:
+                      plan_only: bool = False, render_only: bool = False,
+                      force: bool = False) -> bool:
     """True when today's short is already published, so this run must not produce another.
 
     GitHub's schedule trigger is best-effort: it arrived 6-8 h late every day in Nov 2026 and
@@ -205,9 +206,12 @@ def quota_spent_today(state: dict, *, part: int | None = None,
     before the post-upload limit check noticed.
 
     `--part N`, `--plan-only` and `--render-only` are deliberate manual runs and stay unguarded;
-    the published ledger still refuses to publish the same part twice.
+    the published ledger still refuses to publish the same part twice. `force` (the
+    FORCE_UPLOAD env var, set only by a manual workflow_dispatch) is the same class of
+    deliberate override: it may publish a second short today, but never the same part twice,
+    because publish-time checks still consult the ledger.
     """
-    if plan_only or render_only or part:
+    if plan_only or render_only or part or force:
         return False
     return uploads_today(state) >= Limits.max_daily_uploads
 
@@ -456,11 +460,17 @@ def run_pipeline(*, render_only: bool = False,
                     "workers-ai"])))
     caption_preflight(cfg)
     state = load_state(Path("state.json"))
-    if quota_spent_today(state, part=part, plan_only=plan_only, render_only=render_only):
+    if quota_spent_today(state, part=part, plan_only=plan_only, render_only=render_only,
+                         force=bool(cfg.get("FORCE_UPLOAD", False))):
         logger.info("Today's short is already published (%s: %d/%d upload(s)) — stopping before "
                     "planning, images or render; a duplicated or retried trigger costs nothing",
                     today_key(), uploads_today(state), Limits.max_daily_uploads)
         return
+    if cfg.get("FORCE_UPLOAD", False) and uploads_today(state) >= Limits.max_daily_uploads:
+        logger.warning("FORCE_UPLOAD is set and today's quota (%s: %d/%d) is already spent — "
+                       "this deliberate manual run proceeds anyway and may publish a second "
+                       "short today. The published-part ledger still applies.",
+                       today_key(), uploads_today(state), Limits.max_daily_uploads)
     fps = 24
     shots, part_num, total_parts, state = resolve_part(cfg, state, part=part, plan_only=plan_only)
     if plan_only:
