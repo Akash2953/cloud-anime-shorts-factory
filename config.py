@@ -165,4 +165,8 @@ def load_config() -> dict:
         # Manga B&W screentone mode (Task 5): true converts every frame to 45° AM halftone
         # with a single flat spot colour. Equivalent to --bw-screentone on the CLI.
         "MANGA_BW": os.environ.get("MANGA_BW", "false").lower() == "true",
+        # Deliberate manual override of the daily-upload quota guard. Set ONLY by a manual
+        # workflow_dispatch (the workflow's `force` input); scheduled runs never set it, so
+        # the 12:00/20:00 crons stay quota-protected. The published-part ledger still applies.
+        "FORCE_UPLOAD": os.environ.get("FORCE_UPLOAD", "false").lower() == "true",
     }

@@ -575,6 +575,16 @@ class TestDailyQuota(unittest.TestCase):
         self.assertFalse(quota_spent_today(state, plan_only=True))
         self.assertFalse(quota_spent_today(state, render_only=True))
 
+    def test_force_bypasses_the_quota_but_not_by_default(self):
+        # FORCE_UPLOAD (manual workflow_dispatch only) is a deliberate override:
+        # it lets a second short publish today, scheduled runs never set it.
+        state = self.state_with(1)
+        self.assertTrue(quota_spent_today(state))
+        self.assertFalse(quota_spent_today(state, force=True))
+
+    def test_force_still_reports_zero_uploads_as_unspent(self):
+        self.assertFalse(quota_spent_today(self.state_with(0), force=True))
+
     def test_a_spent_quota_exits_before_planning_or_render(self):
         state = self.state_with(1)
         with patch("orchestrator.load_config", return_value=CFG), \

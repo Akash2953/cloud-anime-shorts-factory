@@ -9,6 +9,12 @@ on:
     # (orchestrator quota_spent_today), and the concurrency group serialises the two triggers.
     - cron: '0 20 * * *'  # 8 h later: publishes only if nothing went out today
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Bypass the daily-upload quota guard (one-off manual publish; scheduled runs never set this)'
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: write        # needed to commit state.json back
@@ -109,6 +115,9 @@ jobs:
           PARTS_MIN: ${{ vars.PARTS_MIN || '1' }}
           PARTS_MAX: ${{ vars.PARTS_MAX || '7' }}
           PUBLISH_PRIVACY: ${{ vars.PUBLISH_PRIVACY || 'public' }}
+          # Manual-only quota override (workflow_dispatch `force` input). `inputs` is
+          # empty on schedule events, so cron runs never set this and stay guarded.
+          FORCE_UPLOAD: ${{ inputs.force || 'false' }}
           SHOTS_PER_PART: ${{ vars.SHOTS_PER_PART || '0' }}
           PREFERRED_SECONDS: ${{ vars.PREFERRED_SECONDS || '55' }}
           MIN_SECONDS: ${{ vars.MIN_SECONDS || '45' }}
