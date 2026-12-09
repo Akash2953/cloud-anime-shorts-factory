@@ -392,6 +392,8 @@ first scheduled run.
 | `OPENROUTER_API_KEY` | Story planning fallback when Antigravity refuses |
 | `AGNES_API_KEY` | Agnes AI (OpenAI-compatible) — image provider after Antigravity, and the one that renders when no Antigravity key exists; 2K `9:16` renders, free at every resolution tier today |
 | `KOKORO_VOICE` | Optional — narration voice; `auto` (default) matches the protagonist's gender |
+| `RENDERER` | Optional — render engine: `manga` (default, PIL/NumPy Manga Panels compositor) or `slideshow` (legacy FFmpeg Ken Burns) |
+| `MANGA_BW` | Optional — `true` renders the manga engine in B&W 45° halftone with one flat spot colour (same as `--bw-screentone`) |
 
 Local `.env` (gitignored) is read by `config.load_config()`; the same names work as GitHub
 Actions secrets or variables. The Antigravity token is sent only in the Authorization header and

@@ -24,6 +24,8 @@ from config import load_config, Limits
 from images import load_frames, produce_images
 from publish import exchange_refresh_token, upload_thumbnail, upload_video
 from render import render_narration
+# manga_renderer and audio_mixer are imported lazily so the slideshow path never pays
+# their import cost, and so a missing PIL/NumPy on a minimal CI image doesn't break startup.
 # captions is imported lazily inside run_pipeline; an offline or fast-iteration run that doesn't
 # have faster-whisper installed shouldn't pay its import cost on startup.
 from scenes import (MAX_PARTS, Shot, character_gender, genre_by_name, make_character, next_genre,
@@ -39,6 +41,55 @@ logger = logging.getLogger(__name__)
 BEAT_GAP = 0.35      # breath between narration lines
 TAIL_HOLD = 0.6      # last frame held after the voice stops
 MIN_CUT = 0.8        # shortest a still may be held, so a silent beat cannot flash past
+
+
+# ---------------------------------------------------------------------------
+# Task 5: renderer dispatch helpers
+# ---------------------------------------------------------------------------
+
+def resolve_renderer(cfg: dict):
+    """Return the render callable selected by cfg["RENDERER"].
+
+    "manga" (default) → manga_renderer.render_manga
+    "slideshow"       → render.render_narration (legacy path)
+    anything else     → manga (safe fallback, same as the default)
+    """
+    name = str(cfg.get("RENDERER") or "manga").strip().lower()
+    if name == "slideshow":
+        return render_narration
+    # Lazy import so the manga engine is not loaded when the slideshow path is active.
+    from manga_renderer import render_manga
+    return render_manga
+
+
+def sfx_events_for(
+    timeline,                   # audio_mixer.Timeline
+    shots: list,
+) -> list[tuple[float, str]]:
+    """Build the foley cue list from the timeline + shot layouts.
+
+    Rules (plan §Task 5):
+    - panel_slam  at the start of every non-quiet beat
+    - heartbeat   at the start of every quiet beat (layout == "quiet_ma")
+    - sub_hit     at the start of every climax_burst beat
+    - riser       1.5 s before the start of every climax_burst beat (clamped to 0.0)
+    """
+    events: list[tuple[float, str]] = []
+    for beat in timeline.beats:
+        shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
+        layout = getattr(shot, "layout", "panel") if shot else "panel"
+        t = beat.start_s
+
+        if beat.is_quiet:
+            events.append((t, "heartbeat"))
+        else:
+            events.append((t, "panel_slam"))
+
+        if layout == "climax_burst":
+            events.append((t, "sub_hit"))
+            events.append((max(0.0, t - 1.5), "riser"))
+
+    return events
 
 
 
@@ -391,7 +442,8 @@ def caption_preflight(cfg: dict) -> None:
 
 
 def run_pipeline(*, render_only: bool = False,
-                 reuse_frames: bool = False, plan_only: bool = False, part: int | None = None) -> None:
+                 reuse_frames: bool = False, plan_only: bool = False, part: int | None = None,
+                 bw_screentone: bool = False) -> None:
     cfg = load_config()
     antigravity_key = cfg.get("ANTIGRAVITY_API_KEY", "")
     agnes_key = cfg.get("AGNES_API_KEY", "")
@@ -568,12 +620,27 @@ def run_pipeline(*, render_only: bool = False,
                      len(voiced), len(spoken))
         return
 
-    beats, audio, durations = beat_track(shots, voiced)
+    # Renderer engine selection (Task 5). The manga path derives beat timing from the
+    # audio directly via build_timeline; the slideshow path keeps the beat_track timing
+    # the captions path was built against.
+    is_manga = str(cfg.get("RENDERER") or "manga").strip().lower() != "slideshow"
+    manga_timeline = None
+    if is_manga:
+        from audio_mixer import build_timeline
+        manga_timeline = build_timeline(shots, voiced)
+        beats = manga_timeline.track  # placeholder; durations derived below
+        audio = manga_timeline.track
+        durations = [b.end_s - b.start_s for b in manga_timeline.beats]
+        # Pad to cover any shots build_timeline dropped (should not happen, but be safe).
+        if len(durations) < len(shots):
+            durations += [max(0.1, s.seconds) for s in shots[len(durations):]]
+    else:
+        beats, audio, durations = beat_track(shots, voiced)
     if not len(audio):
         logger.error("Narration track is empty; aborting before render")
         return
     total = sum(durations)
-    speech_duration = sum(len(b) for b in beats) / SAMPLE_RATE
+    speech_duration = sum(len(b) for b in voiced) / SAMPLE_RATE
 
     # The runtime is the read, not a target. Warn when it drifts past the planned window (the
     # planner was asked for a smaller word budget and did not meet it), and refuse only when the
@@ -667,12 +734,27 @@ def run_pipeline(*, render_only: bool = False,
             logger.warning("Caption generation failed (%s); rendering without subtitles", exc)
             overlays = None
 
-    logger.info("Render: %d beats, %.1fs total, audio=narration.wav",
-                len(durations), total)
+    logger.info("Render: %s engine, %d beats, %.1fs total, audio=narration.wav",
+                "manga" if is_manga else "slideshow", len(durations), total)
     video_path = Path("output_short.mp4")
-    if not render_narration(frames, durations, audio_path, video_path, fps=fps, overlays=overlays,
-                            caption_animation=cfg.get("CAPTION_ANIMATION", "slide"),
-                            music_path=music_path):
+    if is_manga:
+        from manga_renderer import render_manga
+        from scenes import next_accent
+        accent = next(
+            (s.accent_color for s in shots if getattr(s, "accent_color", "")),
+            next_accent(str(series.get("id") or today_key())),
+        )
+        ok = render_manga(
+            shots, frames, manga_timeline, audio_path, video_path,
+            fps=fps, accent=accent,
+            bw_screentone=bool(cfg.get("MANGA_BW", False)) or bw_screentone,
+            preview_dir=Path("build/preview"),
+        )
+    else:
+        ok = render_narration(frames, durations, audio_path, video_path, fps=fps, overlays=overlays,
+                                caption_animation=cfg.get("CAPTION_ANIMATION", "slide"),
+                                music_path=music_path)
+    if not ok:
         logger.error("Rendering failed; aborting before upload")
         return
 
@@ -745,6 +827,9 @@ if __name__ == "__main__":
                         help="skip regeneration; reuse build/frames/frame_*.ext")
     parser.add_argument("--part", type=int, default=None, metavar="N",
                         help="plan/preview part N of the arc without touching the publish queue")
+    parser.add_argument("--bw-screentone", action="store_true",
+                        help="manga engine only: render in B&W with 45° halftone + spot colour")
     args = parser.parse_args()
     run_pipeline(render_only=args.render_only,
-                 reuse_frames=args.reuse_frames, plan_only=args.plan_only, part=args.part)
+                 reuse_frames=args.reuse_frames, plan_only=args.plan_only, part=args.part,
+                 bw_screentone=args.bw_screentone)

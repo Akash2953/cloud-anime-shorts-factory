@@ -217,12 +217,20 @@ class TestMixFinal(unittest.TestCase):
         self.assertIn("[aout]", graph)
         self.assertNotIn("sidechaincompress", graph)
         self.assertNotIn("aloop", graph)
+        # Regression: _VOICE_STEREO once escaped the duration as {{dur:.3f}}, which
+        # .format() emitted literally, so ffmpeg rejected the whole graph.
+        self.assertNotIn("{", graph)
+        self.assertNotIn("}", graph)
+        self.assertIn(f"atrim=0:duration={total:.3f}", graph)
+        # Voice is input 1 in the manga pipe layout (0 is the rawvideo pipe).
+        self.assertIn("[1:a]", graph)
 
     def test_graph_references_both_inputs_by_index(self):
         voice, fol, total = self._args()
         graph = mix_final(voice, fol, Path("m.wav"), total)
-        self.assertIn("[0:a]", graph)
+        # Manga pipe layout: 0 = rawvideo pipe, 1 = voice wav, 2 = music file.
         self.assertIn("[1:a]", graph)
+        self.assertIn("[2:a]", graph)
 
     def test_stereo_output(self):
         voice, fol, total = self._args()

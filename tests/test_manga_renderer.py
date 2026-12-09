@@ -368,9 +368,19 @@ def _make_beat(start_s: float = 0.0, end_s: float = 2.0, shot_index: int = 0):
     return b
 
 
-def _make_test_image(w: int = 1080, h: int = 1920) -> Path:
-    """Write a test PNG to a tmp file and return its Path."""
-    img = Image.new("RGB", (w, h), color=(120, 80, 60))
+def _make_test_image(w: int = 1080, h: int = 1920, noisy: bool = False) -> Path:
+    """Write a test PNG to a tmp file and return its Path.
+
+    Pass noisy=True for a spatially-varied image (random noise) so that tests
+    which measure std across a composite are not dominated by flat-channel spread.
+    """
+    if noisy:
+        import numpy as np
+        rng = np.random.default_rng(42)
+        arr = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        img = Image.fromarray(arr, "RGB")
+    else:
+        img = Image.new("RGB", (w, h), color=(120, 80, 60))
     p = Path(tempfile.mktemp(suffix=".png"))
     img.save(p)
     return p
@@ -410,17 +420,25 @@ class TestRenderNarrationBox:
         assert y + h <= 1500, f"Bottom edge {y + h} exceeds y≤1500 safe zone"
 
     def test_long_phrase_wrapped_width(self):
-        """Very long text must be wrapped; width must stay <= 900."""
-        _, draw = self._make_draw()
+        """Very long text must be wrapped; width must stay <= 900 and height must exceed single-line."""
+        _, draw_long = self._make_draw()
         long_text = (
             "a phrase that is much longer than the box width budget allows for and must be "
             "wrapped to multiple lines because it exceeds the maximum width of eight hundred "
             "and sixty pixels"
         )
-        x, y, w, h = render_narration_box(draw, long_text, 1300, "#2563EB")
-        assert w <= 900, f"Box width {w} exceeds 900 px"
-        assert h > 0, "Box height must be positive"
-        assert w > 0, "Box width must be positive"
+        x, y, long_w, long_h = render_narration_box(draw_long, long_text, 1300, "#2563EB")
+        assert long_w <= 900, f"Box width {long_w} exceeds 900 px"
+        assert long_h > 0, "Box height must be positive"
+        assert long_w > 0, "Box width must be positive"
+
+        # Verify wrapping actually happened: a single short word renders shorter.
+        _, draw_single = self._make_draw()
+        _, _, _, single_h = render_narration_box(draw_single, "Word", 1300, "#2563EB")
+        assert long_h > single_h, (
+            f"Long phrase box height ({long_h}) should exceed single-word height ({single_h}); "
+            "wrapping may not have occurred"
+        )
 
     def test_empty_string_no_raise(self):
         """render_narration_box must not raise for empty text."""
@@ -472,7 +490,10 @@ class TestRenderBeat:
     def _frame_array(self, layout, t_local, sfx_text="", narration="test narration"):
         shot = _make_shot(layout=layout, sfx_text=sfx_text, narration=narration)
         beat = _make_beat()
-        img_path = _make_test_image()
+        # A noisy source has intra-panel variance, so gutter/border ink shows up as a
+        # real std uplift. A flat colour image has all its variance in the R/G/B spread,
+        # which swamps the spatial difference between a 1-panel and 4-panel frame.
+        img_path = _make_test_image(noisy=True)
         try:
             result = render_beat(beat, shot, img_path, t_local, fps=24, accent="#2563EB")
             return result
@@ -507,10 +528,39 @@ class TestRenderBeat:
 
     # climax_burst: 4 visible regions after t=0.66
     def test_climax_burst_four_regions(self):
-        """climax_burst at t>=0.66: frame must not be uniform (4 panel regions)."""
-        arr = self._frame_array("climax_burst", 0.80)
-        # Frame must not be uniform — 4 panels means varied content.
-        assert arr.std() > 1.0, "climax_burst frame looks uniform (expected 4 panels)"
+        """climax_burst at t=0.70 renders the 2x2 paper-gutter cross; t=0.10 does not.
+
+        Structural check, not a std ratio: cover_crop downscales each quadrant of a
+        noisy source, which averages pixels and *lowers* variance, so a std comparison
+        measures the crop rather than the gutter. The gutter itself is unambiguous —
+        a vertical and a horizontal paper-coloured bar through the centre.
+        """
+        frame_4panel = self._frame_array("climax_burst", 0.70)
+        frame_1panel = self._frame_array("climax_burst", 0.10)
+
+        paper = np.array([246, 242, 233], dtype=int)
+        h, w = frame_4panel.shape[:2]
+
+        def paper_fraction(img, strip):
+            return (np.abs(strip.astype(int) - paper).sum(axis=-1) < 30).mean()
+
+        v_strip_4 = frame_4panel[h // 4:3 * h // 4, w // 2 - 3:w // 2 + 3]
+        h_strip_4 = frame_4panel[h // 2 - 3:h // 2 + 3, w // 4:3 * w // 4]
+        v_strip_1 = frame_1panel[h // 4:3 * h // 4, w // 2 - 3:w // 2 + 3]
+        h_strip_1 = frame_1panel[h // 2 - 3:h // 2 + 3, w // 4:3 * w // 4]
+
+        assert paper_fraction(frame_4panel, v_strip_4) > 0.9, (
+            "4-panel frame has no vertical paper gutter at the centre column"
+        )
+        assert paper_fraction(frame_4panel, h_strip_4) > 0.9, (
+            "4-panel frame has no horizontal paper gutter at the centre row"
+        )
+        assert paper_fraction(frame_1panel, v_strip_1) < 0.5, (
+            "1-panel frame unexpectedly has a paper gutter at the centre column"
+        )
+        assert paper_fraction(frame_1panel, h_strip_1) < 0.5, (
+            "1-panel frame unexpectedly has a paper gutter at the centre row"
+        )
 
     def test_climax_burst_one_panel_at_low_t(self):
         """climax_burst at t<0.33: single-panel frame."""
@@ -520,6 +570,32 @@ class TestRenderBeat:
         assert not np.array_equal(arr0, arr4), (
             "climax_burst t=0.10 and t=0.80 are identical"
         )
+
+    # climax_burst SFX lettering (spec §4): overshoot slam, 3-layer stroke, CJK glyphs
+    def test_climax_burst_sfx_renders_and_overshoots(self):
+        """sfx_text is drawn, and at t=0 (1.6–1.9× start) is larger than settled at t=0.70."""
+        k = "ドンッ"  # katakana that must not fall back to .notdef boxes
+        early = self._frame_array("climax_burst", 0.00, sfx_text=k)
+        settled = self._frame_array("climax_burst", 0.70, sfx_text=k)
+        none_early = self._frame_array("climax_burst", 0.00, sfx_text="")
+        none_settled = self._frame_array("climax_burst", 0.70, sfx_text="")
+
+        def changed_px(a, b):
+            return int((np.abs(a.astype(int) - b.astype(int)).sum(axis=2) > 30).sum())
+
+        early_px = changed_px(early, none_early)
+        settled_px = changed_px(settled, none_settled)
+        assert early_px > 1000, f"SFX missing at t=0 ({early_px} changed px)"
+        assert settled_px > 1000, f"SFX missing at t=0.70 ({settled_px} changed px)"
+        assert early_px > settled_px * 1.2, (
+            f"overshoot slam not shrinking: early {early_px}px vs settled {settled_px}px"
+        )
+
+    def test_climax_burst_sfx_is_stable_across_frames(self):
+        """Same text + same t renders identically (seeded randomness, no flicker)."""
+        a = self._frame_array("climax_burst", 0.50, sfx_text="ドンッ")
+        b = self._frame_array("climax_burst", 0.50, sfx_text="ドンッ")
+        assert np.array_equal(a, b), "SFX rendering is not deterministic for a fixed t"
 
     # quiet_ma: no narration box drawn — lower region has no strong ink border
     def test_quiet_ma_no_narration_box(self):

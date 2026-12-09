@@ -262,18 +262,18 @@ def foley(timeline: Timeline, *, sfx_events: list[tuple[float, str]],
 # Final mix: the ffmpeg graph the encode step consumes.
 
 _VOICE_STEREO = (
-    "aresample={rate},pan=stereo|c0=c0|c1=c0,apad,atrim=0:duration={{dur:.3f}},"
+    "aresample={rate},pan=stereo|c0=c0|c1=c0,apad,atrim=0:duration={dur:.3f},"
     "asetpts=PTS-STARTPTS"
 )
 
 _VOICE_ONLY_GRAPH = (
-    "[0:a]" + _VOICE_STEREO + ","
+    "[1:a]" + _VOICE_STEREO + ","
     "loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
 )
 
 _MIXED_GRAPH = (
-    "[0:a]" + _VOICE_STEREO + ",asplit=2[voice][key];"
-    "[1:a]aresample={rate},aloop=loop=-1:size=2e9,atrim=0:duration={dur:.3f},"
+    "[1:a]" + _VOICE_STEREO + ",asplit=2[voice][key];"
+    "[2:a]aresample={rate},aloop=loop=-1:size=2e9,atrim=0:duration={dur:.3f},"
     "afade=t=in:st=0:d={fade_in:.2f},"
     "afade=t=out:st={fade_out_start:.3f}:d={fade_out:.2f},"
     "volume={music_db}dB[mix];"
@@ -292,12 +292,14 @@ def mix_final(
 ) -> str:
     """The ffmpeg `-filter_complex` graph for the finished short.
 
-    Input 0 is the pre-mixed voice+foley wav (24 kHz mono) the caller writes by
-    summing `voice` and `foley_track`; input 1 is the music file. The voice is
-    resampled to 44.1 kHz and panned to stereo, the music is looped, trimmed,
-    faded and ducked under the voice via `sidechaincompress`, the two are mixed
-    with `normalize=0` (so the narration does not drop 6 dB for having a bed),
-    and `loudnorm` lands the short at -14 LUFS. Without music the graph is the
+    Input indices follow the manga pipe layout (manga_renderer._build_ffmpeg_cmd):
+    input 0 is the rawvideo pipe, input 1 is the pre-mixed voice+foley wav
+    (24 kHz mono) the caller writes by summing `voice` and `foley_track`, and
+    input 2 (mixed graph only) is the music file. The voice is resampled to
+    44.1 kHz and panned to stereo, the music is looped, trimmed, faded and
+    ducked under the voice via `sidechaincompress`, the two are mixed with
+    `normalize=0` (so the narration does not drop 6 dB for having a bed), and
+    `loudnorm` lands the short at -14 LUFS. Without music the graph is the
     voice alone through the same resample/stereo/loudnorm chain.
 
     Returns only the graph string; `total_s` is the track's real length, which

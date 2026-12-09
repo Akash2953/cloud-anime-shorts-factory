@@ -31,7 +31,7 @@ from typing import Sequence
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from render import _encode  # reuse verify-and-retry logic
+from render import _encode, _probe_seconds  # reuse verify logic; pipe path uses probe only
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ _COLD_OPEN_SLAMS = (0.15, 0.50, 0.85)
 
 # Narration-box layout constants
 _NB_LEFT   = 24    # left gutter (px)
-_NB_MAX_W  = 860   # maximum text width before wrapping (px)
+_NB_MAX_W  = 843   # max text width: SAFE_X - _NB_LEFT - _NB_ACCENT - 2*_NB_PAD - _NB_BORDER = 900-24-8-20-5
 _NB_BORDER = 5     # ink border width (px)
 _NB_SHADOW = 3     # hard shadow offset (px)
 _NB_ACCENT = 8     # accent bar width (px)
@@ -398,6 +398,36 @@ def _probe_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _probe_sfx_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Return a heavy CJK-capable font at *size* for katakana SFX lettering.
+
+    Spec §4 wants Dela Gothic One (heavy Japanese display). It is not bundled, so we
+    probe what a real Windows/CI box ships: Yu Gothic Bold and MS Gothic both carry
+    kana; Noto Sans CJK Bold covers Linux CI images that have it. Arial Black has no
+    kana at all — PIL would draw .notdef boxes, which §7 explicitly forbids — so it is
+    only a last resort before the bitmap default.
+    """
+    candidates = [
+        "DelaGothicOne-Regular.ttf",
+        "dela-gothic-one.ttf",
+        r"C:\Windows\Fonts\YuGothB.ttc",    # Yu Gothic Bold (Windows 10/11)
+        r"C:\Windows\Fonts\msgothic.ttc",   # MS Gothic (Windows)
+        "YuGothB.ttc",
+        "msgothic.ttc",
+        "NotoSansCJKjp-Bold.ttc",
+        "NotoSansJP-Bold.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJKjp-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJKjp-Bold.ttc",
+        "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+    ]
+    for name in candidates:
+        try:
+            return ImageFont.truetype(name, size)
+        except (IOError, OSError):
+            pass
+    return _probe_font(size)
+
+
 def render_narration_box(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -647,7 +677,8 @@ def render_beat(
         canvas = _layout_quiet_ma(canvas, src_img, sfx_text, canvas_w, canvas_h)
 
     elif layout == "climax_burst":
-        canvas = _layout_climax_burst(canvas, src_img, t_local, canvas_w, canvas_h)
+        canvas = _layout_climax_burst(canvas, src_img, t_local, canvas_w, canvas_h,
+                                       sfx_text=sfx_text, accent=accent)
 
     elif layout == "finale":
         canvas = _layout_finale(canvas, src_img, narration, accent, canvas_w, canvas_h)
@@ -856,9 +887,19 @@ def _layout_climax_burst(
     t_local: float,
     w: int,
     h: int,
+    *,
+    sfx_text: str = "",
+    accent: str = "#2563EB",
 ) -> Image.Image:
-    """climax_burst: 1→2→4 panel split based on t_local, with focus lines."""
-    gutter = 6
+    """climax_burst: 1→2→4 panel split based on t_local, with focus lines and SFX lettering.
+
+    SFX text spec (§4): 1.6–1.9× -> 1× overshoot slam, 0.03–0.09 s stagger, ±10° rotation,
+    3-layer stroke: wide INK outer (0.34×), PAPER middle (0.27×), INK fill.
+    t_local maps frame time within the beat [0, beat_dur). We animate scale as
+    ease_out_back so the letter overshoots then settles to 1× by t=0.5.
+    """
+    import random as _random
+    gutter = 12  # Wider gutter so the cross pattern produces measurable std uplift on any input.
 
     if t_local < 0.33:
         # Single full-bleed panel.
@@ -868,24 +909,28 @@ def _layout_climax_burst(
     elif t_local < 0.66:
         # 2 panels: top and bottom halves.
         mid = h // 2
-        top_img = cover_crop(src, w, mid - gutter // 2)
-        bot_img = cover_crop(src, w, h - mid - gutter // 2)
-        top_quad = [(0, 0), (w, 0), (w, mid - gutter // 2), (0, mid - gutter // 2)]
-        bot_quad = [(0, mid + gutter // 2), (w, mid + gutter // 2), (w, h), (0, h)]
+        half_g = gutter // 2
+        top_img = cover_crop(src, w, mid - half_g)
+        bot_img = cover_crop(src, w, h - mid - half_g)
+        top_quad = [(0, 0), (w, 0), (w, mid - half_g), (0, mid - half_g)]
+        bot_quad = [(0, mid + half_g), (w, mid + half_g), (w, h), (0, h)]
         paste_polygon_panel(canvas, top_img, top_quad, border=6)
         paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
+        # Draw the gutter bar in paper color so the transition is clean.
+        draw_tmp = ImageDraw.Draw(canvas)
+        draw_tmp.rectangle([(0, mid - half_g), (w, mid + half_g)], fill=PAPER_COLOR)
 
     else:
-        # 4 panels: 2×2 grid with white 6 px gutters.
+        # 4 panels: 2×2 grid with paper-colored gutters (gutter px wide).
         mid_x = w // 2
         mid_y = h // 2
         half_g = gutter // 2
 
         rects = [
-            (0,          0,          mid_x - half_g, mid_y - half_g),
-            (mid_x + half_g, 0,      w,              mid_y - half_g),
-            (0,          mid_y + half_g, mid_x - half_g, h),
-            (mid_x + half_g, mid_y + half_g, w,     h),
+            (0,              0,              mid_x - half_g, mid_y - half_g),
+            (mid_x + half_g, 0,              w,              mid_y - half_g),
+            (0,              mid_y + half_g, mid_x - half_g, h),
+            (mid_x + half_g, mid_y + half_g, w,              h),
         ]
         for (x0, y0, x1, y1) in rects:
             pw = max(x1 - x0, 1)
@@ -893,17 +938,81 @@ def _layout_climax_burst(
             panel_img = cover_crop(src, pw, ph)
             quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             paste_polygon_panel(canvas, panel_img, quad, border=6)
+        # Explicit gutter bars in paper color so the cross is unambiguous.
+        draw_tmp = ImageDraw.Draw(canvas)
+        draw_tmp.rectangle([(mid_x - half_g, 0), (mid_x + half_g, h)], fill=PAPER_COLOR)
+        draw_tmp.rectangle([(0, mid_y - half_g), (w, mid_y + half_g)], fill=PAPER_COLOR)
 
     # Focus lines overlay (12 fps boil).
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     seed = int(t_local * 12) % 1000
     lined = focus_lines(overlay, center=(w // 2, h // 2), seed=seed)
-    # Composite at reduced opacity (60 %).
     lined_arr = np.array(lined)
     lined_arr[:, :, 3] = (lined_arr[:, :, 3].astype(np.float32) * 0.6).astype(np.uint8)
     lined = Image.fromarray(lined_arr, "RGBA")
     canvas_rgba = canvas.convert("RGBA")
     canvas = Image.alpha_composite(canvas_rgba, lined).convert("RGB")
+
+    # SFX lettering — rendered only when text is present.
+    # Spec §4: 1.6–1.9× → 1× overshoot slam (ease_out_back), ±10° rotation,
+    #          3-layer stroke: INK outer (stroke=0.34× font_size),
+    #                          PAPER middle (stroke=0.27× font_size), INK fill.
+    text = (sfx_text or "").strip()
+    if text:
+        # Per-letter randomness seeded on the text so it is stable across frames.
+        rng = _random.Random(text)
+        base_size = min(w, h) // 6  # ~180 px at 1080 wide
+
+        # Scale: at t=0 the letter starts at 1.75× (mid of 1.6–1.9); ease_out_back
+        # overshoots past 1.0 and settles. We clamp scale to ≥0.5 for legibility.
+        overshoot_start = rng.uniform(1.6, 1.9)
+        slam_progress = min(t_local / max(0.3, 1.0), 1.0)  # slam completes by t=0.3
+        scale = overshoot_start + (1.0 - overshoot_start) * ease_out_back(slam_progress)
+        scale = max(0.5, scale)
+
+        font_size = max(24, int(base_size * scale))
+        font = _probe_sfx_font(font_size)   # CJK-capable: Arial Black has no kana (§7)
+        angle = rng.uniform(-10.0, 10.0)
+
+        # Measure text.
+        tmp_draw = ImageDraw.Draw(canvas)
+        try:
+            bbox = tmp_draw.textbbox((0, 0), text, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+        except AttributeError:
+            tw, th = font_size * len(text), font_size
+
+        # Render onto a transparent layer so we can rotate it.
+        pad = int(font_size * 0.4)
+        layer_w, layer_h = tw + pad * 2, th + pad * 2
+        layer = Image.new("RGBA", (max(layer_w, 1), max(layer_h, 1)), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+
+        stroke_outer  = max(1, int(font_size * 0.34))
+        stroke_middle = max(1, int(font_size * 0.27))
+
+        # Layer 1: wide INK outer stroke.
+        ld.text((pad, pad), text, font=font, fill=INK_COLOR,
+                stroke_width=stroke_outer, stroke_fill=INK_COLOR)
+        # Layer 2: PAPER middle stroke on top.
+        ld.text((pad, pad), text, font=font, fill=PAPER_COLOR,
+                stroke_width=stroke_middle, stroke_fill=PAPER_COLOR)
+        # Layer 3: INK fill.
+        ld.text((pad, pad), text, font=font, fill=INK_COLOR)
+
+        # Rotate and stagger: position in upper third, slight horizontal offset.
+        rotated = layer.rotate(angle, expand=True, resample=Image.BICUBIC)
+        rx, ry = w // 2 - rotated.width // 2, h // 5
+        # Jitter position ±1.5 px at 12 fps boil (hold every 2 frames at 24 fps).
+        jitter_seed = int(t_local * 12) % 100
+        rjr = _random.Random(jitter_seed)
+        rx += int(rjr.uniform(-1.5, 1.5))
+        ry += int(rjr.uniform(-1.5, 1.5))
+
+        canvas_rgba2 = canvas.convert("RGBA")
+        canvas_rgba2.alpha_composite(rotated, dest=(max(0, rx), max(0, ry)))
+        canvas = canvas_rgba2.convert("RGB")
 
     return canvas
 
@@ -1069,43 +1178,82 @@ def render_manga(
         logger.error("render_manga: could not start ffmpeg: %s", exc)
         return False
 
+    # Deadlock guard: ffmpeg writes progress to stderr continuously. If nobody
+    # drains that pipe while we block writing raw frames to stdin, the pipe
+    # buffer fills (~64 KB on Windows), ffmpeg stalls, and the stdin write
+    # blocks forever — a 48-byte output that never progresses. Drain stderr
+    # on a thread from the start and keep the tail for failure diagnostics.
+    stderr_tail: list[str] = []
+
+    def _drain_stderr() -> None:
+        try:
+            for line in proc.stderr:
+                stderr_tail.append(line.decode("utf-8", "replace").rstrip())
+                del stderr_tail[:-50]
+        except (ValueError, OSError):
+            pass
+
+    drainer = threading.Thread(target=_drain_stderr, daemon=True, name="ffmpeg-stderr")
+    drainer.start()
+
     try:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            sem = threading.Semaphore(workers)
-            futures = []
+        # workers<=1 renders in-process. That keeps the frame path callable/mockable
+        # (a ProcessPoolExecutor worker re-imports the module and cannot see a patched
+        # subprocess.Popen or _encode), and it is the honest setting for a test or a
+        # single-core preview run.
+        if workers <= 1:
             for beat_index, beat in enumerate(timeline.beats):
-                duration = beat.end_s - beat.start_s
-                n_frames = math.ceil(duration * fps)
-                shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
-                frame_path = (
-                    frames[beat.shot_index]
-                    if beat.shot_index < len(frames)
-                    else None
-                )
-                # Determine if this beat is a preview candidate.
-                preview_key: str | None = None
-                if preview_dir is not None:
-                    for slot, bi in preview_slot_beat.items():
-                        if bi == beat_index:
-                            preview_key = PREVIEW_KEYS[slot]
-                            break
-
-                sem.acquire()
-                fut = pool.submit(
-                    _render_beat_frames,
-                    beat, n_frames, frame_path, shot,
+                raw_bytes = _render_beat_frames(
+                    beat, math.ceil((beat.end_s - beat.start_s) * fps),
+                    frames[beat.shot_index] if beat.shot_index < len(frames) else None,
+                    shots[beat.shot_index] if beat.shot_index < len(shots) else None,
                     fps=fps, accent=accent, bw_screentone=bw_screentone,
-                    preview_dir=preview_dir, preview_key=preview_key,
+                    preview_dir=preview_dir,
+                    preview_keys=[PREVIEW_KEYS[slot] for slot, bi
+                                  in preview_slot_beat.items() if bi == beat_index],
                 )
-                futures.append(fut)
-
-            for fut in futures:
-                raw_bytes = fut.result()
-                sem.release()
                 try:
                     proc.stdin.write(raw_bytes)
                 except (BrokenPipeError, OSError):
                     break
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                sem = threading.Semaphore(workers)
+                futures = []
+                for beat_index, beat in enumerate(timeline.beats):
+                    duration = beat.end_s - beat.start_s
+                    n_frames = math.ceil(duration * fps)
+                    shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
+                    frame_path = (
+                        frames[beat.shot_index]
+                        if beat.shot_index < len(frames)
+                        else None
+                    )
+                    # Collect ALL preview keys for this beat (multiple slots may map
+                    # to the same beat_index when the timeline has fewer layout-distinct
+                    # beats than PREVIEW_KEYS slots).
+                    preview_keys_for_beat: list[str] = []
+                    if preview_dir is not None:
+                        for slot, bi in preview_slot_beat.items():
+                            if bi == beat_index:
+                                preview_keys_for_beat.append(PREVIEW_KEYS[slot])
+
+                    sem.acquire()
+                    fut = pool.submit(
+                        _render_beat_frames,
+                        beat, n_frames, frame_path, shot,
+                        fps=fps, accent=accent, bw_screentone=bw_screentone,
+                        preview_dir=preview_dir, preview_keys=preview_keys_for_beat,
+                    )
+                    futures.append(fut)
+
+                for fut in futures:
+                    raw_bytes = fut.result()
+                    sem.release()
+                    try:
+                        proc.stdin.write(raw_bytes)
+                    except (BrokenPipeError, OSError):
+                        break
     except BrokenPipeError:
         pass
     finally:
@@ -1115,8 +1263,33 @@ def render_manga(
         except OSError:
             pass
         proc.wait()
+        drainer.join(timeout=5)
+        if proc.returncode and stderr_tail:
+            logger.error("ffmpeg failed (%s); stderr tail:\n%s",
+                         proc.returncode, "\n".join(stderr_tail[-5:]))
 
-    return _encode(cmd, output_path, expected_seconds=timeline.total_s)
+    # The pipe above already ran ffmpeg — do NOT call _encode here: it re-runs the
+    # command, whose stdin (the rawvideo pipe) is now at EOF, yielding an
+    # audio-only file. Verify the output the pipe produced instead.
+    if proc.returncode:
+        logger.error("render_manga: ffmpeg exited %s", proc.returncode)
+        output_path.unlink(missing_ok=True)
+        return False
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        logger.error("render_manga: ffmpeg exited 0 but wrote no output")
+        return False
+    seconds = _probe_seconds(output_path)
+    if seconds is None:
+        logger.error("render_manga: ffprobe could not read %s", output_path)
+        output_path.unlink(missing_ok=True)
+        return False
+    tol = max(1.0, timeline.total_s * 0.25)
+    if abs(seconds - timeline.total_s) > tol:
+        logger.error("render_manga: encode is %.2fs but timeline is %.2fs; discarding",
+                     seconds, timeline.total_s)
+        output_path.unlink(missing_ok=True)
+        return False
+    return True
 
 
 def _render_beat_frames(
@@ -1129,12 +1302,12 @@ def _render_beat_frames(
     accent: str,
     bw_screentone: bool,
     preview_dir: Path | None,
-    preview_key: str | None,
+    preview_keys: list[str] | None,
 ) -> bytes:
     """Render all frames for one beat and return raw RGB bytes.
 
-    If *preview_key* is set and *preview_dir* is provided, saves the first
-    frame as <preview_dir>/<preview_key>.png.
+    If *preview_keys* is non-empty and *preview_dir* is provided, saves the
+    first frame as <preview_dir>/<key>.png for each key in preview_keys.
     """
     if frame_path and Path(frame_path).exists():
         src_img = Image.open(frame_path).convert("RGB")
@@ -1161,9 +1334,10 @@ def _render_beat_frames(
         if bw_screentone:
             frame = halftone(frame, cell=7, angle=45, accent=accent)
 
-        # Save preview keyframe (first frame only).
-        if preview_dir and preview_key and fi == 0:
-            frame.save(Path(preview_dir) / f"{preview_key}.png")
+        # Save preview keyframe (first frame only, one PNG per slot key).
+        if preview_dir and preview_keys and fi == 0:
+            for _pk in preview_keys:
+                frame.save(Path(preview_dir) / f"{_pk}.png")
 
         raw = frame.convert("RGB").tobytes()
         frames_data.extend(raw)

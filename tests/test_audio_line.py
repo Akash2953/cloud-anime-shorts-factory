@@ -22,6 +22,9 @@ from scenes import character_gender, _template_shots
 CFG = {
     "KOKORO_VOICE": "af_heart", "PREFERRED_SECONDS": 55.0, "MIN_SECONDS": 45.0,
     "MAX_SECONDS": 75.0, "IMAGE_STRATEGY": "edit", "SERIES_PARTS": 1,
+    # These pipeline tests patch render_narration (legacy path); pin the engine so
+    # the manga default doesn't reroute them into a real render.
+    "RENDERER": "slideshow",
     "CTA_SECONDS": 0, "MUSIC_ENABLED": False, "WORD_CAPTIONS": False,
 }
 

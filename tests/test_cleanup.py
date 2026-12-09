@@ -20,6 +20,9 @@ from scenes import _template_shots
 CFG = {
     "KOKORO_VOICE": "af_heart", "PREFERRED_SECONDS": 55.0, "MIN_SECONDS": 45.0,
     "MAX_SECONDS": 75.0, "IMAGE_STRATEGY": "edit", "SERIES_PARTS": 1,
+    # These tests drive the legacy slideshow path (fake_render patches render_narration);
+    # pin it so the manga default doesn't reroute them into a real render.
+    "RENDERER": "slideshow",
     "CTA_SECONDS": 0, "MUSIC_ENABLED": False, "WORD_CAPTIONS": False, "THUMBNAIL": False,
     "PUBLISH_PRIVACY": "public", "CLEANUP_AFTER_UPLOAD": True,
     "YOUTUBE_CLIENT_ID": "id", "YOUTUBE_CLIENT_SECRET": "secret",

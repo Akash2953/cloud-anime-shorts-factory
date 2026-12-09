@@ -158,4 +158,11 @@ def load_config() -> dict:
         # Delete frames/captions/audio/MP4 once the upload succeeds. Off keeps them for a manual
         # re-render (`--reuse-frames`); on, a run leaves nothing behind but the video on YouTube.
         "CLEANUP_AFTER_UPLOAD": os.environ.get("CLEANUP_AFTER_UPLOAD", "true").lower() == "true",
+        # Render engine (Task 5): "manga" (default) runs the PIL/NumPy manga-panels compositor;
+        # "slideshow" restores the legacy FFmpeg Ken Burns path. The manga path derives beat
+        # timing from build_timeline; the slideshow path keeps beat_track so captions align.
+        "RENDERER": os.environ.get("RENDERER", "manga").lower(),
+        # Manga B&W screentone mode (Task 5): true converts every frame to 45° AM halftone
+        # with a single flat spot colour. Equivalent to --bw-screentone on the CLI.
+        "MANGA_BW": os.environ.get("MANGA_BW", "false").lower() == "true",
     }
