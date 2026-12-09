@@ -484,6 +484,25 @@ class TestRenderNarrationBox:
 # render_beat
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# paper_canvas cache (render-speed fix: per-frame regen cost ~50ms x 1300)
+# ---------------------------------------------------------------------------
+
+def test_paper_canvas_returns_copy_so_callers_can_mutate():
+    a = paper_canvas(64, 64, seed=7)
+    a[0, 0] = (1, 2, 3)
+    b = paper_canvas(64, 64, seed=7)
+    assert tuple(b[0, 0]) != (1, 2, 3)
+
+
+def test_paper_canvas_same_seed_same_canvas():
+    assert np.array_equal(paper_canvas(64, 64, seed=3), paper_canvas(64, 64, seed=3))
+
+
+def test_paper_canvas_different_seed_different_canvas():
+    assert not np.array_equal(paper_canvas(64, 64, seed=3), paper_canvas(64, 64, seed=4))
+
+
 class TestRenderBeat:
     """Tests for render_beat layout dispatch."""
 

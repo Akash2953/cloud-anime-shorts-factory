@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import subprocess
 import threading
 from concurrent.futures import ProcessPoolExecutor
@@ -100,20 +101,34 @@ def ease_out_back(t: float, overshoot: float = 1.70158) -> float:
 # paper_canvas
 # ---------------------------------------------------------------------------
 
+_PAPER_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
+
+
 def paper_canvas(w: int, h: int, seed: int = 0) -> np.ndarray:
     """Return a uint8 (h, w, 3) array: paper base #F6F2E9 + seeded grain.
 
     Grain amplitude is 10 % of the 0-255 range (≈ 25.5 max swing), giving a
     realistic inkjet/offset-print texture while keeping the mean within ±8
     of the target paper color per channel.
+
+    Results are cached per (w, h, seed): the canvas is identical for every
+    frame of a beat, and regenerating 2M float32 noise samples costs ~50 ms
+    — ×1,300 frames that alone was a minute of render time. A copy is
+    returned so callers may mutate their array safely.
     """
+    key = (w, h, seed)
+    cached = _PAPER_CACHE.get(key)
+    if cached is not None:
+        return cached.copy()
     rng = np.random.default_rng(seed)
     base = np.array(PAPER_COLOR, dtype=np.float32)
     canvas = np.full((h, w, 3), base, dtype=np.float32)
     # 10 % amplitude grain on each channel independently.
     noise = rng.uniform(-25.5, 25.5, (h, w, 3)).astype(np.float32)
     canvas = np.clip(canvas + noise, 0, 255).astype(np.uint8)
-    return canvas
+    if len(_PAPER_CACHE) < 8:  # bound memory: at most a few canvases (~6 MB each)
+        _PAPER_CACHE[key] = canvas
+    return canvas.copy()
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +162,23 @@ def cover_crop(
     left = max(0, min(left, max_x))
     top  = max(0, min(top,  max_y))
     return scaled.crop((left, top, left + w, top + h))
+
+
+def _cover_scaled(img: Image.Image, w: int, h: int) -> Image.Image:
+    """Scale *img* once to cover (w, h) (LANCZOS) and return the scaled image.
+
+    For multi-panel layouts: scale once, then crop each panel's rect out of
+    the result — far cheaper than cover-cropping the full source per panel
+    (each LANCZOS scale of a 1472×2624 frame costs ~20 ms; ×4 panels ×1,300
+    frames dominated the climax render).
+    """
+    src_w, src_h = img.size
+    scale = max(w / src_w, h / src_h)
+    new_w = math.ceil(src_w * scale)
+    new_h = math.ceil(src_h * scale)
+    if (new_w, new_h) == (src_w, src_h):
+        return img
+    return img.resize((new_w, new_h), Image.LANCZOS)
 
 
 # ---------------------------------------------------------------------------
@@ -223,8 +255,13 @@ def paste_polygon_panel(
     if bbox_w <= 0 or bbox_h <= 0:
         return
 
-    # Resize source image to bbox dimensions.
-    img_resized = img.resize((bbox_w, bbox_h), Image.LANCZOS).convert("RGB")
+    # Resize source image to bbox dimensions. Skipped when already at target
+    # size: a LANCZOS resample to the same size is a pure no-op that costs
+    # ~15 ms per panel (the climax 4-panel branch paid it 8× per frame).
+    if img.size == (bbox_w, bbox_h):
+        img_resized = img.convert("RGB") if img.mode != "RGB" else img
+    else:
+        img_resized = img.resize((bbox_w, bbox_h), Image.LANCZOS).convert("RGB")
 
     # Build a mask for the quad (relative to bbox origin).
     mask = Image.new("L", (bbox_w, bbox_h), 0)
@@ -251,7 +288,10 @@ def paste_polygon_panel(
         in_x1, in_y1 = max(inset_xs), max(inset_ys)
         in_w = max(in_x1 - in_x0, 1)
         in_h = max(in_y1 - in_y0, 1)
-        img_inner = img.resize((in_w, in_h), Image.LANCZOS).convert("RGB")
+        if img.size == (in_w, in_h):
+            img_inner = img.convert("RGB") if img.mode != "RGB" else img
+        else:
+            img_inner = img.resize((in_w, in_h), Image.LANCZOS).convert("RGB")
         inner_mask = Image.new("L", (in_w, in_h), 0)
         inner_mask_draw = ImageDraw.Draw(inner_mask)
         rel_inset = [(x - in_x0, y - in_y0) for x, y in inset_quad]
@@ -632,6 +672,7 @@ def render_beat(
     accent: str = "#2563EB",
     canvas_w: int = WIDTH,
     canvas_h: int = HEIGHT,
+    src_img: Image.Image | None = None,
 ) -> np.ndarray:
     """Render one frame for *beat* at beat-local time *t_local* (seconds).
 
@@ -647,12 +688,15 @@ def render_beat(
       finale       — full-bleed Ken Burns + render_narration_box at y=1200.
       (default)    — full-bleed Ken Burns.
     """
-    # Load source image.
-    if img_path and Path(img_path).exists():
-        src_img = Image.open(img_path).convert("RGB")
-    else:
-        arr = paper_canvas(canvas_w, canvas_h, seed=0)
-        src_img = Image.fromarray(arr)
+    # Load source image. Callers rendering many frames of one beat pass
+    # src_img pre-loaded: re-decoding a multi-MB PNG per frame (~25 ms ×
+    # 1,300 frames) was a third of the render time.
+    if src_img is None:
+        if img_path and Path(img_path).exists():
+            src_img = Image.open(img_path).convert("RGB")
+        else:
+            arr = paper_canvas(canvas_w, canvas_h, seed=0)
+            src_img = Image.fromarray(arr)
 
     layout = getattr(shot, "layout", "panel") if shot else "panel"
     narration = getattr(shot, "narration", "") or getattr(beat, "narration", "")
@@ -907,11 +951,14 @@ def _layout_climax_burst(
         canvas.paste(base, (0, 0))
 
     elif t_local < 0.66:
-        # 2 panels: top and bottom halves.
+        # 2 panels: top and bottom halves. Scale once, crop both halves.
         mid = h // 2
         half_g = gutter // 2
-        top_img = cover_crop(src, w, mid - half_g)
-        bot_img = cover_crop(src, w, h - mid - half_g)
+        scaled = _cover_scaled(src, w, h)
+        sx = (scaled.width - w) // 2
+        sy = (scaled.height - h) // 2
+        top_img = scaled.crop((sx, sy, sx + w, sy + mid - half_g))
+        bot_img = scaled.crop((sx, sy + mid + half_g, sx + w, sy + h))
         top_quad = [(0, 0), (w, 0), (w, mid - half_g), (0, mid - half_g)]
         bot_quad = [(0, mid + half_g), (w, mid + half_g), (w, h), (0, h)]
         paste_polygon_panel(canvas, top_img, top_quad, border=6)
@@ -922,9 +969,13 @@ def _layout_climax_burst(
 
     else:
         # 4 panels: 2×2 grid with paper-colored gutters (gutter px wide).
+        # Scale once to cover the canvas, then crop the four quadrant rects.
         mid_x = w // 2
         mid_y = h // 2
         half_g = gutter // 2
+        scaled = _cover_scaled(src, w, h)
+        sx = (scaled.width - w) // 2
+        sy = (scaled.height - h) // 2
 
         rects = [
             (0,              0,              mid_x - half_g, mid_y - half_g),
@@ -933,9 +984,7 @@ def _layout_climax_burst(
             (mid_x + half_g, mid_y + half_g, w,              h),
         ]
         for (x0, y0, x1, y1) in rects:
-            pw = max(x1 - x0, 1)
-            ph = max(y1 - y0, 1)
-            panel_img = cover_crop(src, pw, ph)
+            panel_img = scaled.crop((sx + x0, sy + y0, sx + x1, sy + y1))
             quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             paste_polygon_panel(canvas, panel_img, quad, border=6)
         # Explicit gutter bars in paper color so the cross is unambiguous.
@@ -1217,6 +1266,9 @@ def render_manga(
                 except (BrokenPipeError, OSError):
                     break
         else:
+            # Never oversubscribe: 4 workers on a 2-core CI runner thrash CPU
+            # and memory (each in-flight beat buffers full-res RGB frames).
+            workers = max(1, min(workers, os.cpu_count() or 1))
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 sem = threading.Semaphore(workers)
                 futures = []
@@ -1323,10 +1375,11 @@ def _render_beat_frames(
     for fi in range(n_frames):
         t_local = fi / max(fps, 1)
 
-        # Use render_beat for the full layout dispatch.
+        # Use render_beat for the full layout dispatch. Pass the already-loaded
+        # image so render_beat does not re-decode the PNG on every frame.
         frame_arr = render_beat(
             beat, shot, frame_path, t_local,
-            fps=fps, accent=accent,
+            fps=fps, accent=accent, src_img=src_img,
         )
         frame = Image.fromarray(frame_arr, "RGB")
 
