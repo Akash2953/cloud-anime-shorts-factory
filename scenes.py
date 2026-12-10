@@ -208,7 +208,7 @@ _CHARACTER_POOL = (
      "a green hooded jacket", "a charcoal waxed coat"),
     ("with a red scarf", "with a paper mask", "with glowing goggles",
      "with a knitted beanie", "with a worn satchel", "with silver rings",
-     "with a bandaged hand", "with headphones around the neck",
+     "with a bandaged hand",
      "with a cracked wristwatch", "with a soy-sauce stain on the sleeve"),
 )
 
@@ -249,7 +249,7 @@ def genre_costume(genre_name: str) -> str:
     """An era-appropriate costume fragment for non-modern genres, else "".
 
     The random `_CHARACTER_POOL` dresses every protagonist in modern clothes (track jacket,
-    school blazer, headphones). In a feudal or fantasy world that signature is an anachronism
+    school blazer). In a feudal or fantasy world that signature is an anachronism
     in every frame. Genres whose world is modern (and unknown ones) keep the pool as-is.
     Deterministic per genre name, so an arc in one world keeps one costume.
     """
@@ -272,6 +272,21 @@ def _genre_character_signature(character: str, genre_name: str) -> str:
         return character
     person = (character or "").split(" in ")[0].strip() or _CHARACTER_POOL[0][0]
     return f"{person} {costume}"
+
+
+def migrate_character_signature(character: str, genre_name: str) -> str:
+    """Remove a stored modern headphone token and swap in the genre costume.
+
+    Arcs planned before the pool purge may already have a headphone-wearing
+    signature pinned in state.json. Strip that token even for modern genres;
+    for era genres, replacing the whole costume also removes hooded/modern
+    garments that would otherwise survive in every stored prompt.
+    """
+    cleaned = re.sub(r"\s*with headphones around the neck\b", "", character or "", flags=re.I)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,")
+    if genre_costume(genre_name):
+        return _genre_character_signature(cleaned, genre_name)
+    return cleaned
 
 
 def character_gender(signature: str) -> str:
@@ -1633,11 +1648,11 @@ def plan_shorts_detailed(
         lo = hi = 1
         total_parts = max(1, min(int(total_parts), MAX_PARTS))
         part = max(1, min(int(part), total_parts))
-    if genre and genre_costume(genre.name):
+    if genre:
         # The seeded modern costume pool would put a school blazer on a samurai: swap the
         # costume for the genre's era dress before anything pins the signature (planner
         # instruction and anchor_prompt alike), keeping the seeded person descriptor.
-        character = _genre_character_signature(character, genre.name)
+        character = migrate_character_signature(character, genre.name)
     system = PLAN_SYSTEM_PROMPT_DETAILED.replace("__CHARACTER_SIGNATURE__",
                                                  _signature_instruction(character))
     user = f"Theme/story idea: {theme}"

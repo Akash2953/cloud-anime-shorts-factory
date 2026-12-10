@@ -29,7 +29,7 @@ from render import render_narration
 # captions is imported lazily inside run_pipeline; an offline or fast-iteration run that doesn't
 # have faster-whisper installed shouldn't pay its import cost on startup.
 from scenes import (MAX_PARTS, Shot, character_gender, genre_by_name, make_character, next_genre,
-                    opening_line, plan_arc, plan_shorts_detailed,
+                    migrate_character_signature, opening_line, plan_arc, plan_shorts_detailed,
                     reuse_image_refs, shots_for_duration, title_from_line, unique_prompts,
                     _validate_title as validate_title,
                     validate_story_position, words_for_duration)
@@ -277,7 +277,7 @@ def resolve_part(cfg: dict, state: dict, *, part: int | None = None,
                 series["total_parts"] = total_parts
             # An in-flight arc keeps the protagonist it opened with, even for state written before
             # a character was pinned: a signature regenerated from the id is stable either way.
-            series.setdefault("character", make_character(series.get("id", "arc")))
+            series["character"] = migrate_character_signature(series.get("character") or make_character(series.get("id", "arc")), series.get("genre", ""))
             state["series"] = series
             logger.info("Continuing series %s — part %d/%d (%d shots)",
                         series.get("id"), index + 1, total_parts, len(shots))
@@ -301,7 +301,7 @@ def resolve_part(cfg: dict, state: dict, *, part: int | None = None,
     if index == 0:
         character = make_character(today_key())
     else:
-        character = series.setdefault("character", make_character(series.get("id", "arc")))
+        character = series["character"] = migrate_character_signature(series.get("character") or make_character(series.get("id", "arc")), series.get("genre", ""))
     # The genre is drawn per story, not per part: an arc stays in the world it opened in, and a
     # new story takes the next genre this cycle has not used. Passing nothing (the old behaviour)
     # left the planner with no world to write in, so every request came back dark fantasy.
@@ -483,8 +483,10 @@ def run_pipeline(*, render_only: bool = False,
     strategy = cfg.get("IMAGE_STRATEGY", "edit")
     # The arc's own protagonist. For state written before a character was pinned, regenerate it
     # deterministically from the arc id so an old run still conditions on one consistent face.
-    character = ((state.get("series") or {}).get("character")
-                 or make_character((state.get("series") or {}).get("id", "arc")))
+    _stored_series = state.get("series") or {}
+    character = migrate_character_signature(
+        _stored_series.get("character") or make_character(_stored_series.get("id", "arc")),
+        _stored_series.get("genre", ""))
     series = state.get("series") or {}
     voice = resolve_voice(cfg, series, character)
     if series:

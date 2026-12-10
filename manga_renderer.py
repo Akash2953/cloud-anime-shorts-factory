@@ -45,6 +45,8 @@ PAPER_COLOR = (246, 242, 233)   # #F6F2E9
 INK_COLOR   = (18,  18,  22)    # #121216
 SHADOW_OFFSET = 8               # px; hard drop-shadow under each panel
 BORDER_WIDTH  = 7               # px; default ink border around panels
+PANEL_GUTTER  = 18              # px; clean paper gutter between manga panels
+SFX_PAD       = 40              # px; SFX must stay this far from every frame edge
 
 WIDTH, HEIGHT = 1080, 1920
 FPS_DEFAULT   = 24
@@ -740,7 +742,7 @@ def render_beat(
         canvas = _layout_eye_insert(canvas, src_img, canvas_w, canvas_h)
 
     elif layout == "quiet_ma":
-        canvas = _layout_quiet_ma(canvas, src_img, sfx_text, canvas_w, canvas_h)
+        canvas = _layout_quiet_ma(canvas, src_img, sfx_text, canvas_w, canvas_h, t_local=t_local)
 
     elif layout == "climax_burst":
         canvas = _layout_climax_burst(canvas, src_img, t_local, canvas_w, canvas_h,
@@ -756,7 +758,111 @@ def render_beat(
         frame = ken_burns_frame(src_img, frame_idx, total_frames)
         canvas = cover_crop(frame, canvas_w, canvas_h)
 
+    # Continuous subtle motion on every beat (quiet_ma animates internally).
+    if layout != "quiet_ma":
+        canvas = _apply_motion(canvas, t_local, seed=getattr(beat, "shot_index", 0))
+    # Manga narration box on every beat with spoken text (not just finale).
+    canvas = _draw_narration_everywhere(canvas, shot, beat, accent)
+    if layout == "finale":
+        canvas = _draw_end_card(canvas, _end_card_text(shot))
+
     return np.array(canvas.convert("RGB"), dtype=np.uint8)
+
+
+
+def _clamp_sfx_pos(x, y, w, h, tw, th):
+    """Clamp an SFX origin so the whole text box stays >= SFX_PAD inside frame."""
+    x = max(SFX_PAD, min(int(x), max(SFX_PAD, w - tw - SFX_PAD)))
+    y = max(SFX_PAD, min(int(y), max(SFX_PAD, h - th - SFX_PAD)))
+    return x, y
+
+
+def _motion_overlay(w, h, t_local=0.0, seed=0):
+    """Animated rain/speed streaks; positions advance with beat-local t (12 fps boil)."""
+    q = int(max(t_local, 0.0) * 12)
+    rng = np.random.default_rng(seed * 100003 + q)
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    drift = q * 37
+    for _ in range(70):
+        x = int(rng.integers(0, w))
+        y = int((int(rng.integers(0, h)) + drift) % h)
+        length = int(rng.integers(40, 130))
+        alpha = int(rng.integers(50, 120))
+        draw.line([(x, y), (x - length // 5, y + length)], fill=(255, 255, 255, alpha), width=int(rng.integers(1, 3)))
+    return layer
+
+
+def _apply_motion(canvas, t_local=0.0, seed=0):
+    rgba = canvas.convert("RGBA")
+    rgba.alpha_composite(_motion_overlay(canvas.width, canvas.height, t_local, seed))
+    return rgba.convert("RGB")
+
+
+def _narration_text(shot, beat):
+    speech = getattr(shot, "speech", None) if shot else None
+    text = (speech if isinstance(speech, str) else "") or getattr(shot, "narration", "") or getattr(beat, "narration", "")
+    text = " ".join((text or "").split()).strip()
+    if not text or text.lower().strip(" .\"'") in {"none", "silent", "n/a", "-", "—"}:
+        return ""
+    return text
+
+
+def _draw_narration_everywhere(canvas, shot, beat, accent):
+    text = _narration_text(shot, beat)
+    if text:
+        render_narration_box(ImageDraw.Draw(canvas), text, 1200, accent)
+    return canvas
+
+
+def _end_card_text(shot):
+    explicit = (getattr(shot, "end_card_text", "") or "").strip() if shot else ""
+    if explicit:
+        return explicit
+    part = getattr(shot, "part_number", None) if shot else None
+    total = getattr(shot, "total_parts", None) if shot else None
+    if part and total and int(part) < int(total):
+        return f"TO BE CONTINUED — PART {int(part) + 1}"
+    return "TO BE CONTINUED"
+
+
+def _draw_end_card(canvas, text):
+    """Styled manga cliffhanger card in the bottom margin (inside 40px padding)."""
+    w, h = canvas.width, canvas.height
+    font = _probe_sfx_font(54)
+    draw = ImageDraw.Draw(canvas)
+    x0, y0, x1, y1 = SFX_PAD, h - 190, w - SFX_PAD, h - SFX_PAD
+    draw.rectangle([x0, y0, x1, y1], fill=PAPER_COLOR, outline=INK_COLOR, width=6)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((x0 + x1 - tw) // 2, (y0 + y1 - th) // 2 - bbox[1]), text, font=font, fill=INK_COLOR)
+    return canvas
+
+
+def _slash_and_shake(canvas, t_local, w, h):
+    """Diagonal white blade flash + 4-frame-class shake on the climax impact."""
+    progress = min(max((t_local - 0.66) / 0.34, 0.0), 1.0)
+    out = canvas
+    if progress < 0.35:  # ~4 frames at 24fps across the final third
+        q = int(t_local * 24)
+        dx = 7 if q % 2 == 0 else -7
+        dy = -5 if q % 2 == 0 else 5
+        shifted = Image.new("RGB", (w, h), PAPER_COLOR)
+        shifted.paste(out, (dx, dy))
+        out = shifted
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    alpha = int(230 * (1.0 - progress))
+    t = min(progress * 1.6, 1.0)
+    cx, cy = w // 2, h // 2
+    half_len = int(w * 0.55 * t)
+    band = 26
+    draw.polygon([(cx - half_len, cy + half_len // 3 - band), (cx + half_len, cy - half_len // 3 - band),
+                  (cx + half_len, cy - half_len // 3 + band), (cx - half_len, cy + half_len // 3 + band)],
+                 fill=(255, 255, 255, alpha))
+    rgba = out.convert("RGBA")
+    rgba.alpha_composite(layer)
+    return rgba.convert("RGB")
 
 
 # ---------------------------------------------------------------------------
@@ -781,12 +887,13 @@ def _layout_cold_open(
         if t_local >= slam_t:
             n_visible += 1
 
-    panel_h = h // 4
-    gutter = 6
+    gutter = PANEL_GUTTER
+    panel_h = (h - gutter * 3) // 4
+    focus_y = (0.08, 0.38, 0.62, 0.92)
 
     for i in range(n_visible):
-        y0 = i * panel_h
-        y1 = y0 + panel_h - gutter
+        y0 = i * (panel_h + gutter)
+        y1 = y0 + panel_h
         # Ease scale: first panel always at 1.0; subsequent panels animate from
         # their slam timestamp.
         if i == 0:
@@ -807,7 +914,7 @@ def _layout_cold_open(
         ph1 = min(cy + scaled_h // 2, h - 1)
         quad = [(0, ph0), (w, ph0), (w, ph1), (0, ph1)]
 
-        panel_img = cover_crop(src, w, max(ph1 - ph0, 1))
+        panel_img = cover_crop(src, w, max(ph1 - ph0, 1), focus=(0.5, focus_y[i]))
         paste_polygon_panel(canvas, panel_img, quad, border=6)
 
     return canvas
@@ -819,8 +926,8 @@ def _layout_triptych(
     w: int,
     h: int,
 ) -> Image.Image:
-    """triptych: 3 stacked horizontal panels with 10 px ink gutters."""
-    gutter = 10
+    """triptych: 3 stacked horizontal panels with 18 px paper gutters."""
+    gutter = PANEL_GUTTER
     total_gutter = gutter * 2
     panel_h = (h - total_gutter) // 3
 
@@ -866,8 +973,8 @@ def _layout_split_slant(
     top_h = max(mid + slant // 2, 1)
     bot_h = max(h - (mid - slant // 2), 1)
 
-    top_img = cover_crop(src, w, top_h)
-    bot_img = cover_crop(src, w, bot_h)
+    top_img = cover_crop(src, w, top_h, focus=(0.5, 0.15))
+    bot_img = cover_crop(src, w, bot_h, focus=(0.5, 0.85))
 
     paste_polygon_panel(canvas, top_img, top_quad, border=6)
     paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
@@ -919,6 +1026,8 @@ def _layout_quiet_ma(
     sfx_text: str,
     w: int,
     h: int,
+    *,
+    t_local: float = 0.0,
 ) -> Image.Image:
     """quiet_ma: single full-bleed panel, SFX text in white-outlined bold, NO narration box."""
     base = cover_crop(src, w, h)
@@ -928,9 +1037,9 @@ def _layout_quiet_ma(
     # (without a CJK font, PIL draws tofu boxes).
     text = sfx_text.strip()
     if not text:
-        return canvas  # quiet_ma with no SFX: just the full-bleed panel
+        return _apply_motion(canvas, t_local, seed=0)
 
-    font = _probe_font(64)
+    font = _probe_sfx_font(64)
     draw = ImageDraw.Draw(canvas)
 
     # Measure text for centring.
@@ -941,18 +1050,16 @@ def _layout_quiet_ma(
     except AttributeError:
         tw, th = len(text) * 32, 64
 
-    # Place SFX in lower-right negative space, away from face zone (top 55%),
-    # not dead-centre over the character's face.
-    tx = min(int(w * 0.55), max(0, w - tw - 24))
-    ty = int(h * 0.70)   # lower third
+    # Lower-right negative space, away from the face zone (top 55%), clamped
+    # with >= SFX_PAD padding on every edge so it can never clip.
+    tx, ty = _clamp_sfx_pos(int(w * 0.55), int(h * 0.70), w, h, tw, th)
 
     # White outline by drawing 8 offset copies first.
     for ox, oy in [(-3,0),(3,0),(0,-3),(0,3),(-2,-2),(2,-2),(-2,2),(2,2)]:
         draw.text((tx + ox, ty + oy), text, font=font, fill=(255, 255, 255))
     # Ink fill on top.
     draw.text((tx, ty), text, font=font, fill=INK_COLOR)
-
-    return canvas
+    return _apply_motion(canvas, t_local, seed=0)
 
 
 def _layout_climax_burst(
@@ -973,7 +1080,7 @@ def _layout_climax_burst(
     ease_out_back so the letter overshoots then settles to 1× by t=0.5.
     """
     import random as _random
-    gutter = 12  # Wider gutter so the cross pattern produces measurable std uplift on any input.
+    gutter = PANEL_GUTTER
 
     if t_local < 0.33:
         # Single full-bleed panel.
@@ -987,15 +1094,12 @@ def _layout_climax_burst(
         scaled = _cover_scaled(src, w, h)
         sx = (scaled.width - w) // 2
         sy = (scaled.height - h) // 2
-        top_img = scaled.crop((sx, sy, sx + w, sy + mid - half_g))
-        bot_img = scaled.crop((sx, sy + mid + half_g, sx + w, sy + h))
+        top_img = cover_crop(src, w, mid - half_g, focus=(0.5, 0.15))
+        bot_img = cover_crop(src, w, h - mid - half_g, focus=(0.5, 0.85))
         top_quad = [(0, 0), (w, 0), (w, mid - half_g), (0, mid - half_g)]
         bot_quad = [(0, mid + half_g), (w, mid + half_g), (w, h), (0, h)]
         paste_polygon_panel(canvas, top_img, top_quad, border=6)
         paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
-        # Draw the gutter bar in paper color so the transition is clean.
-        draw_tmp = ImageDraw.Draw(canvas)
-        draw_tmp.rectangle([(0, mid - half_g), (w, mid + half_g)], fill=PAPER_COLOR)
 
     else:
         # 4 panels: 2×2 grid with paper-colored gutters (gutter px wide).
@@ -1013,14 +1117,15 @@ def _layout_climax_burst(
             (0,              mid_y + half_g, mid_x - half_g, h),
             (mid_x + half_g, mid_y + half_g, w,              h),
         ]
-        for (x0, y0, x1, y1) in rects:
-            panel_img = scaled.crop((sx + x0, sy + y0, sx + x1, sy + y1))
+        focuses = [(0.25, 0.15), (0.75, 0.15), (0.25, 0.85), (0.75, 0.85)]
+        for (x0, y0, x1, y1), foc in zip(rects, focuses):
+            panel_img = cover_crop(src, x1 - x0, y1 - y0, focus=foc)
             quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             paste_polygon_panel(canvas, panel_img, quad, border=6)
-        # Explicit gutter bars in paper color so the cross is unambiguous.
-        draw_tmp = ImageDraw.Draw(canvas)
-        draw_tmp.rectangle([(mid_x - half_g, 0), (mid_x + half_g, h)], fill=PAPER_COLOR)
-        draw_tmp.rectangle([(0, mid_y - half_g), (w, mid_y + half_g)], fill=PAPER_COLOR)
+
+    # Sword-draw impact: silent beat reads in the composition, then slash+shake.
+    if t_local >= 0.66:
+        canvas = _slash_and_shake(canvas, t_local, w, h)
 
     # Focus lines overlay (12 fps boil).
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -1083,16 +1188,17 @@ def _layout_climax_burst(
         # Rotate and stagger: upper-right corner, off dead-centre so the slam
         # lettering never sits on the character's face.
         rotated = layer.rotate(angle, expand=True, resample=Image.BICUBIC)
-        rx = min(w * 2 // 3 - rotated.width // 2, max(0, w - rotated.width - 24))
-        ry = int(h * 0.08)
-        # Jitter position ±1.5 px at 12 fps boil (hold every 2 frames at 24 fps).
+        rx, ry = _clamp_sfx_pos(w * 2 // 3 - rotated.width // 2, int(h * 0.08),
+                                w, h, rotated.width, rotated.height)
+        # Jitter ±1.5 px at 12 fps boil, applied BEFORE the final clamp.
         jitter_seed = int(t_local * 12) % 100
         rjr = _random.Random(jitter_seed)
         rx += int(rjr.uniform(-1.5, 1.5))
         ry += int(rjr.uniform(-1.5, 1.5))
+        rx, ry = _clamp_sfx_pos(rx, ry, w, h, rotated.width, rotated.height)
 
         canvas_rgba2 = canvas.convert("RGBA")
-        canvas_rgba2.alpha_composite(rotated, dest=(max(0, rx), max(0, ry)))
+        canvas_rgba2.alpha_composite(rotated, dest=(rx, ry))
         canvas = canvas_rgba2.convert("RGB")
 
     return canvas
@@ -1112,11 +1218,7 @@ def _layout_finale(
     base = cover_crop(src, w, h)
     canvas.paste(base, (0, 0))
 
-    # Narration box.
-    draw = ImageDraw.Draw(canvas)
-    text = narration.strip() if narration else "..."
-    render_narration_box(draw, text, 1200, accent)
-
+    # Narration box + end card are drawn by render_beat's generic pass.
     return canvas
 
 
