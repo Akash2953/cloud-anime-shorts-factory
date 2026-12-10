@@ -25,6 +25,7 @@ import math
 import os
 import subprocess
 import threading
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Sequence
@@ -1269,9 +1270,8 @@ def render_manga(
             # Never oversubscribe: 4 workers on a 2-core CI runner thrash CPU
             # and memory (each in-flight beat buffers full-res RGB frames).
             workers = max(1, min(workers, os.cpu_count() or 1))
+            chunk_frames = 8  # ~50 MB per result through the pool IPC
             with ProcessPoolExecutor(max_workers=workers) as pool:
-                sem = threading.Semaphore(workers)
-                futures = []
                 for beat_index, beat in enumerate(timeline.beats):
                     duration = beat.end_s - beat.start_s
                     n_frames = math.ceil(duration * fps)
@@ -1290,21 +1290,40 @@ def render_manga(
                             if bi == beat_index:
                                 preview_keys_for_beat.append(PREVIEW_KEYS[slot])
 
-                    sem.acquire()
-                    fut = pool.submit(
-                        _render_beat_frames,
-                        beat, n_frames, frame_path, shot,
-                        fps=fps, accent=accent, bw_screentone=bw_screentone,
-                        preview_dir=preview_dir, preview_keys=preview_keys_for_beat,
-                    )
-                    futures.append(fut)
+                    # Bounded in-flight window: at most *workers* futures queued.
+                    # Emit results as they complete (frame order is guaranteed
+                    # because we drain in FIFO order per chunk boundary). Never
+                    # block on acquiring a semaphore before consuming a result —
+                    # that deadlocks when a beat needs more chunks than there are
+                    # workers, which is what stalled the 9-beat CI run.
+                    pending: deque = deque()
+                    broken = False
 
-                for fut in futures:
-                    raw_bytes = fut.result()
-                    sem.release()
-                    try:
-                        proc.stdin.write(raw_bytes)
-                    except (BrokenPipeError, OSError):
+                    def _emit(fut) -> bool:
+                        try:
+                            proc.stdin.write(fut.result())
+                        except (BrokenPipeError, OSError):
+                            return False
+                        return True
+
+                    for start in range(0, n_frames, chunk_frames):
+                        pending.append(pool.submit(
+                            _render_beat_frames,
+                            beat, min(chunk_frames, n_frames - start), frame_path, shot,
+                            fps=fps, accent=accent, bw_screentone=bw_screentone,
+                            preview_dir=preview_dir,
+                            preview_keys=preview_keys_for_beat if start == 0 else [],
+                            frame_start=start,
+                        ))
+                        while len(pending) >= workers:
+                            if not _emit(pending.popleft()):
+                                broken = True
+                                break
+                        if broken:
+                            break
+                    while pending and not broken:
+                        broken = not _emit(pending.popleft())
+                    if broken:
                         break
     except BrokenPipeError:
         pass
@@ -1355,11 +1374,15 @@ def _render_beat_frames(
     bw_screentone: bool,
     preview_dir: Path | None,
     preview_keys: list[str] | None,
+    frame_start: int = 0,
 ) -> bytes:
-    """Render all frames for one beat and return raw RGB bytes.
+    """Render frames [frame_start, frame_start+n_frames) of one beat as raw RGB bytes.
 
-    If *preview_keys* is non-empty and *preview_dir* is provided, saves the
-    first frame as <preview_dir>/<key>.png for each key in preview_keys.
+    Chunked: the pool branch submits one chunk at a time (~8 frames ≈ 50 MB)
+    instead of a whole beat (~842 MB), which previously had to pickle through
+    the process-pool IPC and blew up CI memory/time. If *preview_keys* is
+    non-empty and *frame_start* is 0, saves the beat's first frame as
+    <preview_dir>/<key>.png for each key.
     """
     if frame_path and Path(frame_path).exists():
         src_img = Image.open(frame_path).convert("RGB")
@@ -1372,7 +1395,7 @@ def _render_beat_frames(
     push_in = True  # consistent default
 
     frames_data = bytearray()
-    for fi in range(n_frames):
+    for fi in range(frame_start, frame_start + n_frames):
         t_local = fi / max(fps, 1)
 
         # Use render_beat for the full layout dispatch. Pass the already-loaded
@@ -1387,7 +1410,7 @@ def _render_beat_frames(
         if bw_screentone:
             frame = halftone(frame, cell=7, angle=45, accent=accent)
 
-        # Save preview keyframe (first frame only, one PNG per slot key).
+        # Save preview keyframe (beat's first frame only, one PNG per slot key).
         if preview_dir and preview_keys and fi == 0:
             for _pk in preview_keys:
                 frame.save(Path(preview_dir) / f"{_pk}.png")

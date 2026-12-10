@@ -503,6 +503,36 @@ def test_paper_canvas_different_seed_different_canvas():
     assert not np.array_equal(paper_canvas(64, 64, seed=3), paper_canvas(64, 64, seed=4))
 
 
+# ---------------------------------------------------------------------------
+# Chunked beat rendering (streaming fix: whole-beat ~842MB results through
+# the process-pool IPC stalled CI; chunks must compose identically)
+# ---------------------------------------------------------------------------
+
+def test_chunked_beat_frames_equal_full_render():
+    from manga_renderer import _render_beat_frames
+    beat = _make_beat(start_s=0.0, end_s=1.0, shot_index=0)
+    shot = _make_shot(layout="climax_burst", sfx_text="ドンッ")
+    img_path = _make_test_image()
+    try:
+        full = _render_beat_frames(
+            beat, 10, img_path, shot, fps=24, accent="#2563EB",
+            bw_screentone=False, preview_dir=None, preview_keys=[],
+        )
+        chunked = b"".join(
+            _render_beat_frames(
+                beat, min(4, 10 - s), img_path, shot, fps=24, accent="#2563EB",
+                bw_screentone=False, preview_dir=None, preview_keys=[],
+                frame_start=s,
+            )
+            for s in range(0, 10, 4)
+        )
+        assert chunked == full, "chunked frames differ from the full-beat render"
+        frame_bytes = 1080 * 1920 * 3
+        assert len(full) == 10 * frame_bytes
+    finally:
+        img_path.unlink(missing_ok=True)
+
+
 class TestRenderBeat:
     """Tests for render_beat layout dispatch."""
 
