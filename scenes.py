@@ -223,6 +223,57 @@ def make_character(series_id: str) -> str:
     return f"{rng.choice(_CHARACTER_POOL[0])} in {rng.choice(_CHARACTER_POOL[1])} {rng.choice(_CHARACTER_POOL[2])}"
 
 
+_GENRE_COSTUMES: dict[str, tuple[str, ...]] = {
+    "historical samurai": (
+        "in a dark haori and hakama",
+        "in an indigo kimono with a travel cloak",
+        "in battered kendo armour with a worn obi",
+    ),
+    "fantasy adventure": (
+        "in a weathered travelling cloak",
+        "in patched leather armour",
+        "in a rough spun robe with a belt knife",
+    ),
+    "sci-fi mecha": (
+        "in a pilot's flight suit",
+        "in a cracked visor helmet and pressure suit",
+    ),
+    "magical girl": (
+        "in a sailor-collared uniform with a ribbon brooch",
+        "in a pastel layered dress with a wand holster",
+    ),
+}
+
+
+def genre_costume(genre_name: str) -> str:
+    """An era-appropriate costume fragment for non-modern genres, else "".
+
+    The random `_CHARACTER_POOL` dresses every protagonist in modern clothes (track jacket,
+    school blazer, headphones). In a feudal or fantasy world that signature is an anachronism
+    in every frame. Genres whose world is modern (and unknown ones) keep the pool as-is.
+    Deterministic per genre name, so an arc in one world keeps one costume.
+    """
+    options = _GENRE_COSTUMES.get((genre_name or "").strip().lower())
+    if not options:
+        return ""
+    return random.Random(f"costume-{genre_name.strip().lower()}").choice(options)
+
+
+def _genre_character_signature(character: str, genre_name: str) -> str:
+    """The signature with the costume swapped for the genre's, keeping the person.
+
+    The base descriptor ("a girl", "a young man") still comes from the seeded pool via
+    `character`/`make_character`, so identity continuity within an arc is preserved; only the
+    costume portion — and any modern accent trailing it — is replaced. Returns `character`
+    unchanged when the genre needs no era costume.
+    """
+    costume = genre_costume(genre_name)
+    if not costume:
+        return character
+    person = (character or "").split(" in ")[0].strip() or _CHARACTER_POOL[0][0]
+    return f"{person} {costume}"
+
+
 def character_gender(signature: str) -> str:
     """The protagonist's gender as the signature states it: 'female', 'male', or "".
 
@@ -1582,6 +1633,11 @@ def plan_shorts_detailed(
         lo = hi = 1
         total_parts = max(1, min(int(total_parts), MAX_PARTS))
         part = max(1, min(int(part), total_parts))
+    if genre and genre_costume(genre.name):
+        # The seeded modern costume pool would put a school blazer on a samurai: swap the
+        # costume for the genre's era dress before anything pins the signature (planner
+        # instruction and anchor_prompt alike), keeping the seeded person descriptor.
+        character = _genre_character_signature(character, genre.name)
     system = PLAN_SYSTEM_PROMPT_DETAILED.replace("__CHARACTER_SIGNATURE__",
                                                  _signature_instruction(character))
     user = f"Theme/story idea: {theme}"
@@ -1590,7 +1646,8 @@ def plan_shorts_detailed(
                    f"Its world and its light: {genre.look}. Every image prompt states that time "
                    f"of day, lighting and palette, and the hook, names and places come from this "
                    f"world rather than from an earlier story's. Do not default to night, rain, "
-                   f"a hooded figure or a missing person unless this genre's world asks for them.")
+                   f"a hooded figure or a missing person unless this genre's world asks for them. "
+                   f"The protagonist's costume must suit this world: {genre.look}.")
         if not theme:
             user = f"Genre: {genre.name} — invent a new story in it."
     if want:

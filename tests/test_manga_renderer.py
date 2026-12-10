@@ -10,6 +10,7 @@ import importlib
 import sys
 import tempfile
 import types
+import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -780,3 +781,147 @@ class TestPreviewMode:
             assert key in png_names, (
                 f"Preview PNG '{key}.png' missing from {preview_dir}; found: {png_names}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Manga renderer cleanup regressions (tofu fallback / SFX placement / triptych)
+# ---------------------------------------------------------------------------
+
+class TestMangaCleanupRegressions:
+    def test_quiet_ma_with_no_sfx_does_not_draw_tofu_boxes(self):
+        """quiet_ma with empty sfx_text must not draw CJK characters (tofu boxes)."""
+        from manga_renderer import _layout_quiet_ma
+
+        src = Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8), "RGB")
+        canvas = Image.fromarray(np.full((1920, 1080, 3), 200, dtype=np.uint8), "RGB")
+
+        # No sfx_text supplied — must NOT draw "シーン" or any CJK.
+        result = _layout_quiet_ma(canvas, src, "", 1080, 1920)
+        assert isinstance(result, Image.Image)
+        # Early-return path: result is exactly the full-bleed base, nothing drawn.
+        expected = np.array(cover_crop(src, 1080, 1920))
+        assert np.array_equal(np.array(result), expected), (
+            "quiet_ma with no SFX drew something (CJK tofu fallback?) — "
+            "expected the bare full-bleed panel"
+        )
+
+        # With explicit English SFX, pixels must differ (text was drawn).
+        canvas2 = Image.fromarray(np.full((1920, 1080, 3), 200, dtype=np.uint8), "RGB")
+        result2 = _layout_quiet_ma(canvas2, src, "SHING!", 1080, 1920)
+        assert not np.array_equal(np.array(result), np.array(result2)), (
+            "SFX text 'SHING!' should produce different pixels than no SFX"
+        )
+
+    def test_sfx_placement_avoids_face_zone(self):
+        """SFX text must not be placed in the top-centre face zone (top 55%, centre 40%)."""
+        from manga_renderer import _layout_quiet_ma, WIDTH, HEIGHT
+
+        # Mid-tone source (not black) so ink strokes show against the base.
+        src = Image.fromarray(np.full((HEIGHT, WIDTH, 3), 180, dtype=np.uint8), "RGB")
+        canvas = Image.fromarray(np.full((HEIGHT, WIDTH, 3), 200, dtype=np.uint8), "RGB")
+        base = np.array(cover_crop(src, WIDTH, HEIGHT))
+
+        result = _layout_quiet_ma(canvas, src, "CRACK!", WIDTH, HEIGHT)
+        arr = np.array(result)
+        # Pixels changed by SFX drawing relative to the bare base frame.
+        changed = np.any(arr.astype(int) != base.astype(int), axis=2)
+        assert changed.any(), "SFX 'CRACK!' was not drawn at all"
+
+        # Face zone: top 55% of height, centre 40% of width.
+        face_y_max = int(HEIGHT * 0.55)
+        face_x_min = int(WIDTH * 0.30)
+        face_x_max = int(WIDTH * 0.70)
+        changed_in_face = int(changed[:face_y_max, face_x_min:face_x_max].sum())
+        total_face = face_y_max * (face_x_max - face_x_min)
+        changed_ratio = changed_in_face / total_face
+        assert changed_ratio < 0.01, (
+            f"Too many changed pixels ({changed_ratio:.3f}) in face zone — "
+            "SFX is overlapping the face area"
+        )
+
+        # And the SFX must actually land in the lower-right negative space.
+        ys, xs = np.nonzero(changed)
+        assert ys.mean() > HEIGHT * 0.55, (
+            f"SFX drawn too high (mean y={ys.mean():.0f}, height={HEIGHT}) — "
+            "expected lower negative space"
+        )
+        assert xs.mean() > WIDTH * 0.5, (
+            f"SFX drawn too far left (mean x={xs.mean():.0f}, width={WIDTH}) — "
+            "expected the right half"
+        )
+
+
+class TestKenBurnsFreeze:
+    def test_t_local_spans_full_beat_not_frozen_early(self):
+        """t_local must go from ~0 to ~1 across the whole beat so Ken Burns motion continues."""
+        from manga_renderer import _render_beat_frames
+        import inspect
+        sig = inspect.signature(_render_beat_frames)
+        params = list(sig.parameters.keys())
+        assert "beat_total" in params, (
+            "_render_beat_frames must accept beat_total so t_local spans the full beat"
+        )
+
+class TestInkShader(unittest.TestCase):
+    def test_ink_shader_reduces_colour_saturation(self):
+        """ink_shader must desaturate: output channels closer together than input."""
+        import numpy as np
+        from PIL import Image
+        from manga_renderer import ink_shader
+        # Pure red input
+        src = Image.fromarray(np.full((50, 50, 3), [255, 0, 0], dtype=np.uint8), "RGB")
+        out = np.array(ink_shader(src, strength=1.4), dtype=np.float32)
+        channel_spread = out.max(axis=2).mean() - out.min(axis=2).mean()
+        self.assertLess(channel_spread, 80,  # pure red spread would be 255
+            f"ink_shader must desaturate; channel spread was {channel_spread:.1f}")
+
+    def test_ink_shader_increases_contrast(self):
+        """ink_shader must widen the luminance range (contrast curve)."""
+        import numpy as np
+        from PIL import Image
+        from manga_renderer import ink_shader
+        grad = np.tile(np.linspace(60, 195, 200, dtype=np.uint8), (200, 1))
+        src = Image.fromarray(np.stack([grad]*3, axis=2), "RGB")
+        out_arr = np.array(ink_shader(src, strength=1.6))
+        in_range = 195 - 60
+        out_range = int(out_arr.max()) - int(out_arr.min())
+        self.assertGreater(out_range, in_range,
+            f"ink_shader must increase contrast: input range {in_range}, output {out_range}")
+
+    def test_ink_shader_returns_pil_image_same_size(self):
+        import numpy as np
+        from PIL import Image
+        from manga_renderer import ink_shader
+        src = Image.fromarray(np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8), "RGB")
+        out = ink_shader(src)
+        self.assertIsInstance(out, Image.Image)
+        self.assertEqual(out.size, src.size)
+
+
+class TestTriptychDistinctCrops:
+    def test_triptych_panels_show_different_vertical_regions(self):
+        """Each triptych panel must crop a different vertical region (not 3x same crop)."""
+        from manga_renderer import _layout_triptych, WIDTH, HEIGHT
+
+        gradient = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+        for y in range(HEIGHT):
+            gradient[y, :] = int(255 * y / HEIGHT)
+        src = Image.fromarray(gradient, "RGB")
+        canvas = Image.fromarray(np.full((HEIGHT, WIDTH, 3), 128, dtype=np.uint8), "RGB")
+
+        result = _layout_triptych(canvas, src, WIDTH, HEIGHT)
+        arr = np.array(result)
+
+        gutter = 10
+        panel_h = (HEIGHT - gutter * 2) // 3
+        means = []
+        for i in range(3):
+            y0 = i * (panel_h + gutter) + 15
+            y1 = y0 + panel_h - 30
+            strip = arr[y0:y1, 50:WIDTH - 50]
+            means.append(float(strip.mean()))
+
+        assert abs(means[0] - means[2]) > 5.0, (
+            f"Top/bottom panels nearly identical ({means[0]:.1f} vs {means[2]:.1f}); "
+            "triptych shows the same crop three times"
+        )

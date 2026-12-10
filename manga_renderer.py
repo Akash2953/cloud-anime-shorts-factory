@@ -366,6 +366,27 @@ def halftone(
     return Image.fromarray(out_arr, "RGB")
 
 
+def ink_shader(img: Image.Image, strength: float = 1.4) -> Image.Image:
+    """Convert a colour frame to a manga ink + screentone look.
+
+    High-contrast luma curve crushes blacks/blows highlights; gradient-magnitude
+    edge darkening adds ink outlines; colour is desaturated 70% toward paper so
+    the result reads as printed manga rather than a raw anime still. Fully
+    vectorised NumPy — no per-pixel Python loop, so it stays cheap per frame.
+    """
+    arr = np.array(img.convert("RGB"), dtype=np.float32)
+    lum = arr.mean(axis=2, keepdims=True)  # (h, w, 1)
+    contrast = np.clip((lum - 128.0) * strength + 128.0, 0, 255)
+    gx = np.roll(contrast, -1, axis=1) - np.roll(contrast, 1, axis=1)
+    gy = np.roll(contrast, -1, axis=0) - np.roll(contrast, 1, axis=0)
+    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2) * 0.8, 0, 255)
+    ink = np.clip(contrast - edge * 0.6, 0, 255)
+    grey = np.repeat(lum / 255.0, 3, axis=2)
+    desat = grey * 0.7 + (arr / 255.0) * 0.3
+    final = np.clip(np.repeat(ink / 255.0, 3, axis=2) * 0.65 + desat * 0.35, 0, 1.0)
+    return Image.fromarray((final * 255).astype(np.uint8), "RGB")
+
+
 def _inset_quad(
     quad: list[tuple[int, int]],
     inset: int,
@@ -803,11 +824,14 @@ def _layout_triptych(
     total_gutter = gutter * 2
     panel_h = (h - total_gutter) // 3
 
+    # Distinct vertical region per row (top/middle/bottom thirds) — the same
+    # centred crop three times read as a duplicated-image strip.
+    focus_y = (0.1, 0.5, 0.9)
     for i in range(3):
         y0 = i * (panel_h + gutter)
         y1 = y0 + panel_h
         quad = [(0, y0), (w, y0), (w, y1), (0, y1)]
-        panel_img = cover_crop(src, w, panel_h)
+        panel_img = cover_crop(src, w, panel_h, focus=(0.5, focus_y[i]))
         paste_polygon_panel(canvas, panel_img, quad, border=6)
 
     return canvas
@@ -900,8 +924,11 @@ def _layout_quiet_ma(
     base = cover_crop(src, w, h)
     canvas.paste(base, (0, 0))
 
-    # SFX text: "シーン" or shot's sfx_text if non-empty.
-    text = sfx_text.strip() if sfx_text.strip() else "シーン"
+    # Only render SFX if explicitly provided — never fall back to CJK characters
+    # (without a CJK font, PIL draws tofu boxes).
+    text = sfx_text.strip()
+    if not text:
+        return canvas  # quiet_ma with no SFX: just the full-bleed panel
 
     font = _probe_font(64)
     draw = ImageDraw.Draw(canvas)
@@ -914,8 +941,10 @@ def _layout_quiet_ma(
     except AttributeError:
         tw, th = len(text) * 32, 64
 
-    tx = (w - tw) // 2
-    ty = 160
+    # Place SFX in lower-right negative space, away from face zone (top 55%),
+    # not dead-centre over the character's face.
+    tx = min(int(w * 0.55), max(0, w - tw - 24))
+    ty = int(h * 0.70)   # lower third
 
     # White outline by drawing 8 offset copies first.
     for ox, oy in [(-3,0),(3,0),(0,-3),(0,3),(-2,-2),(2,-2),(-2,2),(2,2)]:
@@ -1051,9 +1080,11 @@ def _layout_climax_burst(
         # Layer 3: INK fill.
         ld.text((pad, pad), text, font=font, fill=INK_COLOR)
 
-        # Rotate and stagger: position in upper third, slight horizontal offset.
+        # Rotate and stagger: upper-right corner, off dead-centre so the slam
+        # lettering never sits on the character's face.
         rotated = layer.rotate(angle, expand=True, resample=Image.BICUBIC)
-        rx, ry = w // 2 - rotated.width // 2, h // 5
+        rx = min(w * 2 // 3 - rotated.width // 2, max(0, w - rotated.width - 24))
+        ry = int(h * 0.08)
         # Jitter position ±1.5 px at 12 fps boil (hold every 2 frames at 24 fps).
         jitter_seed = int(t_local * 12) % 100
         rjr = _random.Random(jitter_seed)
@@ -1253,14 +1284,16 @@ def render_manga(
         # single-core preview run.
         if workers <= 1:
             for beat_index, beat in enumerate(timeline.beats):
+                n_frames_beat = math.ceil((beat.end_s - beat.start_s) * fps)
                 raw_bytes = _render_beat_frames(
-                    beat, math.ceil((beat.end_s - beat.start_s) * fps),
+                    beat, n_frames_beat,
                     frames[beat.shot_index] if beat.shot_index < len(frames) else None,
                     shots[beat.shot_index] if beat.shot_index < len(shots) else None,
                     fps=fps, accent=accent, bw_screentone=bw_screentone,
                     preview_dir=preview_dir,
                     preview_keys=[PREVIEW_KEYS[slot] for slot, bi
                                   in preview_slot_beat.items() if bi == beat_index],
+                    beat_total=n_frames_beat,
                 )
                 try:
                     proc.stdin.write(raw_bytes)
@@ -1314,6 +1347,7 @@ def render_manga(
                             preview_dir=preview_dir,
                             preview_keys=preview_keys_for_beat if start == 0 else [],
                             frame_start=start,
+                            beat_total=n_frames,
                         ))
                         while len(pending) >= workers:
                             if not _emit(pending.popleft()):
@@ -1375,6 +1409,7 @@ def _render_beat_frames(
     preview_dir: Path | None,
     preview_keys: list[str] | None,
     frame_start: int = 0,
+    beat_total: int = 0,
 ) -> bytes:
     """Render frames [frame_start, frame_start+n_frames) of one beat as raw RGB bytes.
 
@@ -1396,7 +1431,12 @@ def _render_beat_frames(
 
     frames_data = bytearray()
     for fi in range(frame_start, frame_start + n_frames):
-        t_local = fi / max(fps, 1)
+        # t_local in [0, 1) across the whole beat so Ken Burns / timed layouts
+        # never saturate at their final frame and freeze mid-beat. Falls back
+        # to seconds when the beat total is unknown (legacy callers/tests).
+        t_local = (
+            fi / max(beat_total - 1, 1) if beat_total else fi / max(fps, 1)
+        )
 
         # Use render_beat for the full layout dispatch. Pass the already-loaded
         # image so render_beat does not re-decode the PNG on every frame.
@@ -1405,6 +1445,10 @@ def _render_beat_frames(
             fps=fps, accent=accent, src_img=src_img,
         )
         frame = Image.fromarray(frame_arr, "RGB")
+
+        # Manga ink treatment on every frame; --bw-screentone layers full
+        # halftone on top of it.
+        frame = ink_shader(frame)
 
         # Halftone (--bw-screentone).
         if bw_screentone:

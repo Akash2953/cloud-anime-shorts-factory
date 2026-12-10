@@ -749,6 +749,39 @@ class TestGenreInPlannerPrompt(unittest.TestCase):
         self.assertNotIn("## Genre", planner.call_args_list[0][0][0][0]["content"])
 
 
+class TestGenreCostume(unittest.TestCase):
+    """Non-modern genres must not inherit the modern costume pool."""
+
+    def test_historical_samurai_character_has_era_appropriate_costume(self):
+        from scenes import genre_costume
+        costume = genre_costume("historical samurai")
+        self.assertNotEqual(costume, "", "historical samurai must return a costume")
+        # Must not contain modern items
+        for banned in ("hoodie", "headphones", "school blazer", "track jacket", "blazer"):
+            self.assertNotIn(banned.lower(), costume.lower(),
+                             f"historical samurai costume must not contain '{banned}'")
+
+    def test_modern_genres_return_empty_costume(self):
+        from scenes import genre_costume
+        self.assertEqual(genre_costume("slice of life"), "")
+        self.assertEqual(genre_costume("comedy"), "")
+        self.assertEqual(genre_costume("school romance"), "")
+        self.assertEqual(genre_costume("unknown_genre"), "")
+
+    def test_plan_for_historical_samurai_uses_era_costume(self):
+        from unittest.mock import patch
+        from scenes import genre_by_name, genre_costume, plan_shorts_detailed
+        genre = genre_by_name("historical samurai")
+        with patch("scenes._openrouter", return_value=detailed_reply(8)) as planner:
+            plan_shorts_detailed(theme="", api_key="k", want=8, genre=genre,
+                                 character="a girl in a navy school blazer with headphones around the neck")
+        system = planner.call_args_list[0][0][0][0]["content"]
+        self.assertNotIn("school blazer", system)
+        self.assertNotIn("headphones", system)
+        self.assertIn(genre_costume("historical samurai"), system)
+        self.assertIn("The protagonist's costume must suit this world:", system)
+
+
 class TestWordCeiling(unittest.TestCase):
     """Speech is read at a fixed pace, so the word count is the runtime.
 
