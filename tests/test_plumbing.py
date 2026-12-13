@@ -131,13 +131,13 @@ class TestProviderChains(unittest.TestCase):
                 raise RuntimeError(f"{name} down")
             return fn
         def ok(cfg, prompt, temp):
-            order.append("agnes")
+            order.append("openrouter")
             return sentinel
-        with mock.patch.object(factory, "_plan_openrouter", boom("openrouter")), \
-             mock.patch.object(factory, "_plan_agnes", ok), \
-             mock.patch.object(factory, "_plan_antigravity", boom("antigravity")):
+        with mock.patch.object(factory, "_plan_antigravity", boom("antigravity")), \
+             mock.patch.object(factory, "_plan_openrouter", ok), \
+             mock.patch.object(factory, "_plan_agnes", boom("agnes")):
             self.assertIs(factory.plan_story(factory.Config()), sentinel)
-        self.assertEqual(order, ["openrouter", "agnes"])  # text sequence: OR -> Agnes -> Antigravity
+        self.assertEqual(order, ["antigravity", "openrouter"])  # text sequence: AG -> OR -> Agnes
 
     def test_plan_chain_all_fail_lists_providers(self):
         def boom(cfg, prompt, temp):

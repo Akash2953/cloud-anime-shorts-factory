@@ -1,7 +1,8 @@
 """Cloud Anime Shorts Factory — rewrite.
 
-One story per run: TEXT via OpenRouter -> Agnes -> Antigravity, IMAGES via
-Antigravity -> OpenRouter -> Agnes (first working stage wins per shot/plan).
+One story per run: TEXT and IMAGES both via Antigravity -> OpenRouter -> Agnes
+(first working stage wins per shot/plan; per-model quota buckets mean cheap
+Antigravity text calls do not consume the image bucket).
 Kokoro reads, Pillow+ffmpeg render a 1080x1920 Short, YouTube uploads it.
 Everything else the original had (multi-part arcs, provider fallback chains,
 repair loops, music/foley/CTA/thumbnail, word-synced captions) is deleted;
@@ -236,9 +237,9 @@ Every beat must directly cause or follow the previous one (because/then) — NEV
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.", "Locked out!") to vary
 length. HARD RULE: EVERY beat is 4-14 words, no exceptions — no beat under 4 words anywhere.
 WORD BUDGET (hard): follow these per-beat word-count targets for 12 shots exactly —
-[12, 12, 5, 12, 6, 12, 4, 12, 6, 12, 5, 12] words (total 110), counting each beat as you
-write it; for a different shot count keep the same pattern (mostly 12, punches of 4-6)
-and a total of 105-130 words.
+[7, 14, 4, 12, 5, 14, 4, 13, 5, 14, 6, 12] words (total 110), counting each beat as you
+write it; vary lengths this much (uniform 12-word beats read as machine prose); for a
+different shot count keep the same spread (4-14) and a total of 105-130 words.
 Per beat 4-14 words; at least 4 beats of 10-14 words and at least 3 beats of 4-6 words
 (alternating lengths, never uniform, but every short beat still carries subject+action).
 Include at least 5 concrete markers in total:
@@ -392,12 +393,13 @@ def _plan_agnes(cfg: Config, prompt: str, temperature: float) -> Plan:
 
 
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
-    """TEXT provider sequence OpenRouter -> Agnes -> Antigravity; first usable plan wins.
-    (Antigravity last for text: its capacity is reserved for images, where it leads.)"""
+    """TEXT provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins.
+    (Reverted from OpenRouter-first live evidence: AG text is seconds-fast and scores
+    STRONG; OR free models took ~3min/plan and converged to uniform lengths.)"""
     prompt = prompt or PROMPT.format(n=cfg.shots)
     errors = []
-    for name, fn in (("openrouter", _plan_openrouter), ("agnes", _plan_agnes),
-                     ("antigravity", _plan_antigravity)):
+    for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
+                     ("agnes", _plan_agnes)):
         try:
             plan = fn(cfg, prompt, temperature)
             log.info("planned via %s: %r (%d shots)", name, plan.title, len(plan.shots))
