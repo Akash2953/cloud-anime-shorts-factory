@@ -928,12 +928,32 @@ def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> lis
 
 
 def _ink_panel(img: Image.Image) -> Image.Image:
-    """PURE black-and-white G-pen ink: autocontrast + posterize to flat greys
-    (zero halftone dither). The spot color NEVER touches the artwork — it is
-    renderer UI/FX only (hook card, divider bars, particles, katakana, end bar)."""
+    """PURE B&W ink with screentone (upstream prep.py method): detail areas
+    (high local gradient: lines/hatching) hard-thresholded; flat areas become a
+    45° AM dot screen (cell ~8px @1080, coverage capped 62%, >84% solid black).
+    Output is pure black/white dots on paper — no continuous grey, no spot tint
+    (spot is UI/FX only: hook card, divider bars, particles, katakana, end bar)."""
     from PIL import ImageOps
-    g = ImageOps.posterize(ImageOps.autocontrast(img.convert("L"), cutoff=1), 3)
-    return g.convert("RGB")  # R==G==B everywhere by construction
+    arr = np.asarray(ImageOps.autocontrast(img.convert("L"), cutoff=1)).astype(np.float32)
+    h, w = arr.shape
+    gx = np.abs(np.diff(arr, axis=1, append=arr[:, -1:]))
+    gy = np.abs(np.diff(arr, axis=0, append=arr[-1:, :]))
+    detail = (gx + gy) > 28
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):  # dilate detail by 1px (keep line cores crisp)
+        detail |= np.roll(np.roll(detail, dy, axis=0), dx, axis=1)
+    darkness = 1.0 - arr / 255.0
+    cell = max(3, int(round(w * 8 / 1080)))
+    yy, xx = np.mgrid[0:h, 0:w]
+    c = s = float(np.cos(np.pi / 4))
+    u = (xx * c + yy * s) % cell
+    v = (-xx * s + yy * c) % cell
+    dist = np.sqrt((u - cell / 2) ** 2 + (v - cell / 2) ** 2)
+    cov = np.clip(darkness, 0, 0.62)
+    dots = dist < (cell * np.sqrt(cov / np.pi))
+    flat_out = np.where(darkness > 0.84, 0, np.where(dots, 0, 255))
+    detail_out = np.where(arr < 128, 0, 255)
+    out = np.where(detail, detail_out, flat_out)
+    return Image.fromarray(out.astype(np.uint8), mode="L").convert("RGB")  # R==G==B by construction
 
 
 def _font_jp(size: int):
@@ -963,11 +983,12 @@ def _sfx_for(i: int, n: int) -> str | None:
     return SFX_WORDS[[idx for idx in (0, n // 2, n - 2)].index(i) % len(SFX_WORDS)]
 
 
-def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple) -> None:
+def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, scale: float = 1.0) -> None:
     """Vertical katakana SFX at the panel's right edge: spot fill, white outline.
-    Falls back to a Latin SFX word if no kana-capable font is installed."""
+    `scale` animates the slam-pop (1.6→1.0 overshoot in the caller). Falls back
+    to a Latin SFX word if no kana-capable font is installed."""
     x0, y0, x1, y1 = rect
-    font, kana = _font_jp(max(30, (x1 - x0) // 7))
+    font, kana = _font_jp(max(30, int((x1 - x0) // 7 * scale)))
     fs = font.size if hasattr(font, "size") else 40
     max_fs = max(16, (y1 - y0 - 24) // max(1, len(word)))  # clamp inside the panel (STYLE safe margins)
     if fs > max_fs:
@@ -1133,10 +1154,11 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 frame = Image.new("RGB", size, PAPER)
                 draw = ImageDraw.Draw(frame)
                 for kind, rect, ink, zwc, zhc in prepared:  # backdrops behind panels
-                    if kind == "eyestrip":  # speed lines radiating across the paper around the strip
+                    if kind == "eyestrip":  # boiling speed lines (redrawn seeded every 2nd frame ~12fps)
                         cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
-                        for ang in range(0, 360, 12):
-                            rad = np.radians(ang)
+                        for k, ang in enumerate(range(0, 360, 12)):
+                            jitter = (((f // 2) + k) % 3 - 1) * 1.5
+                            rad = np.radians(ang + jitter)
                             draw.line([(cx, cy), (cx + int(np.cos(rad) * Wd), cy + int(np.sin(rad) * Hd))],
                                       fill=INK, width=2)
                     elif kind == "impact":  # diagonal beams bursting from the panel's top corners
@@ -1146,18 +1168,39 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                                   fill=INK, width=beam_w)
                         draw.line([(x1 - int((x1 - x0) * 0.18), y0), (min(Wd, x1 + int(Wd * 0.05)), max(0, y0 - int(Hd * 0.09)))],
                                   fill=INK, width=beam_w)
-                for kind, rect, ink, zwc, zhc in prepared:
+                for pi_, (kind, rect, ink, zwc, zhc) in enumerate(prepared):
                     x0, y0, x1, y1 = rect
                     rw, rh = x1 - x0, y1 - y0
+                    # panel ink-in: wipe from the right (reading direction) over 0.12s,
+                    # second montage panel staggered +0.05s (STYLE SS5)
+                    reveal = max(0.0, min(1.0, (f / fps - pi_ * 0.05) / 0.12))
+                    if reveal <= 0:
+                        continue
+                    vw = max(1, int(rw * reveal))
                     cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))
-                    frame.paste(ink.crop((cx_off, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh)), (x0, y0))
+                    frame.paste(ink.crop((cx_off + rw - vw, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh)),
+                                (x1 - vw, y0))
                     draw = ImageDraw.Draw(frame)
-                    draw.rectangle([x0 - bw, y0 - bw, x1 + bw, y1 + bw], outline=INK, width=bw)
+                    draw.rectangle([x1 - vw - bw, y0 - bw, x1 + bw, y1 + bw], outline=INK, width=bw)
+                    if kind == "impact":  # burst split: panel subdivides as the beat progresses
+                        splat = bw * 2
+                        if t > 0.30:
+                            draw.line([(x0 + rw // 2, y0), (x0 + rw // 2, y1)], fill=INK, width=splat)
+                        if t > 0.60:
+                            draw.line([(x0 + rw // 2, y0), (x0 + rw // 2, y1)], fill=INK, width=splat)
+                            draw.line([(x0, y0 + rh // 2), (x1, y0 + rh // 2)], fill=INK, width=splat)
+                        if t > 0.85:
+                            for frac in (0.25, 0.75):
+                                draw.line([(x0 + int(rw * frac), y0), (x0 + int(rw * frac), y1)],
+                                          fill=INK, width=splat)
                 main_rect = prepared[0][1]
                 _particles(draw, preset["particles"], spot, main_rect, f, i + 1)
                 sfx = _sfx_for(i, len(plan.shots))
-                if sfx:
-                    _draw_sfx(draw, sfx, main_rect, spot)
+                if sfx:  # slam-pop: 1.6x -> 1.0x overshoot in first 0.24s of the beat
+                    bt = f / fps
+                    pop = 1.6 - 0.6 * min(1.0, bt / 0.12) if bt < 0.12 else \
+                        (1.08 - 0.08 * (bt - 0.12) / 0.12 if bt < 0.24 else 1.0)
+                    _draw_sfx(draw, sfx, main_rect, spot, scale=pop)
                 draw.rectangle([margin, divider_y, Wd - margin, divider_y + max(3, int(Hd * 0.008))],
                                fill=spot)  # spot divider bar (UI only)
                 if prepared[0][0] == "closing":  # end-card bar

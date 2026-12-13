@@ -21,7 +21,7 @@ Ours: 21,189 B — one rewritten region (§2–4, §9.4/templates, §10–11). A
 | # | Topic | Upstream | This fork (digest + pipeline) |
 |---|---|---|---|
 | F1 | Paper / ink | `#F3F0E8` / `#121212`, 10% grey-noise grain (512px) | `#F4F0E6` / `#141418`, subtle 2–3% grain |
-| F2 | Screentone | **Mandatory** `prep.py` 45° AM screen: detail hard-thresholded, flats dotted (cell 6–9px @ display size, coverage ≤62%, >84% solid) | **No screen pass** — clean ink composited as-is; coarse copy only if QA shows flatness |
+| F2 | Screentone | **Mandatory** `prep.py` 45° AM screen: detail hard-thresholded, flats dotted (cell 6–9px @ display size, coverage ≤62%, >84% solid) | **Fork closed 2026-12-13:** implemented upstream method in `_ink_panel` (gradient-detail threshold + 45° AM dots on flats, cell ~8px @1080, coverage ≤62%, >84% solid) — posterized grey eliminated after demo comparison |
 | F3 | Panel border | 7px solid ink | **4px** solid ink ("7px was an earlier draft") |
 | F4 | Spot colour | Fixed `#F03C1E`, **printed on the hero subject's one material**: generated art paints it FLAT PURE RED (`#FF0000`), extracted by red-dominance keying; defined as `ACC` in both `demo/kit.js` and `demo/tools/prep.py` (change together) | **Random per story** from azure `#2563EB` / crimson `#DC2626` / amber `#D97706` / vermilion `#F03C1E`, seeded by series id; `ACCENT_COLOR` env override; **graphics-only, never in artwork** |
 | F5 | Impact frame | Invert paper/ink for **2 frames** | **1 frame**, spot preserved through the flash |

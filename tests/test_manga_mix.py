@@ -112,5 +112,61 @@ class TestMangaRender(unittest.TestCase):
             self.assertTrue(np.allclose(f1[int(h * 0.97), w // 2], factory.PAPER, atol=25), f1[int(h * 0.97), w // 2])
 
 
+class TestScreentoneAndAnimation(unittest.TestCase):
+    def test_screentone_flat_grey_becomes_dots_not_uniform(self):
+        out = np.asarray(factory._ink_panel(Image.new("RGB", (128, 128), (128, 128, 128)))).astype(int)
+        self.assertTrue(bool((out[:, :, 0] == out[:, :, 2]).all()))  # pure B/W dots
+        black_frac = float((out[:, :, 0] < 128).mean())
+        self.assertTrue(0.2 < black_frac < 0.8, black_frac)  # dotted midtone, not flat grey
+
+    def test_screentone_gradient_polarity(self):
+        grad = np.tile(np.linspace(0, 255, 128).astype(np.uint8), (128, 1))
+        out = np.asarray(factory._ink_panel(Image.fromarray(np.stack([grad] * 3, 2)))).astype(int)
+        self.assertLess(float(out[:, :16, 0].mean()), 80)    # dark end stays black
+        self.assertGreater(float(out[:, -16:, 0].mean()), 175)  # light end stays paper-white
+
+    def _render3(self, tmp: Path):
+        plan = factory.Plan("The Voice She Sold", "Mina", [
+            factory.Shot("Mina sold her voice for 12 letters.", "box", True),
+            factory.Shot("She grabbed the brake lever and ripped it backward.", "lever", True),
+            factory.Shot("Now Mina writes, and her voice lives on.", "letter", False),
+        ], genre="Horror", hook_card="IT ATE MY MEMORIES")
+        grad = np.tile(np.arange(540, dtype=np.uint8), (960, 1))
+        frames = []
+        for i in range(3):
+            p = tmp / f"s{i}.png"
+            Image.fromarray(np.stack([grad] * 3, 2)).save(p)
+            frames.append(p)
+        factory.render_video(plan, frames, np.zeros(factory.SAMPLE_RATE * 4, dtype=np.float32),
+                             [1.0, 2.0, 1.0], tmp / "c.mp4", size=(270, 480), fps=8)
+        return tmp / "c.mp4"
+
+    def test_ink_in_wipe_reveals_panel(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d); out = self._render3(tmp)
+            def grab(at):
+                p = tmp / f"g{at}.png"
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(at), "-i", str(out),
+                                "-frames:v", "1", str(p)], check=True)
+                return np.asarray(Image.open(p).convert("RGB")).astype(int)
+            h, w = 480, 270
+            strip = lambda a: a[int(h * 0.3):int(h * 0.45), int(w * 0.05):int(w * 0.18)]
+            paper_frac = lambda a: float((np.abs(strip(a) - factory.PAPER).sum(axis=2) < 60).mean())
+            self.assertGreater(paper_frac(grab(0.0)), 0.8)   # panel not yet inked-in (left side)
+            self.assertLess(paper_frac(grab(0.5)), 0.5)      # revealed by mid-beat
+
+    def test_burst_split_lines_on_climax_beat(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d); out = self._render3(tmp)
+            p = tmp / "burst.png"
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", "2.6", "-i", str(out),
+                            "-frames:v", "1", str(p)], check=True)
+            arr = np.asarray(Image.open(p).convert("RGB")).astype(int)
+            h, w = arr.shape[:2]
+            panel = arr[int(h * 0.15):int(h * 0.60), int(w * 0.1):int(w * 0.9)]
+            col_means = panel.mean(axis=(0, 2))
+            self.assertLess(float(col_means.min()), 70)  # a solid ink split line exists late in the beat
+
+
 if __name__ == "__main__":
     unittest.main()
