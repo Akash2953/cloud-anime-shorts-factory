@@ -4,6 +4,38 @@
 > style grammar, DEMO.md = the worked example film *KOMA ONE*, 48.0s).
 > One line: **a black-and-white Japanese manga page that moves — G-pen ink,
 > paper, one spot colour, panels cutting on the beat, lettering drawn not typed.**
+>
+> ⚠️ **Fork notice:** this digest follows our *locally evolved* STYLE.md variant
+> (preserved on branch `backup/pre-rewrite-main`), NOT current upstream
+> `lemomo-ai/lemo-opuscar` (`styles/manga-panels/`). DEMO.md is byte-identical
+> to upstream; STYLE.md diverges at the fork points in §0 below. On conflict,
+> upstream wins for grammar, this fork wins for rendering rules (by design).
+
+---
+
+## 0. Fork points vs upstream (`lemomo-ai/lemo-opuscar`, verified 2026-12-13)
+
+Upstream file: `styles/manga-panels/STYLE.md` @ `2ef41cca` (2026-11-12, 19,579 B).
+Ours: 21,189 B — one rewritten region (§2–4, §9.4/templates, §10–11). All else identical.
+
+| # | Topic | Upstream | This fork (digest + pipeline) |
+|---|---|---|---|
+| F1 | Paper / ink | `#F3F0E8` / `#121212`, 10% grey-noise grain (512px) | `#F4F0E6` / `#141418`, subtle 2–3% grain |
+| F2 | Screentone | **Mandatory** `prep.py` 45° AM screen: detail hard-thresholded, flats dotted (cell 6–9px @ display size, coverage ≤62%, >84% solid) | **No screen pass** — clean ink composited as-is; coarse copy only if QA shows flatness |
+| F3 | Panel border | 7px solid ink | **4px** solid ink ("7px was an earlier draft") |
+| F4 | Spot colour | Fixed `#F03C1E`, **printed on the hero subject's one material**: generated art paints it FLAT PURE RED (`#FF0000`), extracted by red-dominance keying; defined as `ACC` in both `demo/kit.js` and `demo/tools/prep.py` (change together) | **Random per story** from azure `#2563EB` / crimson `#DC2626` / amber `#D97706` / vermilion `#F03C1E`, seeded by series id; `ACCENT_COLOR` env override; **graphics-only, never in artwork** |
+| F5 | Impact frame | Invert paper/ink for **2 frames** | **1 frame**, spot preserved through the flash |
+| F6 | SFX animation | Slam 1.6–1.9×→1× overshoot, stagger 0.03–0.09s, ±10°, 3 layers (ink stroke ×0.34 / paper ×0.27 / ink fill), small kana (ッ ャ) dropped | Pop 1.15–1.25×→1× over 120ms, stagger 0.03s, ±6°, 3px white outline + spot fill, boiling ±1.5px @12fps, small kana kept at 0.62× |
+| F7 | Narration boxes | Paper box, 5px ink border, offset solid **ink** shadow | **White** box, 3px border, 3px **spot-colour** offset shadow, safe-zone anchored (never over faces), optional timestamp pills |
+| F8 | §9.4 artwork rule | Spot subject painted FLAT PURE RED in generation; midtones flat grey screened later | Pure B&W art, no colour at all; accent applied by renderer as UI/lettering overlays only |
+| F9 | Style suffix / templates | "no colour except where explicitly stated"; character/prop refs: "{prop material} is FLAT PURE RED" | "no colour whatsoever in the artwork… accent is a renderer overlay"; templates: no colour anywhere |
+| F10 | §10 consistency | Spot may appear **only on the prop's one material**; reject leaks onto clothes/background | **No colour may appear in artwork at all**; reject any leak (clothes, skin, background) |
+
+Rationale recorded in our STYLE.md itself: a global Bayer/dot screen "turned clean
+linework into muddy static and was removed"; the spot-colour-in-artwork route made
+every frame carry the accent (see the `Room 404` crimson-wash incident), so the fork
+keeps artwork pure B&W and spends the accent purely on graphics. DEMO.md needs no
+fork note — it is identical upstream.
 
 ---
 
@@ -101,4 +133,4 @@ SAFE ZONES:       top flash y230-300 · narration above y1440 · right rail clea
 ```
 
 ---
-*Source: STYLE.md (155 lines) + DEMO.md (85 lines) from the manga template style (LemoLab demo lineage), preserved on branch `backup/pre-rewrite-main`. This digest is the working summary our pipeline implements (`factory.py` renderer/scorer); STYLE.md remains the authority on conflicts.*
+*Source: STYLE.md (155 lines) + DEMO.md (85 lines) — our locally evolved copies preserved on branch `backup/pre-rewrite-main`; upstream originals at `lemomo-ai/lemo-opuscar` (`styles/manga-panels/`, DEMO.md byte-identical, STYLE.md differs per §0 fork table). This digest is the working summary our pipeline implements (`factory.py` renderer/scorer); on conflicts, upstream STYLE.md governs grammar, the §0 fork governs rendering rules.*
