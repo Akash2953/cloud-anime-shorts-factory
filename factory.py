@@ -27,6 +27,8 @@ import numpy as np
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+from story_scorer import format_scorecard, score_script
+
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
@@ -65,7 +67,8 @@ class Config:
     agnes_text_model: str = "agnes-2.5-flash"
     agnes_image_model: str = "agnes-image-2.5-flash"
     voice: str = "af_heart"
-    shots: int = 8
+    shots: int = 10
+    plan_candidates: int = 3
     privacy: str = "public"
     yt_client_id: str = ""
     yt_client_secret: str = ""
@@ -93,7 +96,8 @@ def load_config() -> Config:
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
         voice=g("KOKORO_VOICE", "af_heart") or "af_heart",
-        shots=max(3, int(g("SHOTS_PER_SHORT") or 8)),
+        shots=max(3, int(g("SHOTS_PER_SHORT") or 10)),
+        plan_candidates=max(1, int(g("PLAN_CANDIDATES") or 3)),
         privacy=g("PUBLISH_PRIVACY", "public").lower(),
         yt_client_id=g("YOUTUBE_CLIENT_ID"), yt_client_secret=g("YOUTUBE_CLIENT_SECRET"),
         yt_refresh_token=g("YOUTUBE_REFRESH_TOKEN"),
@@ -132,9 +136,10 @@ def parse_plan(text: str) -> Plan:
 PROMPT = """\
 Write one ~50-second vertical anime Short as JSON only, no prose outside the JSON:
 {{"title": "...", "character": "<one-line appearance: age, hair, clothes>",
-  "shots": [{{"narration": "<2-3 spoken sentences>", "image_prompt": "<concrete scene, place, action, objects>",
+  "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
+               "image_prompt": "<concrete scene, place, action, objects>",
                "character": true/false}}]}}
-Exactly {n} shots. Shot 1 narration must open on the stake — a person against one broken rule
+Exactly {n} shots (~110 words total). Shot 1 narration must open on the stake — a person against one broken rule
 or price — never weather, scenery or "once upon a time". End on a resolution.
 Most shots character=false (places, objects, inserts); character shots share the character above."""
 
@@ -194,22 +199,22 @@ def _body_text(body: dict) -> str:
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
 
 
-def _plan_antigravity(cfg: Config) -> Plan:
+def _plan_antigravity(cfg: Config, prompt: str, temperature: float) -> Plan:
     body = _ag_stream(cfg, cfg.ag_text_model, {
-        "contents": [{"role": "user", "parts": [{"text": PROMPT.format(n=cfg.shots)}]}],
-        "generationConfig": {"temperature": 0.9}}, "agent", timeout=180)
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": temperature}}, "agent", timeout=180)
     return parse_plan(_body_text(body))
 
 
 # ---------------------------------------------------------------- planning (OpenRouter, text)
-def _plan_openrouter(cfg: Config) -> Plan:
+def _plan_openrouter(cfg: Config, prompt: str, temperature: float) -> Plan:
     # shortcut: free upstreams 429 when busy, so walk the model list; no per-model retry.
     if not cfg.openrouter_key:
         raise RuntimeError("OPENROUTER_API_KEY not set")
     last = "no models"
     for model in cfg.openrouter_models:
-        payload = {"model": model, "temperature": 0.9,
-                   "messages": [{"role": "user", "content": PROMPT.format(n=cfg.shots)}]}
+        payload = {"model": model, "temperature": temperature,
+                   "messages": [{"role": "user", "content": prompt}]}
         try:
             r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=300,
                               headers={"Authorization": f"Bearer {cfg.openrouter_key}",
@@ -233,33 +238,84 @@ def _plan_openrouter(cfg: Config) -> Plan:
     raise RuntimeError(f"OpenRouter planning failed: {last}")
 
 
-def _plan_agnes(cfg: Config) -> Plan:
+def _plan_agnes(cfg: Config, prompt: str, temperature: float) -> Plan:
     if not cfg.agnes_key:
         raise RuntimeError("AGNES_API_KEY not set")
     r = requests.post("https://apihub.agnes-ai.com/v1/chat/completions", timeout=300,
                       headers={"Authorization": f"Bearer {cfg.agnes_key}",
                                "Content-Type": "application/json"},
-                      json={"model": cfg.agnes_text_model, "temperature": 0.9,
-                            "messages": [{"role": "user", "content": PROMPT.format(n=cfg.shots)}]})
+                      json={"model": cfg.agnes_text_model, "temperature": temperature,
+                            "messages": [{"role": "user", "content": prompt}]})
     if r.status_code != 200:
         raise RuntimeError(f"Agnes text -> {r.status_code}: {r.text[:300]}")
     content = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     return parse_plan(content)
 
 
-def plan_story(cfg: Config) -> Plan:
+def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
     """Provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins."""
+    prompt = prompt or PROMPT.format(n=cfg.shots)
     errors = []
     for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
                      ("agnes", _plan_agnes)):
         try:
-            plan = fn(cfg)
+            plan = fn(cfg, prompt, temperature)
             log.info("planned via %s: %r (%d shots)", name, plan.title, len(plan.shots))
             return plan
         except Exception as e:  # noqa: BLE001 — any stage failure falls to the next provider
             errors.append(f"{name}: {e}")
             log.warning("planning via %s failed (%s); trying next provider", name, e)
     raise RuntimeError("all text providers failed — " + "; ".join(errors))
+
+
+REPAIR_ROUNDS = 2
+_CANDIDATE_TEMPS = (0.9, 1.15, 0.7)
+
+
+def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
+    """Best-of-N candidates scored locally, then score-guided repair rounds.
+
+    gen_fn(prompt|None, temperature) -> Plan; defaults to the real provider chain.
+    Returns (best_plan, best_score). Repair triggers while overall < 75 or any
+    dimension < 60, injecting the weakest dimension's detail + fix_hint.
+    """
+    gen_fn = gen_fn or (lambda prompt, temp: plan_story(cfg, prompt, temp))
+    best_plan, best_score = None, None
+    def consider(plan: Plan) -> dict:
+        nonlocal best_plan, best_score
+        s = score_script(plan)
+        if best_score is None or s["overall"] > best_score["overall"]:
+            best_plan, best_score = plan, s
+        return s
+    for i in range(max(1, cfg.plan_candidates)):
+        consider(gen_fn(None, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)]))
+    log.info("best-of-%d: %s %.1f (%s)", cfg.plan_candidates, best_plan.title,
+             best_score["overall"], best_score["verdict"])
+    repairs = 0
+    while repairs < REPAIR_ROUNDS and (best_score["overall"] < 75
+                                       or min(d["score"] for d in best_score["dimensions"].values()) < 60):
+        weak = best_score["weakest"]
+        wd = best_score["dimensions"][weak]
+        repair_prompt = (
+            PROMPT.format(n=cfg.shots)
+            + f"\nPrevious draft scored {best_score['overall']:.1f} ({best_score['verdict']}). "
+              f"WEAKEST: {weak} ({wd['score']}/100) — {wd['detail']}. Fix: {wd['fix_hint']}. "
+              "Rewrite the whole script applying this fix; keep the JSON shape exactly.")
+        repairs += 1
+        s = consider(gen_fn(repair_prompt, _CANDIDATE_TEMPS[(cfg.plan_candidates + repairs) % len(_CANDIDATE_TEMPS)]))
+        log.info("repair %d: %s %.1f (%s), weakest %s", repairs, best_plan.title,
+                 best_score["overall"], best_score["verdict"], best_score["weakest"])
+    return best_plan, best_score
+
+
+def enforce_gate(plan: Plan, score: dict) -> None:
+    """Hard gate before any image/TTS spend: overall >= 70 and every dimension >= 55."""
+    worst = min(d["score"] for d in score["dimensions"].values())
+    if score["overall"] < 70 or worst < 55:
+        beats = [s.narration for s in plan.shots]
+        raise RuntimeError(f"story score gate failed (overall {score['overall']:.1f}, "
+                           f"weakest dimension {worst}) — refusing to generate images/TTS:\n"
+                           + format_scorecard(score, beats))
 
 
 # ---------------------------------------------------------------- images (Antigravity -> OpenRouter -> Agnes)
@@ -568,16 +624,26 @@ def record(state: dict, path: Path, title: str, video_id: str) -> None:
 
 
 # ---------------------------------------------------------------- pipeline
-def run(*, render_only: bool = False, cfg: Config | None = None,
+def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | None = None,
         plan_fn=plan_story, image_fn=make_images, tts_fn=None,
         out: Path = Path("output_short.mp4"), frames_dir: Path = Path("build/frames"),
         state_path: Path = Path("state.json")) -> Path:
     cfg = cfg or load_config()
     state = load_state(state_path)
-    if not render_only and already_today(state):
+    if not render_only and not plan_only and already_today(state):
         log.info("already published today — stopping (duplicate triggers cost nothing)")
         return out
-    plan = plan_fn(cfg)
+    def _gen(prompt, temperature):
+        try:
+            return plan_fn(cfg, prompt, temperature)
+        except TypeError:  # legacy one-arg plan_fn (tests/fakes)
+            return plan_fn(cfg)
+    plan, score = improve_plan(cfg, gen_fn=_gen)
+    beats = [s.narration for s in plan.shots]
+    if plan_only:  # scorecard preview: no gate, no images/TTS/upload
+        print(format_scorecard(score, beats))
+        return out
+    enforce_gate(plan, score)  # before any image/TTS spend
     frames = image_fn(plan, cfg, frames_dir)
     clips = (tts_fn or (lambda texts, voice: narrate(texts, voice)))(
         [s.narration for s in plan.shots], cfg.voice)

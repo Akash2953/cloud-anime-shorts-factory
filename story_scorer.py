@@ -1,0 +1,234 @@
+"""Deterministic local story scorer — no LLM, no network.
+
+Scores a planned script (title + narration beats) on 5 dimensions, 0-100 each,
+with weakest-link weighting: overall = 0.6*mean + 0.4*min, so one dead metric
+cannot hide behind four good ones. Pure text statistics; same input, same score.
+"""
+from __future__ import annotations
+
+import re
+import statistics
+
+WPM = 165                      # measured narrator pace (~2.75 words/sec)
+WORDS_PER_SEC = WPM / 60
+TARGET_SECONDS = (38.0, 52.0)  # ~105-140 words
+TARGET_BEATS = (9, 12)
+MAX_BEAT_SECONDS = 4.5         # ~12 words/beat
+
+STOP = {"the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "at", "for",
+        "with", "was", "were", "is", "are", "it", "its", "she", "he", "her", "his",
+        "they", "them", "that", "this", "had", "has", "have", "been", "would",
+        "could", "when", "then", "than", "into", "from", "over", "under"}
+
+TENSION = {"never", "no", "not", "gone", "missing", "stolen", "wrong", "strange",
+           "lied", "lying", "betrayed", "broke", "broken", "locked", "vanished",
+           "disappeared", "dead", "killed", "price", "sold", "debt", "cursed",
+           "haunted", "watching", "followed", "scream", "screamed", "blood",
+           "burned", "burning", "fallen", "lost", "trapped", "impossible"}
+
+GREETINGS = ("today", "in this video", "stop scrolling", "welcome", "hey guys",
+             "hello everyone", "let me tell you", "in this story", "once upon a time")
+
+SLOP = ("little did", "what happened next", "will shock you", "mind-blowing",
+        "game-changer", "game changer", "delve", "furthermore", "moreover",
+        "in conclusion", "it is important to note", "in today's fast-paced",
+        "in a world", "unbelievable", "jaw-dropping")
+
+CLICHES = ("impossible truth", "something moving", "a presence", "unspeakable",
+           "dark secret", "chilling truth", "haunting presence", "something lurks",
+           "not what it seems", "nothing could prepare", "unspeakable horror")
+
+CLICKBAIT = {"insane", "ultimate", "secret", "shocking", "unbelievable",
+             "mind-blowing", "jaw-dropping", "outrageous", "incredible"}
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z0-9']+", text or "")
+
+
+def _lower_words(text: str) -> list[str]:
+    return [w.lower() for w in _words(text)]
+
+
+def _content_words(text: str) -> set[str]:
+    return {w for w in _lower_words(text) if len(w) >= 4 and w not in STOP}
+
+
+def _sentences(text: str) -> list[str]:
+    parts = [s.strip() for s in re.split(r"[.!?]+", text or "") if s.strip()]
+    return parts or ([text.strip()] if (text or "").strip() else [])
+
+
+def _clamp(score: float) -> int:
+    return max(0, min(100, round(score)))
+
+
+def beat_seconds(beat: str) -> float:
+    return len(_words(beat)) / WORDS_PER_SEC
+
+
+# ---------------------------------------------------------------- dimensions
+def _hook(title: str, beats: list[str]) -> tuple[int, str, str]:
+    if not beats:
+        return 0, "no beats", "write a spoken script with beats"
+    b1 = beats[0]
+    w = _lower_words(b1)
+    score, notes, hints = 100.0, [], []
+    if len(w) < 5:
+        score -= (5 - len(w)) * 8; notes.append(f"beat 1 only {len(w)} words"); hints.append("make beat 1 5-11 words")
+    elif len(w) > 11:
+        score -= (len(w) - 11) * 12; notes.append(f"beat 1 is {len(w)} words (max ~11 / 3s)")
+        hints.append("cut beat 1 to 5-11 words so the hook lands in the first 3 seconds")
+    if not (set(w[:5]) & TENSION) and not any(ch.isdigit() for ch in b1):
+        score -= 25; notes.append("no tension/anomaly word in the first 5 words"); hints.append("put a tension word (never, gone, sold, locked...) in the first 5 words")
+    if not (_content_words(title) & _content_words(b1)):
+        score -= 20; notes.append("beat 1 does not confirm the title subject"); hints.append("name the title's subject in beat 1")
+    low = b1.lower()
+    for g in GREETINGS:
+        if g in low:
+            score -= 30; notes.append(f"beat 1 opens with a greeting/preamble ({g!r})"); hints.append("delete the greeting; open mid-action on the stake")
+            break
+    return _clamp(score), "; ".join(notes) or "hook lands in the first 3s", hints[0] if hints else "keep beat 1 short, tense, title-confirming"
+
+
+def _pacing(beats: list[str]) -> tuple[int, str, str]:
+    if not beats:
+        return 0, "no beats", "write a spoken script with beats"
+    score, notes, hints = 100.0, [], []
+    total_s = sum(beat_seconds(b) for b in beats)
+    lo, hi = TARGET_SECONDS
+    if total_s < lo:
+        score -= (lo - total_s) * 2; notes.append(f"runtime ~{total_s:.0f}s is under the {lo:.0f}-{hi:.0f}s band"); hints.append(f"add ~{round((lo-total_s)*WORDS_PER_SEC)} words to reach {lo:.0f}s")
+    elif total_s > hi:
+        score -= (total_s - hi) * 2; notes.append(f"runtime ~{total_s:.0f}s is over the {lo:.0f}-{hi:.0f}s band"); hints.append(f"cut ~{round((total_s-hi)*WORDS_PER_SEC)} words to land at {lo:.0f}-{hi:.0f}s")
+    if not (TARGET_BEATS[0] <= len(beats) <= TARGET_BEATS[1]):
+        score -= 15; notes.append(f"{len(beats)} beats (target {TARGET_BEATS[0]}-{TARGET_BEATS[1]})"); hints.append(f"use {TARGET_BEATS[0]}-{TARGET_BEATS[1]} beats")
+    long_beats = [i + 1 for i, b in enumerate(beats) if beat_seconds(b) > MAX_BEAT_SECONDS]
+    if long_beats:
+        score -= min(32, 8 * len(long_beats))
+        notes.append(f"beat(s) {','.join(map(str, long_beats))} exceed {MAX_BEAT_SECONDS}s spoken")
+        hints.append("split beats over 4.5s (~12 words) into shorter beats")
+    if not (_content_words(beats[0]) & _content_words(beats[-1])):
+        score -= 15; notes.append("final beat shares no content word with beat 1 (no replay loop)"); hints.append("echo a beat-1 content word in the final beat to close the loop")
+    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", hints[0] if hints else "keep runtime 38-52s and beats under 4.5s"
+
+
+def _burstiness(beats: list[str]) -> tuple[int, str, str]:
+    lengths = [len(_words(s)) for b in beats for s in _sentences(b)]
+    lengths = [n for n in lengths if n]
+    if len(lengths) < 2:
+        return 0, "fewer than 2 sentences to measure", "vary sentence lengths: 3-6 word punches mixed with 10-14 word beats"
+    mean = statistics.mean(lengths)
+    cv = (statistics.pstdev(lengths) / mean) if mean else 0.0
+    score = 0.0 if cv <= 0.22 else 100.0 if cv >= 0.55 else (cv - 0.22) / 0.33 * 100
+    notes = [f"sentence-length CV {cv:.2f} (sentences {min(lengths)}-{max(lengths)} words)"]
+    hints = []
+    if cv < 0.55:
+        hints.append("vary sentence lengths: punch with 3-6 word sentences between 10-14 word story beats")
+    text = " ".join(beats)
+    dashes = text.count("—") + text.count("...")
+    if dashes:
+        score -= min(30, 10 * dashes); notes.append(f"{dashes} em-dash/ellipsis occurrence(s)"); hints.append("replace em dashes with full stops")
+    low = text.lower()
+    hits = [p for p in SLOP if p in low]
+    if hits:
+        score -= min(30, 10 * len(hits)); notes.append(f"AI-slop phrase(s): {', '.join(hits)}"); hints.append("cut stock phrases (" + hits[0] + ") and write plain spoken lines")
+    return _clamp(score), "; ".join(notes), hints[0] if hints else "keep the mix of punches and longer beats"
+
+
+def _specificity(beats: list[str]) -> tuple[int, str, str]:
+    text = " ".join(beats)
+    total = max(1, len(_words(text)))
+    markers = 0
+    for beat in beats:
+        for sent in _sentences(beat):
+            toks = _words(sent)
+            for i, tok in enumerate(toks):
+                if any(c.isdigit() for c in tok):
+                    markers += 1
+                elif i > 0 and tok[:1].isupper() and tok.lower() not in STOP:
+                    markers += 1  # proper name / named place mid-sentence
+    per100 = markers * 100 / total
+    score = min(100.0, per100 / 4 * 100)
+    notes = [f"{markers} concrete marker(s) = {per100:.1f}/100 words (target >= 4)"]
+    hints = []
+    if per100 < 4:
+        hints.append("name concrete things: numbers, a person's name, a named place/object in most beats")
+    low = text.lower()
+    hits = [c for c in CLICHES if c in low]
+    if hits:
+        score -= min(40, 8 * len(hits)); notes.append(f"vague cliché(s): {', '.join(hits)}"); hints.append("replace clichés (" + hits[0] + ") with one concrete sensory detail")
+    return _clamp(score), "; ".join(notes), hints[0] if hints else "keep naming numbers, names and objects"
+
+
+def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int, str, str]:
+    score, notes, hints = 100.0, [], []
+    t = (title or "").strip()
+    if len(t) > 60:
+        score -= 45; notes.append(f"title is {len(t)} chars (>60)")
+    elif len(t) > 40:
+        score -= 25; notes.append(f"title is {len(t)} chars (>40 mobile-safe)")
+    if len(t) > 40:
+        hints.append("shorten the title to <=40 characters")
+    caps = [w for w in _words(t) if len(w) > 1 and w.isupper()]
+    if len(caps) > 2:
+        score -= 10 * (len(caps) - 2); notes.append(f"{len(caps)} ALL-CAPS title words"); hints.append("use at most 2 ALL-CAPS words in the title")
+    bad = [w for w in _lower_words(t) if w in CLICKBAIT]
+    if bad:
+        score -= 15 * len(bad); notes.append(f"clickbait word(s) in title: {', '.join(bad)}"); hints.append("drop clickbait words (" + bad[0] + ") from the title")
+    card = hook_card if hook_card is not None else " ".join(_words(beats[0])[:4]) if beats else ""
+    card_words = _words(card)
+    if not (2 <= len(card_words) <= 5):
+        score -= 20; notes.append(f"frame-1 hook card is {len(card_words)} words (need 2-5)"); hints.append("make the hook card 2-5 words")
+    elif {w.lower() for w in card_words} == set(_lower_words(t)):
+        score -= 20; notes.append("hook card duplicates the exact title words"); hints.append("hook card must not repeat the title verbatim")
+    first_person = any(set(_lower_words(b)) & {"i", "my", "me", "we"} for b in beats)
+    third_person = any(set(_lower_words(b)) & {"he", "she", "they", "his", "her"} for b in beats)
+    only_first = any((set(_lower_words(b)) & {"i", "my", "me", "we"}) and not (set(_lower_words(b)) & {"he", "she", "they"}) for b in beats)
+    only_third = any((set(_lower_words(b)) & {"he", "she", "they", "his", "her"}) and not (set(_lower_words(b)) & {"i", "my", "me"}) for b in beats)
+    if only_first and only_third:
+        score -= 25; notes.append("POV drifts between first and third person across beats"); hints.append("lock one POV (all I or all she/he) across every beat")
+    return _clamp(score), "; ".join(notes) or "title fits mobile, hook card distinct, POV locked", hints[0] if hints else "keep the title short and the POV locked"
+
+
+def score_plan(title: str, beats: list[str], hook_card: str | None = None) -> dict:
+    beats = [b for b in (beats or []) if str(b).strip()]
+    dims = {}
+    for name, fn in (("HOOK", lambda: _hook(title, beats)), ("PACING", lambda: _pacing(beats)),
+                     ("BURSTINESS", lambda: _burstiness(beats)), ("SPECIFICITY", lambda: _specificity(beats)),
+                     ("PACKAGING", lambda: _packaging(title, beats, hook_card))):
+        s, detail, fix = fn()
+        dims[name] = {"score": s, "detail": detail, "fix_hint": fix}
+    scores = [d["score"] for d in dims.values()]
+    overall = round(0.6 * (sum(scores) / len(scores)) + 0.4 * min(scores), 1) if scores else 0.0
+    weakest = min(dims, key=lambda k: dims[k]["score"]) if dims else ""
+    verdict = "STRONG" if overall >= 75 else "WORKABLE" if overall >= 60 else "WEAK"
+    return {"overall": overall, "verdict": verdict, "dimensions": dims, "weakest": weakest}
+
+
+def score_script(plan, hook_card: str | None = None) -> dict:
+    """Score a factory Plan (title + shots[].narration) or a plain dict of the same shape."""
+    if isinstance(plan, dict):
+        title = str(plan.get("title") or "")
+        beats = [str(s.get("narration") or s.get("speech") or "") for s in plan.get("shots") or []]
+    else:
+        title = str(getattr(plan, "title", "") or "")
+        beats = [str(getattr(s, "narration", "") or getattr(s, "speech", "")) for s in getattr(plan, "shots", [])]
+    return score_plan(title, beats, hook_card)
+
+
+def _bar(score: int, width: int = 20) -> str:
+    filled = round(score / 100 * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_scorecard(result: dict, beats: list[str] | None = None) -> str:
+    lines = [f"STORY SCORE {result['overall']:.1f}/100  [{result['verdict']}]  weakest: {result['weakest']}"]
+    for name, d in result["dimensions"].items():
+        lines.append(f"  {name:<12} {_bar(d['score'])} {d['score']:>3}  {d['detail']}")
+        lines.append(f"  {'':<12} fix: {d['fix_hint']}")
+    if beats:
+        lines.append("  beats:")
+        for i, b in enumerate(beats, 1):
+            lines.append(f"    {i:>2}. {len(_words(b)):>2}w ~{beat_seconds(b):.1f}s  {b.strip()[:60]}")
+    return "\n".join(lines)

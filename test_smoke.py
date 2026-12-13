@@ -12,11 +12,23 @@ import factory
 
 
 def _fake_plan(cfg):
-    return factory.Plan("The Last Letter", "a girl in a red coat", [
-        factory.Shot("Mina sold her voice to post one letter.", "a girl at a post box at dawn", True),
-        factory.Shot("The box was gone, but the letter arrived.", "an empty brass post box", False),
-        factory.Shot("She paid the price and finally spoke.", "the girl smiling in rain street", True),
-    ])
+    # STRONG-scoring fixture (see tests/test_story_scorer.py) so the score gate passes.
+    lines = [
+        "Mina sold her voice for 12 letters.",
+        "At 3am the brass box on Harrow Lane clicked shut by itself.",
+        "It held 12 only.",
+        "Every letter bore her name in dark blue ink that morning before sunrise.",
+        "None at all.",
+        "Tomorrow she woke with no voice left at all that cold morning.",
+        "Not one word.",
+        "Mina knocked 9 times on Harrow Lane's heavy brass door.",
+        "The 9th knock opened it.",
+        "Inside, 12 letters waited beside a knotted red ribbon.",
+        "She burned the ribbon, kept the letters, and finally spoke her name.",
+        "Now Mina writes, and her voice lives in every letter she saved.",
+    ]
+    return factory.Plan("The Voice She Sold", "a girl in a red coat",
+                        [factory.Shot(t, f"scene {i}", i % 3 == 0) for i, t in enumerate(lines)])
 
 
 def _fake_images(plan, cfg, out_dir):

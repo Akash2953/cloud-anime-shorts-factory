@@ -18,11 +18,21 @@ state.json      → same-day guard only: refuses a second publish the same day
 ```bash
 pip install -r requirements.txt   # + ffmpeg on PATH, DejaVu font recommended
 cp .env.example .env              # fill ANTIGRAVITY_* / OPENROUTER_API_KEY / AGNES_API_KEY + YouTube keys (CI: repo secrets)
+python main.py --plan-only        # plan + local story scorecard only; no images/TTS/upload
 python main.py --render-only      # writes output_short.mp4, uploads nothing
 python main.py                    # renders, uploads, records state.json
 python -m pytest -q               # offline smoke (fake providers, real ffmpeg render)
 python audio-download.py 2>/dev/null || python -c "from factory import _ensure_kokoro; _ensure_kokoro('af_heart')"
 ```
+
+## Story scorer gate
+
+`story_scorer.py` deterministically scores each plan on HOOK / PACING / BURSTINESS /
+SPECIFICITY / PACKAGING (0–100, `overall = 0.6*mean + 0.4*min`). `PLAN_CANDIDATES`
+(default 3) plans are scored and the best kept; if `overall < 75` or any dimension
+`< 60`, up to 2 repair rounds inject the weakest dimension's detail + fix hint.
+Hard gate: `overall < 70` or any dimension `< 55` aborts **before** images/TTS.
+`python main.py --plan-only` prints the scorecard with per-beat words/seconds.
 
 ## Deleted on purpose (ponytail ultra)
 
