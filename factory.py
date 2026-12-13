@@ -246,6 +246,8 @@ Include at least 5 concrete markers in total:
 digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named places.
 Shot 1 (5-11 words) must open on the stake — a person against one broken rule or price —
 with a tension word (never, gone, sold, locked, missing...) in its first 5 words and a
+recognizable hook formula (The Warning: "Never..."; The Statistic: a digit-led claim;
+The Mistake; The Question; The Clock/deadline; Before and After), then a
 title content word; never weather, scenery or "once upon a time". The final beat must
 repeat a content word from beat 1. Lock ONE point of view (all I/my or all she/he) across
 every beat. End on a resolution.

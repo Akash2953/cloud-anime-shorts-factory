@@ -53,6 +53,17 @@ Planner writes a tight causal 4-part arc (premise→escalation→revelation→pa
 the scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate
 words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 
+## Research tools (vendored, manual — not in CI)
+
+From `Jakeschincariol/youtube-agent-skill` (MIT, see `tools/LICENSE-mit.txt`):
+`tools/swipe.py` ranks niche videos by multiple over their own channel's median
+(feed it a collected JSON; outliers + their hook formulas refresh the planner's
+story seeds), and `tools/retention.py` reads a YouTube Studio retention CSV export
+(download: Analytics → engagement → audience retention → download) and names the
+hook leak / cliffs / slide. The scorer also uses upstream's `hooks.json` formulas
+(classifies the opening beats; no match = summary, not a hook) and its title-lint
+checks (no number/name, front-loaded subject, hook-card/title word overlap).
+
 ## Deleted on purpose (ponytail ultra)
 
 Multi-part arcs spanning days, Cloudflare/Workers AI and direct-Gemini endpoints

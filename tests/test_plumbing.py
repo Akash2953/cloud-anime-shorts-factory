@@ -230,6 +230,38 @@ class TestDigestInjection(unittest.TestCase):
         self.assertEqual(captured["prompt"].count("STYLE DIGEST"), 1)
 
 
+class TestUpstreamTools(unittest.TestCase):
+    def test_hook_formula_classification(self):
+        from story_scorer import classify_hook
+        self.assertTrue(classify_hook("Never delete Room 404 files or you will lose everything"))
+        self.assertEqual(classify_hook("97% of people quit before video 30"), "The Statistic")
+
+    def test_packaging_no_number_and_shared_hook_card(self):
+        from story_scorer import score_plan
+        r = score_plan("the silent thing", STRONG_BEATS)
+        self.assertIn("no number", r["dimensions"]["PACKAGING"]["detail"])
+        r2 = score_plan("The Voice She Sold", STRONG_BEATS, hook_card="SOLD VOICE")
+        self.assertIn("repeats title words", r2["dimensions"]["PACKAGING"]["detail"])
+
+    def test_vendored_swipe_and_retention_tools_run(self):
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as d:
+            data = [{"channel": "A", "title": t, "views": v, "url": "u"} for t, v in
+                    [("97% of people quit before video 30", 400000), ("a", 10000), ("b", 12000), ("c", 11000)]]
+            data += [{"channel": "B", "title": "x", "views": v, "url": "u"} for v in (5000, 6000, 5500, 5200)]
+            (Path(d) / "c.json").write_text(json.dumps(data))
+            out = subprocess.run([sys.executable, str(root / "tools" / "swipe.py"), str(Path(d) / "c.json")],
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("The Statistic", out.stdout)
+            csv = "\n".join([f"{s},{max(20, 100 - s * 2)}" for s in range(0, 61, 5)])
+            (Path(d) / "r.csv").write_text(csv)
+            out = subprocess.run([sys.executable, str(root / "tools" / "retention.py"), str(Path(d) / "r.csv")],
+                                 capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("HOOK", out.stdout.upper())
+
+
 class TestUploadAndState(unittest.TestCase):
     def test_upload_video_happy_path_and_privacy(self):
         seen = {}

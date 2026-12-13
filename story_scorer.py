@@ -6,8 +6,26 @@ cannot hide behind four good ones. Pure text statistics; same input, same score.
 """
 from __future__ import annotations
 
+import json
 import re
 import statistics
+from pathlib import Path
+
+# Hook formulas vendored from Jakeschincariol/youtube-agent-skill (MIT, hooks.json at repo root).
+try:
+    HOOK_FORMULAS = json.loads((Path(__file__).parent / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+except Exception:  # noqa: BLE001 — scorer must work without the vendored data file
+    HOOK_FORMULAS = []
+
+
+def classify_hook(text: str) -> str:
+    """Best-matching hook formula name for text ('' if none)."""
+    best, hits = "", 0
+    for f in HOOK_FORMULAS:
+        n = sum(1 for p in f.get("match", []) if re.search(p, text or "", re.I))
+        if n > hits:
+            best, hits = f.get("name", ""), n
+    return best if hits else ""
 
 WPM = 165                      # measured narrator pace (~2.75 words/sec)
 WORDS_PER_SEC = WPM / 60
@@ -88,6 +106,12 @@ def _hook(title: str, beats: list[str]) -> tuple[int, str, str]:
         if g in low:
             score -= 30; notes.append(f"beat 1 opens with a greeting/preamble ({g!r})"); hints.append("delete the greeting; open mid-action on the stake")
             break
+    formula = classify_hook(" ".join(beats[:3]))  # first ~15s, as upstream hookscore measures
+    if HOOK_FORMULAS and not formula:
+        score -= 10; notes.append("no recognizable hook formula in the first 3 beats (reads as summary)")
+        hints.append("open with a hook formula: The Warning, The Statistic, The Mistake, The Question, The Clock")
+    elif formula:
+        notes.append(f"formula: {formula}")
     return _clamp(score), "; ".join(notes) or "hook lands in the first 3s", hints[0] if hints else "keep beat 1 short, tense, title-confirming"
 
 
@@ -239,8 +263,17 @@ def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int
     card_words = _words(card)
     if not (2 <= len(card_words) <= 5):
         score -= 20; notes.append(f"frame-1 hook card is {len(card_words)} words (need 2-5)"); hints.append("make the hook card 2-5 words")
-    elif {w.lower() for w in card_words} == set(_lower_words(t)):
-        score -= 20; notes.append("hook card duplicates the exact title words"); hints.append("hook card must not repeat the title verbatim")
+    elif len(_content_words(t) & _content_words(card)) >= 2:
+        shared = sorted(_content_words(t) & _content_words(card))
+        score -= 15; notes.append(f"hook card repeats title words ({', '.join(shared)}) — wasted surface")
+        hints.append("hook card should say what the title does not")
+    # title.py lints (upstream yt-package): concrete figure + front-loaded subject
+    if not re.search(r"\d", t) and not any(w[:1].isupper() for w in _words(t)[1:]):
+        score -= 10; notes.append("title has no number, date or proper name"); hints.append("add a number, date or name to the title")
+    title_stop = {"the", "a", "an", "of", "for", "to", "in", "on", "and", "or", "is", "are",
+                  "with", "your", "you", "my", "i", "this", "that", "it", "how", "what", "why"}
+    if _lower_words(t)[:3] and all(w in title_stop for w in _lower_words(t)[:3]):
+        score -= 10; notes.append("first 3 title words are filler — subject buried"); hints.append("front-load the title subject into the first 3 words")
     issues = clean_text_issues(t, beats)
     if issues:
         score -= min(36, 12 * len(issues))
