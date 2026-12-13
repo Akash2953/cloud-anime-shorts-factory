@@ -70,7 +70,7 @@ class Config:
     agnes_key: str = ""
     agnes_text_model: str = "agnes-2.5-flash"
     agnes_image_model: str = "agnes-image-2.5-flash"
-    voice: str = "af_heart"
+    voice: str = "auto"  # auto = map from (genre, protagonist_gender); a named voice wins
     shots: int = 12
     plan_candidates: int = 3
     privacy: str = "public"
@@ -109,7 +109,7 @@ def load_config() -> Config:
         agnes_key=g("AGNES_API_KEY"),
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
-        voice=g("KOKORO_VOICE", "af_heart") or "af_heart",
+        voice=g("KOKORO_VOICE", "auto") or "auto",
         shots=_int_env("SHOTS_PER_SHORT", 12, 3, 20),
         plan_candidates=_int_env("PLAN_CANDIDATES", 3, 1, 5),
         privacy=privacy,
@@ -133,6 +133,7 @@ class Plan:
     shots: list[Shot]
     genre: str = ""       # Horror | Fantasy | Sci-Fi | Thriller (preset drives color/particles/music)
     hook_card: str = ""   # 3-5 word UPPERCASE frame-1 flash card
+    protagonist_gender: str = "neutral"  # male | female | neutral (drives narrator voice)
 
 
 GENRE_PRESETS = {
@@ -154,6 +155,26 @@ def infer_genre(text: str) -> str:
         if any(w in low for w in words):
             return genre
     return "Thriller"
+
+
+# Kokoro pools (from the original audio.py): grounded/dark voices for dark genres,
+# never a bright upbeat voice (af_bella) under horror/thriller.
+VOICE_MAP = {
+    ("Horror", "male"): "am_fenrir", ("Horror", "female"): "af_nicole", ("Horror", "neutral"): "af_nicole",
+    ("Thriller", "male"): "bm_george", ("Thriller", "female"): "af_sky", ("Thriller", "neutral"): "af_sky",
+    ("Fantasy", "male"): "am_michael", ("Fantasy", "female"): "af_bella", ("Fantasy", "neutral"): "af_bella",
+    ("Sci-Fi", "male"): "am_adam", ("Sci-Fi", "female"): "af_sky", ("Sci-Fi", "neutral"): "af_sky",
+}
+
+
+def voice_for_plan(plan: Plan, cfg: Config) -> str:
+    if cfg.voice and cfg.voice != "auto":
+        return cfg.voice
+    genre = genre_preset(plan.genre, plan.title)["genre"]
+    gender = (plan.protagonist_gender or "neutral").lower()
+    if gender not in ("male", "female", "neutral"):
+        gender = "neutral"
+    return VOICE_MAP.get((genre, gender), "af_heart")
 
 
 def genre_preset(genre: str = "", title: str = "") -> dict:
@@ -195,12 +216,16 @@ def parse_plan(text: str) -> Plan:
         genre = infer_genre(title + " " + " ".join(s.narration for s in shots))
     card_words = [w for w in str(data.get("hook_card", "")).upper().split() if len(w) <= 24]
     hook_card = " ".join(card_words[:5]) if len(card_words) >= 3 else _derive_hook_card(shots)
-    return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card)
+    gender = str(data.get("protagonist_gender", "")).strip().lower()
+    if gender not in ("male", "female", "neutral"):
+        gender = "neutral"
+    return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card, gender)
 
 
 PROMPT = """\
 Write one ~50-second vertical anime Short as JSON only, no prose outside the JSON:
-{{"title": "...", "genre": "<Horror|Fantasy|Sci-Fi|Thriller>", "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. IT ATE MY MEMORIES>",
+{{"title": "...", "genre": "<Horror|Fantasy|Sci-Fi|Thriller>", "protagonist_gender": "<male|female|neutral>",
+  "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. IT ATE MY MEMORIES>",
   "character": "<one-line appearance: age, hair, clothes>",
   "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
                "image_prompt": "<concrete scene, place, action, objects>",
@@ -223,7 +248,15 @@ with a tension word (never, gone, sold, locked, missing...) in its first 5 words
 title content word; never weather, scenery or "once upon a time". The final beat must
 repeat a content word from beat 1. Lock ONE point of view (all I/my or all she/he) across
 every beat. End on a resolution.
-Most shots character=false (places, objects, inserts); character shots share the character above."""
+Most shots character=false (places, objects, inserts); character shots share the character above.
+Every image_prompt must describe a DISTINCT scene/composition/pose — never repeat the same
+portrait framing on multiple beats; action beats (grab/rip/open/run/shatter...) need their
+own action framing. Use natural contractions (don't, can't, didn't, couldn't, won't, I'd)
+at least 2-3 times across the script so narration sounds spoken, not formal prose.
+CONSISTENCY CHECK before answering: verify physical and plot consistency across beats —
+no impossible details (a headless passenger smiling), a character's state (voiceless,
+injured, locked out) persists until the story resolves it, every object/ability used was
+established earlier, and never claim a rule protected the protagonist if they broke it."""
 
 
 # ------------------------------------------------- Antigravity OAuth (stage 1)
@@ -549,7 +582,8 @@ def _valid_image(data: bytes) -> bool:
         return False
 
 
-def _shot_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
+                      exclude: tuple = ()) -> tuple[str, bytes]:
     """Antigravity -> OpenRouter -> Agnes for one shot; first *valid image* wins.
 
     With a character reference, Agnes (edit-capable) precedes OpenRouter
@@ -562,17 +596,34 @@ def _shot_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
               ("agnes", lambda: _agnes_image(cfg, prompt, reference))]
     errors = []
     for name, fn in stages:
+        if name in exclude:
+            continue
         try:
             data = fn()
             if not _valid_image(data):
                 raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
             if reference and name == "openrouter":
                 log.warning("DEGRADED: character reference dropped (openrouter fresh render)")
-            return data
+            return name, data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
             errors.append(f"{name}: {e}")
             log.warning("image via %s failed (%s); trying next provider", name, e)
-    raise RuntimeError("; ".join(errors))
+    raise RuntimeError("; ".join(errors) or "all providers excluded")
+
+
+def _shot_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    return _shot_image_named(cfg, prompt, reference)[1]
+
+
+def _fingerprint(data: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(data)) as im:
+        return np.asarray(im.convert("L").resize((32, 32)), dtype=np.float32)
+
+
+def _is_action_beat(shot: Shot) -> bool:
+    import re as _re
+    return bool(_re.search(r"\b(grab|rip|shatter|run|open|pull|push|throw|attack|slam|break|tear|leap|jump|dive|fall|strike|hit|kick|chase|escape|unlock|wrench)\w*",
+                           (shot.narration + " " + shot.image_prompt).lower()))
 
 
 def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
@@ -582,29 +633,54 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
+    fingerprints: list[np.ndarray] = []
     for i, shot in enumerate(plan.shots):
         prompt = shot.image_prompt
         if shot.character and plan.character:
             prompt += f". Character: {plan.character}"
         full = f"{prompt}. {STYLE_SUFFIX}"
-        data, last = None, None
+        data, provider, last = None, "", None
+        action = _is_action_beat(shot)
         # shortcut: retry the whole sequence once with the bare scene prompt —
         # safety filters false-positive on some suffix/character wording.
         for attempt_prompt in dict.fromkeys([full, shot.image_prompt]):
             try:
-                data = _shot_image(cfg, attempt_prompt, canon if shot.character else None)
+                provider, data = _shot_image_named(cfg, attempt_prompt, canon if shot.character else None)
                 break
             except Exception as e:  # noqa: BLE001
                 last = e
                 log.warning("image %d failed (%s); retrying bare prompt", i + 1, e)
         if data is None:
             raise RuntimeError(f"shot {i + 1} image failed: {last}")
+        fp = _fingerprint(data)
+        def _clone(f: np.ndarray) -> bool:
+            return any(float(np.abs(f - prev).mean()) < 4.0 for prev in fingerprints)
+        if _clone(fp):  # never silently reuse a previous frame (esp. the intro portrait)
+            log.warning("image %d via %s is a near-clone of an earlier frame; regenerating distinct",
+                        i + 1, provider)
+            distinct_prompt = (f"{shot.image_prompt}. Completely different composition, pose "
+                               f"and framing from previous panels, showing the action: {shot.narration}")
+            try:
+                provider2, data2 = _shot_image_named(cfg, distinct_prompt,
+                                                     canon if shot.character else None, exclude=(provider,))
+                if not _clone(_fingerprint(data2)):
+                    provider, data, fp = provider2, data2, _fingerprint(data2)
+                elif action:
+                    raise RuntimeError(f"shot {i + 1} is an action beat but every provider returned "
+                                       "a clone of an earlier frame")
+                else:
+                    log.warning("DEGRADED: shot %d still a near-clone after retry; accepting", i + 1)
+            except RuntimeError:
+                if action:
+                    raise
+                log.warning("DEGRADED: shot %d clone retry failed; accepting clone", i + 1)
+        fingerprints.append(fp)
         if shot.character and canon is None:
             canon = data
         p = out_dir / f"shot_{i:02d}.png"
         p.write_bytes(data)
         paths.append(p)
-        log.info("image %d/%d %s", i + 1, len(plan.shots), p.name)
+        log.info("image %d/%d %s via %s", i + 1, len(plan.shots), p.name, provider)
     return paths
 
 
@@ -714,15 +790,15 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
         bed = sum((np.sin(2 * np.pi * f * t) + 0.4 * np.sin(2 * np.pi * f * 2.01 * t)
                    + 0.15 * np.sin(2 * np.pi * f * 3.02 * t)) * 0.12
                   for f in (196.0, 246.9, 293.7)) * (0.8 + 0.2 * np.sin(2 * np.pi * 0.25 * t))
-    elif mood == "noir_bass":           # Thriller: walking low plucks
+    elif mood == "noir_bass":           # Thriller: continuous minor pad + slower-decay walking plucks
         bed = np.zeros(n, dtype=np.float64)
         notes = (65.4, 65.4, 98.0, 73.4, 65.4, 110.0, 98.0, 82.4)
         for i, f in enumerate(notes * (n // (SAMPLE_RATE // 2) + 1)):
             s0 = i * SAMPLE_RATE // 2
             seg = t[s0:s0 + SAMPLE_RATE // 2] - (s0 / SAMPLE_RATE)
             if len(seg):
-                bed[s0:s0 + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 6) * 0.8
-        bed += sum(np.sin(2 * np.pi * f * t) for f in (220.0, 261.6)) * 0.03
+                bed[s0:s0 + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 3) * 0.8
+        bed += sum(np.sin(2 * np.pi * f * t) for f in (110.0, 220.0, 261.6)) * 0.10
     else:                               # piano_strings (Fantasy) + fallback: pad + sparse plucks
         bed = sum(np.sin(2 * np.pi * f * t) for f in (261.6, 329.6, 392.0, 523.3)) * 0.09
         for start in range(0, n, SAMPLE_RATE // 2):
@@ -915,18 +991,20 @@ def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, i
     top = int(Hd * 230 / 1920)
     pw = Wd - 2 * margin
     gutter = max(4, int(Wd * 24 / 1080))
-    if i == 0 and n > 1:  # intro_montage: two stacked panels
-        h1, h2 = int(Hd * 0.30), int(Hd * 0.19)
-        return [("intro_main", (margin, top, margin + pw, top + h1), 0),
-                ("intro_second", (margin, top + h1 + gutter, margin + pw, top + h1 + gutter + h2), 1)]
+    if i == 0 and n > 1:  # intro_montage: two stacked panels, BELOW the flash card (y230-300)
+        card_h = int(Hd * 70 / 1920)
+        top0 = top + card_h + gutter
+        h1, h2 = int(Hd * 0.26), int(Hd * 0.16)  # sized so panel bottoms stay above the divider bar
+        return [("intro_main", (margin, top0, margin + pw, top0 + h1), 0),
+                ("intro_second", (margin, top0 + h1 + gutter, margin + pw, top0 + h1 + gutter + h2), 1)]
     if i == n - 1 and n > 1:  # closing beat (end bar drawn by caller)
         return [("closing", (margin, top, margin + pw, top + int(Hd * 0.36)), 0)]
     if i == n - 2 and n > 2:  # impact_beam_cut (climax)
-        return [("impact", (margin, top, margin + pw, top + int(Hd * 0.53)), 0)]
+        return [("impact", (margin, top, margin + pw, top + int(Hd * 0.51)), 0)]
     if i == n // 2 and n > 2:  # speedline_eye_strip
         y = int(Hd * 0.34)
         return [("eyestrip", (margin, y, margin + pw, y + int(Hd * 0.20)), 0)]
-    return [("hero", (margin, top, margin + pw, top + int(Hd * 0.53)), 0)]
+    return [("hero", (margin, top, margin + pw, top + int(Hd * 0.51)), 0)]
 
 
 def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, frame_i: int, seed: int) -> None:
@@ -986,7 +1064,7 @@ def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -
     """Frame-1 flash card: spot-accent fill, ink border, uppercase bold white text."""
     x0, y0, x1, y1 = rect
     draw.rectangle(rect, fill=spot, outline=INK, width=max(4, (x1 - x0) // 140))
-    size = max(28, (x1 - x0) // 9)
+    size = min(max(28, (x1 - x0) // 9), max(14, int((y1 - y0) * 0.62)))
     font = _font(size)
     while size > 12 and draw.textlength(text, font=font) > (x1 - x0) * 0.9:
         size -= 4; font = _font(size)
@@ -1019,9 +1097,10 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     safe_top, safe_bottom = int(Hd * 230 / 1920), int(Hd * 1440 / 1920)
     right_clear = int(Wd * 230 / 1080)
     margin = max(6, int(Wd * 36 / 1080))      # 32-40px outer paper margins at 1080p
-    hook_rect = (margin, safe_top + int(Hd * 0.012), Wd - right_clear, safe_top + int(Hd * 0.09))
+    card_h = int(Hd * 70 / 1920)  # flash card sits ABOVE the panel, inside y230-300 safe zone
+    hook_rect = (margin, safe_top, Wd - right_clear, safe_top + card_h)
     narr_rect = (margin, int(Hd * 0.675), Wd - margin, min(safe_bottom, int(Hd * 0.75)))
-    divider_y = int(Hd * 0.645)
+    divider_y = int(Hd * 0.655)  # in the gutter below every layout's panel bottom
     bw = max(2, int(Wd * 4 / 1080))           # 4px ink border at 1080p
     hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
     # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
@@ -1200,8 +1279,10 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
         return out
     enforce_gate(plan, score)  # before any image/TTS spend
     frames = image_fn(plan, cfg, frames_dir)
-    clips = (tts_fn or (lambda texts, voice: narrate(texts, voice)))(
-        [s.narration for s in plan.shots], cfg.voice)
+    voice = voice_for_plan(plan, cfg)
+    log.info("narrator voice %s (genre=%s protagonist=%s)", voice, plan.genre, plan.protagonist_gender)
+    clips = (tts_fn or (lambda texts, v: narrate(texts, v)))(
+        [s.narration for s in plan.shots], voice)
     preset = genre_preset(plan.genre, plan.title)
     track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked bed + foley
     log.info("mix: genre=%s spot=%s particles=%s mood=%s (+ foley)",

@@ -146,6 +146,14 @@ def _burstiness(beats: list[str]) -> tuple[int, str, str]:
     hits = [p for p in SLOP if p in low]
     if hits:
         score -= min(30, 10 * len(hits)); notes.append(f"AI-slop phrase(s): {', '.join(hits)}"); hints.append("cut stock phrases (" + hits[0] + ") and write plain spoken lines")
+    contractions = len(re.findall(r"\w+'(?:t|re|ve|ll|d|s|m)\b", low))
+    notes.append(f"{contractions} contraction(s)")
+    if contractions == 0:
+        score -= 20
+        hints.insert(0, "use natural contractions (don't, can't, didn't, couldn't) at least 2-3 times so narration sounds spoken")
+    elif contractions == 1:
+        score -= 10
+        hints.append("add 1-2 more natural contractions (don't, can't, didn't)")
     return _clamp(score), "; ".join(notes), hints[0] if hints else "keep the mix of punches and longer beats"
 
 

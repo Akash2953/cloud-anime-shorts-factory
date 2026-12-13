@@ -30,11 +30,11 @@ STRONG_BEATS = [
     "Every letter bore her name in dark blue ink that morning before sunrise.",
     "None at all.",
     "Tomorrow she woke with no voice left at all that cold morning.",
-    "Not one word.",
+    "She couldn't speak.",
     "Mina knocked 9 times on Harrow Lane's heavy brass door.",
     "The 9th knock opened it.",
     "Inside, 12 letters waited beside a knotted red ribbon.",
-    "She burned the ribbon, kept the letters, and finally spoke her name.",
+    "She burned the ribbon, kept the letters, and couldn't speak her name.",
     "Now Mina writes, and her voice lives in every letter she saved.",
 ]
 
@@ -337,9 +337,9 @@ class TestLayoutsAndCleanText(unittest.TestCase):
 class TestHookTiming(unittest.TestCase):
     def test_flash_window_pinned_at_1_8s(self):
         def exact_count(arr):
-            # card interior only (excludes the panel's own spot inner-border line)
+            # card interior only: card now sits ABOVE the panel (y230-300 zone)
             h, w = arr.shape[:2]
-            band = arr[int(h * 0.15):int(h * 0.20), int(w * 0.15):int(w * 0.7)]
+            band = arr[int(h * 0.125):int(h * 0.15), int(w * 0.15):int(w * 0.7)]
             return int(((np.abs(band - (220, 20, 60)) < 30).all(axis=2)).sum())
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

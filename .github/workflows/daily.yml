@@ -39,7 +39,7 @@ jobs:
           OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
           SHOTS_PER_SHORT: ${{ vars.SHOTS_PER_SHORT || '12' }}
           PLAN_CANDIDATES: ${{ vars.PLAN_CANDIDATES || '3' }}
-          KOKORO_VOICE: ${{ vars.KOKORO_VOICE || 'af_heart' }}
+          KOKORO_VOICE: ${{ vars.KOKORO_VOICE || 'auto' }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}

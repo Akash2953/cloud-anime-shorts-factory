@@ -20,11 +20,11 @@ def _fake_plan(cfg):
         "Every letter bore her name in dark blue ink that morning before sunrise.",
         "None at all.",
         "Tomorrow she woke with no voice left at all that cold morning.",
-        "Not one word.",
+        "She couldn't speak.",
         "Mina knocked 9 times on Harrow Lane's heavy brass door.",
         "The 9th knock opened it.",
         "Inside, 12 letters waited beside a knotted red ribbon.",
-        "She burned the ribbon, kept the letters, and finally spoke her name.",
+        "She burned the ribbon, kept the letters, and couldn't speak her name.",
         "Now Mina writes, and her voice lives in every letter she saved.",
     ]
     return factory.Plan("The Voice She Sold", "a girl in a red coat",
