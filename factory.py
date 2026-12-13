@@ -288,11 +288,13 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     sf.write(str(wav), track, SAMPLE_RATE, subtype="PCM_16")
 
     zw, zh = int(size[0] * 1.08), int(size[1] * 1.08)
+    # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
+    # the short WAV ends, racing the frame writer into a BrokenPipe on fast runners.
+    silent = out.with_suffix(".silent.mp4")
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
-           "-i", str(wav), "-map", "0:v", "-map", "1:a", "-c:v", "libx264",
-           "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
             base = _cover(Image.open(img_path).convert("RGB"), zw, zh)
@@ -305,8 +307,15 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 proc.stdin.write(frame.tobytes())
     finally:
         proc.stdin.close()
+    err = proc.stderr.read() if proc.stderr else ""
     if proc.wait() != 0:
-        raise RuntimeError("ffmpeg failed")
+        raise RuntimeError(f"ffmpeg video encode failed: {err[-500:]}")
+    mux = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-i", str(wav),
+                          "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac",
+                          "-shortest", str(out)], capture_output=True, text=True)
+    silent.unlink(missing_ok=True)
+    if mux.returncode != 0:
+        raise RuntimeError(f"ffmpeg mux failed: {mux.stderr[-500:]}")
     return out
 
 
