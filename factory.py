@@ -132,21 +132,36 @@ class Plan:
     title: str
     character: str  # one-line appearance signature, reused in every image prompt
     shots: list[Shot]
-    genre: str = ""       # Horror | Fantasy | Sci-Fi | Thriller (preset drives color/particles/music)
+    genre: str = ""       # one of GENRE_PRESETS top-10 (preset drives color/particles/music)
     hook_card: str = ""   # 3-5 word UPPERCASE frame-1 flash card
     protagonist_gender: str = "neutral"  # male | female | neutral (drives narrator voice)
 
 
+# Top-10 famous anime genres (2026 Japan survey top genres, adapted: Horror/Sci-Fi retained,
+# Thriller folded into Mystery). Each maps to (spot, particles, music mood engine).
 GENRE_PRESETS = {
-    "Horror":   {"spot": "#DC143C", "particles": "ash",    "mood": "dark_pulse"},
-    "Fantasy":  {"spot": "#2E7CF6", "alt_spot": "#E8A317", "particles": "embers", "mood": "piano_strings"},
-    "Sci-Fi":   {"spot": "#19C2D8", "particles": "sparks", "mood": "synth"},
-    "Thriller": {"spot": "#E8930C", "particles": "rain",   "mood": "noir_bass"},
+    "Action":       {"spot": "#FF5722", "particles": "sparks", "mood": "synth"},
+    "Adventure":    {"spot": "#00B894", "particles": "embers", "mood": "piano_strings"},
+    "Comedy":       {"spot": "#FFC400", "particles": "sparks", "mood": "piano_strings"},
+    "Drama":        {"spot": "#5B6ABF", "particles": "ash",    "mood": "piano_strings"},
+    "Fantasy":      {"spot": "#2E7CF6", "alt_spot": "#E8A317", "particles": "embers", "mood": "piano_strings"},
+    "Horror":       {"spot": "#DC143C", "particles": "ash",    "mood": "dark_pulse"},
+    "Mystery":      {"spot": "#E8930C", "particles": "rain",   "mood": "noir_bass"},
+    "Romance":      {"spot": "#FF6B9D", "particles": "embers", "mood": "piano_strings"},
+    "Sci-Fi":       {"spot": "#19C2D8", "particles": "sparks", "mood": "synth"},
+    "Slice of Life": {"spot": "#7FB069", "particles": "embers", "mood": "piano_strings"},
 }
-_GENRE_WORDS = {
+_GENRE_WORDS = {  # order = inference priority on multi-genre text
     "Horror": "ghost haunted blood corpse attic whispers demon curse graveyard scream bleeding".split(),
+    "Mystery": "detective clue suspect evidence alibi interrogation lockedroom motive".split(),
+    "Action": "battle fight warrior duel chase punch attack enemy arena combat".split(),
     "Fantasy": "dragon spell kingdom sword magic wizard elven throne enchanted potion".split(),
     "Sci-Fi": "robot spaceship android signal station orbit laser cyborg satellite mission".split(),
+    "Adventure": "journey quest treasure voyage expedition map island mountain river".split(),
+    "Romance": "love kiss crush blush wedding confession sweetheart beloved".split(),
+    "Drama": "hospital goodbye regret tears farewell dying illness promise broken".split(),
+    "Comedy": "joke prank silly laugh ridiculous comedian banana pratfall".split(),
+    "Slice of Life": "neighbor bakery schoolyard afternoon porch gardening kettle neighborhood".split(),
 }
 
 
@@ -155,16 +170,22 @@ def infer_genre(text: str) -> str:
     for genre, words in _GENRE_WORDS.items():
         if any(w in low for w in words):
             return genre
-    return "Thriller"
+    return "Mystery"
 
 
 # Kokoro pools (from the original audio.py): grounded/dark voices for dark genres,
-# never a bright upbeat voice (af_bella) under horror/thriller.
+# never a bright upbeat voice (af_bella) under horror/mystery.
 VOICE_MAP = {
-    ("Horror", "male"): "am_fenrir", ("Horror", "female"): "af_nicole", ("Horror", "neutral"): "af_nicole",
-    ("Thriller", "male"): "bm_george", ("Thriller", "female"): "af_sky", ("Thriller", "neutral"): "af_sky",
+    ("Action", "male"): "am_michael", ("Action", "female"): "af_bella", ("Action", "neutral"): "af_bella",
+    ("Adventure", "male"): "am_adam", ("Adventure", "female"): "af_sky", ("Adventure", "neutral"): "af_sky",
+    ("Comedy", "male"): "am_michael", ("Comedy", "female"): "af_bella", ("Comedy", "neutral"): "af_bella",
+    ("Drama", "male"): "bm_george", ("Drama", "female"): "af_nicole", ("Drama", "neutral"): "af_nicole",
     ("Fantasy", "male"): "am_michael", ("Fantasy", "female"): "af_bella", ("Fantasy", "neutral"): "af_bella",
+    ("Horror", "male"): "am_fenrir", ("Horror", "female"): "af_nicole", ("Horror", "neutral"): "af_nicole",
+    ("Mystery", "male"): "bm_george", ("Mystery", "female"): "af_sky", ("Mystery", "neutral"): "af_sky",
+    ("Romance", "male"): "am_michael", ("Romance", "female"): "af_bella", ("Romance", "neutral"): "af_bella",
     ("Sci-Fi", "male"): "am_adam", ("Sci-Fi", "female"): "af_sky", ("Sci-Fi", "neutral"): "af_sky",
+    ("Slice of Life", "male"): "am_michael", ("Slice of Life", "female"): "af_heart", ("Slice of Life", "neutral"): "af_heart",
 }
 
 
@@ -225,7 +246,7 @@ def parse_plan(text: str) -> Plan:
 
 PROMPT = """\
 Write one ~50-second vertical anime Short as JSON only, no prose outside the JSON:
-{{"title": "...", "genre": "<Horror|Fantasy|Sci-Fi|Thriller>", "protagonist_gender": "<male|female|neutral>",
+{{"title": "...", "genre": "<Action|Adventure|Comedy|Drama|Fantasy|Horror|Mystery|Romance|Sci-Fi|Slice of Life>", "protagonist_gender": "<male|female|neutral>",
   "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. IT ATE MY MEMORIES>",
   "character": "<one-line appearance: age, hair, clothes>",
   "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
@@ -802,7 +823,7 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
         bed = sum((np.sin(2 * np.pi * f * t) + 0.4 * np.sin(2 * np.pi * f * 2.01 * t)
                    + 0.15 * np.sin(2 * np.pi * f * 3.02 * t)) * 0.12
                   for f in (196.0, 246.9, 293.7)) * (0.8 + 0.2 * np.sin(2 * np.pi * 0.25 * t))
-    elif mood == "noir_bass":           # Thriller: continuous minor pad + slower-decay walking plucks
+    elif mood == "noir_bass":           # Mystery: continuous minor pad + slower-decay walking plucks
         bed = np.zeros(n, dtype=np.float64)
         notes = (65.4, 65.4, 98.0, 73.4, 65.4, 110.0, 98.0, 82.4)
         for i, f in enumerate(notes * (n // (SAMPLE_RATE // 2) + 1)):

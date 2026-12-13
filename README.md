@@ -46,7 +46,7 @@ Noto CJK if present, Latin fallback) pop on intro/mid/climax beats only.
 Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows 0–1.8s in the safe zone
 (`y 230–1440`, right margin ≥230px on 1080×1920); narration boxes stay above `y=1440`.
 Genre presets: Horror crimson/ash/dark-pulse · Fantasy Azure-or-Gold/embers/piano-strings ·
-Sci-Fi cyan/sparks/synth · Thriller amber/rain/noir-bass (deterministic, title-seeded).
+Sci-Fi cyan/sparks/synth · Mystery amber/rain/noir-bass (deterministic, title-seeded) — 10 presets total: Action, Adventure, Comedy, Drama, Fantasy, Horror, Mystery, Romance, Sci-Fi, Slice of Life, each with its own spot/particles and a (genre × gender) Kokoro voice map.
 Audio is never dry VO: synthesized mood bed (with audible midrange storm/pad layers — sub-150Hz-only beds are inaudible on phones) ducked −26dB under speech, varied panel-slam
 foley per beat (rotating pitch/amp, no repeating whoosh), extra crash on the climax beat.
 Planner writes a tight causal 4-part arc (premise→escalation→revelation→payoff of beat 1);

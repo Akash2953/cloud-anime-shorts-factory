@@ -22,8 +22,12 @@ class TestPresets(unittest.TestCase):
                                                          "particles": "ash", "mood": "dark_pulse"})
         self.assertEqual(factory.genre_preset("Sci-Fi")["spot"], "#19C2D8")
         self.assertEqual(factory.genre_preset("Sci-Fi")["particles"], "sparks")
-        t = factory.genre_preset("Thriller")
+        t = factory.genre_preset("Mystery")
         self.assertEqual((t["spot"], t["particles"], t["mood"]), ("#E8930C", "rain", "noir_bass"))
+        self.assertEqual(len(factory.GENRE_PRESETS), 10)  # top-10 anime genres
+        self.assertEqual(factory.genre_preset("Comedy")["spot"], "#FFC400")
+        self.assertEqual(factory.genre_preset("Slice of Life")["spot"], "#7FB069")
+        self.assertEqual(factory.genre_preset("Action")["particles"], "sparks")
 
     def test_fantasy_azure_or_gold_deterministic(self):
         a = factory.genre_preset("Fantasy", "Alpha").__getitem__("spot")
@@ -33,7 +37,14 @@ class TestPresets(unittest.TestCase):
 
     def test_unknown_genre_inferred(self):
         self.assertEqual(factory.genre_preset("bogus", "a haunted attic ghost story")["genre"], "Horror")
-        self.assertEqual(factory.genre_preset("")["genre"], "Thriller")
+        self.assertEqual(factory.genre_preset("")["genre"], "Mystery")
+        self.assertEqual(factory.genre_preset("bogus", "a dragon and a magic sword quest")["genre"], "Fantasy")
+
+    def test_voice_map_covers_all_genres(self):
+        for genre in factory.GENRE_PRESETS:
+            for gender in ("male", "female", "neutral"):
+                plan = factory.Plan("T", "c", [], genre=genre, protagonist_gender=gender)
+                self.assertIn(factory.voice_for_plan(plan, factory.Config()), factory.VOICE_MAP.values())
 
 
 class TestAudioMix(unittest.TestCase):
