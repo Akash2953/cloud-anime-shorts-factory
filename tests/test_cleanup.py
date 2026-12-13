@@ -20,10 +20,7 @@ from scenes import _template_shots
 CFG = {
     "KOKORO_VOICE": "af_heart", "PREFERRED_SECONDS": 55.0, "MIN_SECONDS": 45.0,
     "MAX_SECONDS": 75.0, "IMAGE_STRATEGY": "edit", "SERIES_PARTS": 1,
-    # These tests drive the legacy slideshow path (fake_render patches render_narration);
-    # pin it so the manga default doesn't reroute them into a real render.
-    "RENDERER": "slideshow",
-    "CTA_SECONDS": 0, "MUSIC_ENABLED": False, "WORD_CAPTIONS": False, "THUMBNAIL": False,
+    "CTA_SECONDS": 0, "MUSIC_ENABLED": False, "THUMBNAIL": False,
     "PUBLISH_PRIVACY": "public", "CLEANUP_AFTER_UPLOAD": True,
     "YOUTUBE_CLIENT_ID": "id", "YOUTUBE_CLIENT_SECRET": "secret",
     "YOUTUBE_REFRESH_TOKEN": "refresh",
@@ -41,15 +38,15 @@ class TestRemoveArtifacts(unittest.TestCase):
     def make_run_artifacts(self) -> None:
         (self.root / "build" / "frames").mkdir(parents=True)
         (self.root / "build" / "frames" / "frame_0.jpg").write_bytes(b"x" * 100)
-        (self.root / "build" / "captions").mkdir()
-        (self.root / "build" / "captions" / "cap_00.png").write_bytes(b"y" * 50)
+        (self.root / "build" / "preview").mkdir()
+        (self.root / "build" / "preview" / "key_00.png").write_bytes(b"y" * 50)
         (self.root / "build" / "narration.wav").write_bytes(b"z" * 200)
         (self.root / "output_short.mp4").write_bytes(b"v" * 500)
 
     def test_removes_the_runs_own_artifacts(self):
         self.make_run_artifacts()
         removed, freed = remove_artifacts(self.root)
-        for name in ("build/frames", "build/captions", "build/narration.wav", "output_short.mp4"):
+        for name in ("build/frames", "build/preview", "build/narration.wav", "output_short.mp4"):
             self.assertFalse((self.root / name).exists(), name)
             self.assertIn(self.root / name, removed)
         self.assertEqual(freed, 850)
@@ -74,7 +71,7 @@ class TestRemoveArtifacts(unittest.TestCase):
         self.assertNotIn(self.root / "output_short.mp4", removed)
 
     def test_the_artifact_list_covers_the_pipeline_outputs(self):
-        for name in ("output_short.mp4", "build/frames", "build/captions",
+        for name in ("output_short.mp4", "build/frames", "build/preview",
                      "build/narration.wav", "build/music_bed.wav", "build/thumbnail.jpg"):
             self.assertIn(name, ARTIFACTS)
 
@@ -87,12 +84,17 @@ class TestPipelineCleanup(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.cwd = os.getcwd()
         os.chdir(self.dir)
-        frames = self.dir / "build" / "frames"
+        # Frames land in this run's per-run directory (series id + part + strategy);
+        # they are real distinct portrait renders because the pre-render gate refuses
+        # anything smaller or undecodable.
+        from PIL import Image as _Image
+        frames = self.dir / "build" / "frames" / "2026-01-01-p1-edit"
         frames.mkdir(parents=True)
-        for i in range(3):
-            (frames / f"frame_{i}.jpg").write_bytes(b"\xff\xd8\xff\xe0jpeg")
-        (self.dir / "build" / "captions").mkdir()
-        (self.dir / "build" / "captions" / "cap_00.png").write_bytes(b"png")
+        for i in range(8):
+            arr = np.random.default_rng(i).integers(0, 255, (600, 400, 3), dtype=np.uint8)
+            _Image.fromarray(arr).save(frames / f"frame_{i}.png")
+        (self.dir / "build" / "preview").mkdir(parents=True)
+        (self.dir / "build" / "preview" / "key_00.png").write_bytes(b"png")
 
     def tearDown(self):
         os.chdir(self.cwd)
@@ -109,7 +111,7 @@ class TestPipelineCleanup(unittest.TestCase):
         narration = MagicMock()
         narration.line.return_value = tone
 
-        def fake_render(frames, durations, audio, out, **kwargs):
+        def fake_render(shots, frames, timeline, audio_path, out, **kwargs):
             Path(out).write_bytes(b"v" * 500)      # the render step really writes the MP4
             return True
 
@@ -117,7 +119,7 @@ class TestPipelineCleanup(unittest.TestCase):
              patch("orchestrator.load_state", return_value=state), \
              patch("orchestrator.resolve_part", return_value=(shots, 1, 1, state)), \
              patch("orchestrator.Narration", return_value=narration), \
-             patch("orchestrator.render_narration", side_effect=fake_render), \
+             patch("manga_renderer.render_manga", side_effect=fake_render), \
              patch("orchestrator.exchange_refresh_token", return_value="token"), \
              patch("orchestrator.upload_video", return_value=video_id):
             run_pipeline(reuse_frames=True)
@@ -135,7 +137,7 @@ class TestPipelineCleanup(unittest.TestCase):
         self.run_pipeline(video_id="abc123")
         self.assertFalse((self.dir / "output_short.mp4").exists())
         self.assertFalse((self.dir / "build" / "frames").exists())
-        self.assertFalse((self.dir / "build" / "captions").exists())
+        self.assertFalse((self.dir / "build" / "preview").exists())
         self.assertFalse((self.dir / "build" / "narration.wav").exists())
 
     def test_a_failed_upload_keeps_everything(self):

@@ -1,7 +1,7 @@
 """Delete the run's own artefacts once the short is published.
 
-Everything the pipeline produces is disposable after a successful upload: the frames, the caption
-PNGs, the narration and music beds, the thumbnail and the encoded MP4. Nothing deleted here is
+Everything the pipeline produces is disposable after a successful upload: the frames, the preview
+keyframes, the narration and music beds, the thumbnail and the encoded MP4. Nothing deleted here is
 needed to publish again — YouTube holds the video and `state.json` holds the story — so before
 this existed a runner (or a laptop) kept ~30 MB per run, and `output_short.mp4` sat in the repo
 root looking like a deliverable while actually being yesterday's upload.
@@ -19,10 +19,12 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 # One entry per artefact the pipeline itself writes, in a normal run.
+# (build/captions is gone with the word-caption stack; build/preview added — it
+# accumulated stale keyframes across runs before.)
 ARTIFACTS: tuple[str, ...] = (
     "output_short.mp4",
     "build/frames",
-    "build/captions",
+    "build/preview",
     "build/narration.wav",
     "build/music_bed.wav",
     "build/thumbnail.jpg",

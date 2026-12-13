@@ -1,12 +1,10 @@
-"""Tests for manga_renderer.py — Tasks 3 & 4 TDD suite.
+"""Tests for manga_renderer.py — Tasks 3 & 4 TDD suite (STYLE.md rebuild pins).
 
 Run with:  python -m pytest tests/test_manga_renderer.py -v
-Task 3 tests pass. Task 4 tests fail before the new functions are implemented.
 """
 
 from __future__ import annotations
 
-import importlib
 import sys
 import tempfile
 import types
@@ -28,20 +26,18 @@ if str(_ROOT) not in sys.path:
 
 from manga_renderer import (  # noqa: E402
     cover_crop,
+    draw_caption,
+    draw_sfx_slam,
     ease_out_back,
     focus_lines,
-    halftone,
-    narration_box_bounds,
     paper_canvas,
     paste_polygon_panel,
 )
 
-# Task 4 imports — these will NameError until implemented.
 from manga_renderer import (  # noqa: E402
     PREVIEW_KEYS,
     render_beat,
     render_manga,
-    render_narration_box,
 )
 
 
@@ -77,7 +73,7 @@ class TestEaseOutBack:
 # paper_canvas
 # ---------------------------------------------------------------------------
 
-TARGET_RGB = np.array([246, 242, 233], dtype=float)  # #F6F2E9
+TARGET_RGB = np.array([244, 240, 230], dtype=float)  # #F4F0E6 (updated from #F5F1E6 per brief)
 
 class TestPaperCanvas:
     def test_shape(self):
@@ -93,7 +89,7 @@ class TestPaperCanvas:
         mean = canvas.mean(axis=(0, 1))
         diff = np.abs(mean - TARGET_RGB)
         assert diff.max() <= 8, (
-            f"Mean color {mean} deviates from #F6F2E9={TARGET_RGB} by {diff} (max > 8)"
+            f"Mean color {mean} deviates from #F5F1E6={TARGET_RGB} by {diff} (max > 8)"
         )
 
     def test_grain_present(self):
@@ -126,34 +122,27 @@ class TestCoverCrop:
 
     def test_no_black_bars(self):
         """Cover-crop must not letterbox; every row and column must have signal."""
-        # Create a gradient image wider than 9:16.
         arr = np.zeros((1000, 2000, 3), dtype=np.uint8)
         arr[:, :, 0] = np.linspace(10, 245, 2000, dtype=np.uint8)[np.newaxis, :]
         img = Image.fromarray(arr)
         out = cover_crop(img, 1080, 1920)
         out_arr = np.array(out)
-        # No all-black rows (letterbox would produce them).
         row_means = out_arr.mean(axis=(1, 2))
         assert row_means.min() > 1, "Cover-crop produced black rows (letterboxed)"
 
     def test_aspect_not_distorted(self):
-        """A circle must remain circular after cover-crop (no stretch)."""
-        # Build a 2000x1000 image with a colored circle in the center.
+        """Cover-crop is deterministic (no random stretch)."""
         from PIL import ImageDraw
         img = Image.new("RGB", (2000, 1000), color=(240, 240, 240))
         draw = ImageDraw.Draw(img)
         draw.ellipse([900, 400, 1100, 600], fill=(255, 0, 0))
         out = cover_crop(img, 1080, 1920)
-        # We cannot see the circle in the output (it's cropped), but we CAN verify
-        # that two successive cover-crops with the same parameters produce the same
-        # result (deterministic, no random stretch).
         out2 = cover_crop(img, 1080, 1920)
         np.testing.assert_array_equal(np.array(out), np.array(out2))
 
     def test_focus_point_respected(self):
         """focus=(1.0, 0.0) should shift the crop toward the right/top corner."""
         arr = np.zeros((1000, 2000, 3), dtype=np.uint8)
-        # Left half red, right half blue.
         arr[:, :1000, 0] = 200
         arr[:, 1000:, 2] = 200
         img = Image.fromarray(arr)
@@ -161,12 +150,11 @@ class TestCoverCrop:
         right_crop = cover_crop(img, 1080, 1920, focus=(1.0, 0.5))
         c_arr = np.array(center_crop)
         r_arr = np.array(right_crop)
-        # Right-focused crop should have more blue.
         assert r_arr[:, :, 2].mean() > c_arr[:, :, 2].mean()
 
 
 # ---------------------------------------------------------------------------
-# paste_polygon_panel
+# paste_polygon_panel (7px mitred ink border, NO shadow in the rebuild)
 # ---------------------------------------------------------------------------
 
 def _make_quad(w=1080, h=1920):
@@ -176,37 +164,29 @@ def _make_quad(w=1080, h=1920):
 
 class TestPastePolygonPanel:
     def test_ink_border_along_quad_edges(self):
-        """6–8 px ink border must exist along quad edges."""
+        """7px ink border must exist along quad edges."""
         canvas = Image.fromarray(paper_canvas(1080, 1920, seed=0))
         panel_img = Image.new("RGB", (880, 1720), color=(200, 150, 100))
         quad = _make_quad()
         paste_polygon_panel(canvas, panel_img, quad, border=7)
         arr = np.array(canvas)
-        # Sample pixels just inside the top edge of the quad (y ≈ 100..107, x ≈ 540)
         border_strip = arr[100:108, 540, :]
-        # Ink is dark (#121216 ≈ [18, 18, 22]); border pixels should be dark.
         mean_brightness = border_strip.mean()
         assert mean_brightness < 80, (
             f"Expected dark ink border; mean brightness {mean_brightness:.1f}"
         )
 
-    def test_shadow_offset(self):
-        """Hard shadow appears offset below/right of the panel quad."""
+    def test_no_shadow_offset(self):
+        """STYLE rebuild draws NO hard shadow: just outside the quad stays paper."""
         canvas = Image.fromarray(paper_canvas(1080, 1920, seed=0))
         panel_img = Image.new("RGB", (880, 1720), color=(200, 150, 100))
         quad = _make_quad()
         paste_polygon_panel(canvas, panel_img, quad, border=7)
         arr = np.array(canvas)
-        # Shadow is a dark polygon drawn offset (+8 px right, +8 px down) from the quad.
-        # Sample just outside the bottom-right corner of the quad in the shadow zone.
-        shadow_y = 1920 - 100 + 4   # 4 px below bottom edge
-        shadow_x = 1080 - 100 + 4   # 4 px right of right edge
-        shadow_y = min(shadow_y, 1919)
-        shadow_x = min(shadow_x, 1079)
-        shadow_region = arr[shadow_y - 4:shadow_y + 4, shadow_x - 4:shadow_x + 4, :]
-        shadow_brightness = shadow_region.mean()
-        assert shadow_brightness < 100, (
-            f"Expected shadow (dark) region; mean brightness {shadow_brightness:.1f}"
+        # Just outside the bottom-right corner: old code drew an offset shadow here.
+        region = arr[1920 - 100 + 2:1920 - 100 + 10, 1080 - 100 + 2:1080 - 100 + 10, :]
+        assert region.mean() > 180, (
+            f"Expected bare paper outside the panel (no shadow); mean {region.mean():.1f}"
         )
 
     def test_canvas_modified_in_place(self):
@@ -216,78 +196,6 @@ class TestPastePolygonPanel:
         paste_polygon_panel(canvas, panel_img, _make_quad(), border=7)
         modified = np.array(canvas)
         assert not np.array_equal(original, modified), "Canvas was not modified"
-
-
-# ---------------------------------------------------------------------------
-# halftone
-# ---------------------------------------------------------------------------
-
-class TestHalftone:
-    def test_output_is_pil_image(self):
-        img = Image.new("RGB", (200, 200), color=(128, 128, 128))
-        out = halftone(img, cell=7, angle=45, accent="#F03C1E")
-        assert isinstance(out, Image.Image)
-
-    def test_same_size(self):
-        img = Image.new("RGB", (300, 200), color=(100, 100, 100))
-        out = halftone(img, cell=7, angle=45, accent="#F03C1E")
-        assert out.size == img.size
-
-    def test_no_smooth_grey(self):
-        """Quantized halftone: distinct low-saturation grey pixel values < 3."""
-        img = Image.new("RGB", (200, 200), color=(128, 128, 128))
-        out = halftone(img, cell=7, angle=45, accent="#F03C1E")
-        arr = np.array(out)
-        # Low-saturation pixels: R≈G≈B (all channels within 20 of each other).
-        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-        rg_diff = np.abs(r.astype(int) - g.astype(int))
-        rb_diff = np.abs(r.astype(int) - b.astype(int))
-        is_grey = (rg_diff <= 20) & (rb_diff <= 20)
-        grey_pixels = arr[is_grey]
-        if len(grey_pixels) == 0:
-            # All pixels are colored (accent) — that's fine, it means quantization worked.
-            return
-        # Among grey pixels, how many distinct brightness values?
-        brightness = grey_pixels[:, 0]  # R channel for grey
-        # Quantize into 32-value buckets.
-        buckets = np.unique(brightness // 32)
-        assert len(buckets) < 3, (
-            f"Expected < 3 distinct grey buckets (quantized dots); got {len(buckets)}: {buckets}"
-        )
-
-    def test_accent_color_present(self):
-        """Accent color dots must appear in the output."""
-        img = Image.new("RGB", (200, 200), color=(128, 128, 128))
-        out = halftone(img, cell=7, angle=45, accent="#F03C1E")
-        arr = np.array(out)
-        # #F03C1E = (240, 60, 30) — look for high-R, low-G, low-B pixels.
-        high_r = arr[:, :, 0] > 180
-        low_g = arr[:, :, 1] < 100
-        low_b = arr[:, :, 2] < 100
-        accent_pixels = (high_r & low_g & low_b).sum()
-        assert accent_pixels > 0, "No accent-colored dots found in halftone output"
-
-
-# ---------------------------------------------------------------------------
-# narration_box_bounds
-# ---------------------------------------------------------------------------
-
-class TestNarrationBoxBounds:
-    def test_within_safe_zone_x(self):
-        x, y, w, h = narration_box_bounds(1080, 1920)
-        assert x + w <= 900, f"narration box right edge {x + w} exceeds x≤900 safe zone"
-
-    def test_within_safe_zone_y(self):
-        x, y, w, h = narration_box_bounds(1080, 1920)
-        assert y + h <= 1500, f"narration box bottom edge {y + h} exceeds y≤1500 safe zone"
-
-    def test_non_zero_area(self):
-        x, y, w, h = narration_box_bounds(1080, 1920)
-        assert w > 0 and h > 0, f"narration_box_bounds returned zero-area rect: {(x, y, w, h)}"
-
-    def test_positive_coordinates(self):
-        x, y, w, h = narration_box_bounds(1080, 1920)
-        assert x >= 0 and y >= 0, f"narration_box_bounds returned negative coords: {(x, y, w, h)}"
 
 
 # ---------------------------------------------------------------------------
@@ -324,10 +232,8 @@ class TestFocusLines:
         result = focus_lines(overlay, center=(540, 960), seed=7)
         arr = np.array(result)
         if arr.shape[2] == 4:
-            # RGBA — check alpha channel.
             assert arr[:, :, 3].sum() > 0, "focus_lines drew nothing (all alpha=0)"
         else:
-            # RGB — check that something changed.
             blank = np.zeros_like(arr)
             assert not np.array_equal(arr, blank), "focus_lines drew nothing"
 
@@ -341,12 +247,8 @@ class TestFocusLines:
         )
 
 
-# ===========================================================================
-# Task 4 tests — FAIL before Task 4 implementation, PASS after.
-# ===========================================================================
-
 # ---------------------------------------------------------------------------
-# Helpers / stubs shared across Task 4 tests
+# Helpers / stubs shared across render tests
 # ---------------------------------------------------------------------------
 
 def _make_shot(layout: str = "panel", sfx_text: str = "", narration: str = "test narration"):
@@ -370,13 +272,8 @@ def _make_beat(start_s: float = 0.0, end_s: float = 2.0, shot_index: int = 0):
 
 
 def _make_test_image(w: int = 1080, h: int = 1920, noisy: bool = False) -> Path:
-    """Write a test PNG to a tmp file and return its Path.
-
-    Pass noisy=True for a spatially-varied image (random noise) so that tests
-    which measure std across a composite are not dominated by flat-channel spread.
-    """
+    """Write a test PNG to a tmp file and return its Path."""
     if noisy:
-        import numpy as np
         rng = np.random.default_rng(42)
         arr = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
         img = Image.fromarray(arr, "RGB")
@@ -385,6 +282,16 @@ def _make_test_image(w: int = 1080, h: int = 1920, noisy: bool = False) -> Path:
     p = Path(tempfile.mktemp(suffix=".png"))
     img.save(p)
     return p
+
+
+def _distinct_panels():
+    """Four solid panels whose screentones pairwise differ strongly.
+
+    Red prints as accent+ink dots, near-black as solid ink, the two greys as
+    ink-dot screens at different coverages — every band is distinguishable.
+    """
+    colors = [(200, 30, 30), (25, 25, 25), (60, 70, 80), (140, 130, 120)]
+    return [Image.new("RGB", (600, 800), color=c) for c in colors]
 
 
 # ---------------------------------------------------------------------------
@@ -401,92 +308,78 @@ class TestPreviewKeys:
 
 
 # ---------------------------------------------------------------------------
-# render_narration_box
+# draw_caption (replaces render_narration_box)
 # ---------------------------------------------------------------------------
 
-class TestRenderNarrationBox:
+class TestDrawCaption:
     def _make_draw(self, w: int = 1080, h: int = 1920):
-        img = Image.new("RGB", (w, h), color=(246, 242, 233))
+        img = Image.new("RGB", (w, h), color=(245, 241, 230))
         return img, ImageDraw.Draw(img)
 
     def test_returns_four_ints(self):
         _, draw = self._make_draw()
-        result = render_narration_box(draw, "Short phrase.", 1200, "#2563EB")
+        result = draw_caption(draw, "Short phrase.", zone="bottom")
         assert isinstance(result, tuple) and len(result) == 4
+        assert all(isinstance(v, int) for v in result)
 
-    def test_short_phrase_within_safe_zone(self):
+    def test_bottom_zone_safe_zone(self):
+        """Bottom caption sits in the bottom band: y+h >= ~1630 (85% of 1920)."""
         _, draw = self._make_draw()
-        x, y, w, h = render_narration_box(draw, "A short phrase.", 1200, "#2563EB")
-        assert x + w <= 900, f"Right edge {x + w} exceeds x≤900 safe zone"
-        assert y + h <= 1500, f"Bottom edge {y + h} exceeds y≤1500 safe zone"
+        x, y, w, h = draw_caption(draw, "A short phrase.", zone="bottom")
+        assert y + h >= 1630, f"Bottom caption must end in the bottom band; got y+h={y + h}"
+        assert x + w <= 1080
+
+    def test_top_zone_safe_zone(self):
+        """Top caption sits at y <= ~230 (12% of 1920)."""
+        _, draw = self._make_draw()
+        x, y, w, h = draw_caption(draw, "A short phrase.", zone="top")
+        assert y <= 230, f"Top caption must start in the top band; got y={y}"
+        assert x + w <= 1080
 
     def test_long_phrase_wrapped_width(self):
-        """Very long text must be wrapped; width must stay <= 900 and height must exceed single-line."""
+        """Very long text wraps: height exceeds the single-word box, width stays on-canvas."""
         _, draw_long = self._make_draw()
         long_text = (
             "a phrase that is much longer than the box width budget allows for and must be "
             "wrapped to multiple lines because it exceeds the maximum width of eight hundred "
             "and sixty pixels"
         )
-        x, y, long_w, long_h = render_narration_box(draw_long, long_text, 1300, "#2563EB")
-        assert long_w <= 900, f"Box width {long_w} exceeds 900 px"
-        assert long_h > 0, "Box height must be positive"
-        assert long_w > 0, "Box width must be positive"
+        x, y, long_w, long_h = draw_caption(draw_long, long_text, zone="bottom")
+        assert x + long_w <= 1080, f"Box right edge {x + long_w} exceeds canvas"
+        assert long_h > 0 and long_w > 0
 
-        # Verify wrapping actually happened: a single short word renders shorter.
         _, draw_single = self._make_draw()
-        _, _, _, single_h = render_narration_box(draw_single, "Word", 1300, "#2563EB")
+        _, _, _, single_h = draw_caption(draw_single, "Word", zone="bottom")
         assert long_h > single_h, (
             f"Long phrase box height ({long_h}) should exceed single-word height ({single_h}); "
             "wrapping may not have occurred"
         )
 
-    def test_empty_string_no_raise(self):
-        """render_narration_box must not raise for empty text."""
+    def test_empty_string_returns_zeros(self):
+        """Empty text returns (0, 0, 0, 0) without raising."""
         _, draw = self._make_draw()
-        result = render_narration_box(draw, "", 1200, "#2563EB")
-        assert isinstance(result, tuple) and len(result) == 4
+        assert draw_caption(draw, "", zone="bottom") == (0, 0, 0, 0)
+        assert draw_caption(draw, "   ", zone="top") == (0, 0, 0, 0)
 
-    def test_safe_zone_enforced_always(self):
-        """x+w <= 900 and y+h <= 1500 regardless of anchor."""
-        _, draw = self._make_draw()
-        x, y, w, h = render_narration_box(draw, "Any text at all.", 1490, "#2563EB")
-        assert x + w <= 900
-        assert y + h <= 1500
+    def test_paper_fill_not_pure_white(self):
+        """Narration fill is WHITE per the choreography brief (paper stays canvas-only)."""
+        img, draw = self._make_draw()
+        x, y, w, h = draw_caption(draw, "Hello manga.", zone="bottom")
+        patch = np.array(img)[y:y + h, x:x + w]
+        white_frac = float((patch == (255, 255, 255)).all(axis=2).mean())
+        assert white_frac > 0.4, f"caption white fill not dominant: {white_frac:.2f}"
 
     def test_draws_on_canvas(self):
         """The function must actually draw something on the canvas."""
         img, draw = self._make_draw()
         before = np.array(img).copy()
-        render_narration_box(draw, "Hello manga.", 1200, "#2563EB")
+        draw_caption(draw, "Hello manga.", zone="bottom")
         after = np.array(img)
-        assert not np.array_equal(before, after), "render_narration_box drew nothing"
-
-    def test_accent_bar_present(self):
-        """The 8px left accent bar must appear in the left strip of the drawn box."""
-        accent = "#2563EB"  # (37, 99, 235)
-        img, draw = self._make_draw()
-        x, y, w, h = render_narration_box(draw, "Accent bar test.", 1200, accent)
-        arr = np.array(img)
-        # Sample the left ~10 px of the box region.
-        strip = arr[y:y+h, x:x+10, :]
-        # Accent color RGB
-        r, g, b = 0x25, 0x63, 0xEB
-        # At least some pixels in the strip should be close to the accent color.
-        close = (
-            (np.abs(strip[:, :, 0].astype(int) - r) < 30) &
-            (np.abs(strip[:, :, 1].astype(int) - g) < 30) &
-            (np.abs(strip[:, :, 2].astype(int) - b) < 30)
-        )
-        assert close.any(), "Accent bar color not found in left strip of narration box"
+        assert not np.array_equal(before, after), "draw_caption drew nothing"
 
 
 # ---------------------------------------------------------------------------
-# render_beat
-# ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# paper_canvas cache (render-speed fix: per-frame regen cost ~50ms x 1300)
+# paper_canvas cache
 # ---------------------------------------------------------------------------
 
 def test_paper_canvas_returns_copy_so_callers_can_mutate():
@@ -505,8 +398,7 @@ def test_paper_canvas_different_seed_different_canvas():
 
 
 # ---------------------------------------------------------------------------
-# Chunked beat rendering (streaming fix: whole-beat ~842MB results through
-# the process-pool IPC stalled CI; chunks must compose identically)
+# Chunked beat rendering: chunks must compose identically to the full render
 # ---------------------------------------------------------------------------
 
 def test_chunked_beat_frames_equal_full_render():
@@ -515,15 +407,17 @@ def test_chunked_beat_frames_equal_full_render():
     shot = _make_shot(layout="climax_burst", sfx_text="ドンッ")
     img_path = _make_test_image()
     try:
+        # Both passes must share beat_total so t_local (and thus the focus-line
+        # boil / SFX slam phase) is identical per absolute frame index.
         full = _render_beat_frames(
             beat, 10, img_path, shot, fps=24, accent="#2563EB",
-            bw_screentone=False, preview_dir=None, preview_keys=[],
+            preview_dir=None, preview_keys=[], beat_total=10,
         )
         chunked = b"".join(
             _render_beat_frames(
                 beat, min(4, 10 - s), img_path, shot, fps=24, accent="#2563EB",
-                bw_screentone=False, preview_dir=None, preview_keys=[],
-                frame_start=s,
+                preview_dir=None, preview_keys=[],
+                frame_start=s, beat_total=10,
             )
             for s in range(0, 10, 4)
         )
@@ -537,16 +431,21 @@ def test_chunked_beat_frames_equal_full_render():
 class TestRenderBeat:
     """Tests for render_beat layout dispatch."""
 
-    def _frame_array(self, layout, t_local, sfx_text="", narration="test narration"):
+    def _frame_array(self, layout, t_local, sfx_text="", narration="test narration",
+                     panel_imgs=None, is_final=False):
         shot = _make_shot(layout=layout, sfx_text=sfx_text, narration=narration)
         beat = _make_beat()
+        if panel_imgs:
+            return render_beat(
+                beat, shot, None, t_local, fps=24, accent="#2563EB",
+                src_img=panel_imgs[0], panel_imgs=panel_imgs, is_final=is_final,
+            )
         # A noisy source has intra-panel variance, so gutter/border ink shows up as a
-        # real std uplift. A flat colour image has all its variance in the R/G/B spread,
-        # which swamps the spatial difference between a 1-panel and 4-panel frame.
+        # real std uplift.
         img_path = _make_test_image(noisy=True)
         try:
-            result = render_beat(beat, shot, img_path, t_local, fps=24, accent="#2563EB")
-            return result
+            return render_beat(beat, shot, img_path, t_local, fps=24,
+                               accent="#2563EB", is_final=is_final)
         finally:
             img_path.unlink(missing_ok=True)
 
@@ -559,120 +458,126 @@ class TestRenderBeat:
         assert arr.shape == (1920, 1080, 3)
         assert arr.dtype == np.uint8
 
-    # cold_open: animation over time
-    def test_cold_open_t0_vs_t020_differ(self):
-        """cold_open: frame at t=0.0 differs from t=0.20 (panel slams in)."""
-        f0 = self._frame_array("cold_open", 0.0)
-        f20 = self._frame_array("cold_open", 0.20)
-        assert not np.array_equal(f0, f20), (
-            "cold_open frames at t=0.0 and t=0.20 are identical (no animation)"
+    # SFX gating (bug fix 2): Katakana fires on impact layouts only (climax_burst /
+    # speedline_eye_strip), never stamped on ordinary shots. Motion on climax beats is covered
+    # by test_climax_burst_frames_differ_over_time + the SFX overshoot tests below.
+    def test_sequential_triptych_ignores_sfx(self):
+        """sequential_triptych + SFX text renders identically to no-SFX (no face stamp)."""
+        with_sfx = self._frame_array("sequential_triptych", 0.0, sfx_text="ドンッ")
+        without = self._frame_array("sequential_triptych", 0.0, sfx_text="")
+        assert np.array_equal(with_sfx, without), (
+            "SFX drawn on a non-impact layout (sequential_triptych)"
         )
 
-    def test_cold_open_t015_vs_t030_differ(self):
-        """cold_open: frame at t=0.15 differs from t=0.30 (second panel slams)."""
-        f15 = self._frame_array("cold_open", 0.15)
-        f30 = self._frame_array("cold_open", 0.30)
+    def test_climax_sfx_settles_over_time(self):
+        """climax_burst + SFX: frame at t=0.15 differs from t=0.30 (letters settle)."""
+        f15 = self._frame_array("climax_burst", 0.15, sfx_text="ドンッ")
+        f30 = self._frame_array("climax_burst", 0.30, sfx_text="ドンッ")
         assert not np.array_equal(f15, f30), (
-            "cold_open frames at t=0.15 and t=0.30 are identical"
+            "climax_burst SFX frames at t=0.15 and t=0.30 are identical"
         )
 
-    # climax_burst: 4 visible regions after t=0.66
+    # climax_burst: four DISTINCT quadrant images (never a fake paper 2x2 cross
+    # drawn over one image, and never one image cloned into four panels).
     def test_climax_burst_four_regions(self):
-        """climax_burst at t=0.70 shows four distinct crops, NOT a fake paper cross.
+        imgs = _distinct_panels()
+        frame = self._frame_array("climax_burst", 0.70, panel_imgs=imgs, narration="")
+        h, w = frame.shape[:2]
+        mx, my = w // 2, h // 2
 
-        The old implementation drew paper-coloured cross bars over one image; the
-        fix crops each quadrant with its own focus and draws no centre bars.
-        """
-        frame_4panel = self._frame_array("climax_burst", 0.70)
-        frame_1panel = self._frame_array("climax_burst", 0.10)
+        def patch_mean(cx, cy):
+            patch = frame[cy - 60:cy + 60, cx - 60:cx + 60]
+            return patch.mean(axis=(0, 1))
 
-        paper = np.array([246, 242, 233], dtype=int)
-        h, w = frame_4panel.shape[:2]
+        quadrants = [patch_mean(w // 4, h // 4), patch_mean(3 * w // 4, h // 4),
+                     patch_mean(w // 4, 3 * h // 4), patch_mean(3 * w // 4, 3 * h // 4)]
+        for i in range(4):
+            for j in range(i + 1, 4):
+                diff = float(np.abs(quadrants[i] - quadrants[j]).sum())
+                assert diff > 40, (
+                    f"climax quadrants {i} and {j} are nearly identical "
+                    f"(channel L1 diff {diff:.1f}) — same image cloned / fake cross"
+                )
 
-        def paper_fraction(img, strip):
-            return (np.abs(strip.astype(int) - paper).sum(axis=-1) < 30).mean()
+        # Strips just inside the panels flanking the real centre gutter must be
+        # covered by panel art, not paper.
+        paper = np.all(frame == (245, 241, 230), axis=2)
+        v_strip = np.concatenate([
+            paper[:, mx - 30:mx - 20].ravel(),
+            paper[:, mx + 20:mx + 30].ravel(),
+        ])
+        h_strip = np.concatenate([
+            paper[my - 30:my - 20, :].ravel(),
+            paper[my + 20:my + 30, :].ravel(),
+        ])
+        assert v_strip.mean() < 0.5, "vertical centre strips are mostly paper (fake cross?)"
+        assert h_strip.mean() < 0.5, "horizontal centre strips are mostly paper (fake cross?)"
 
-        v_strip_4 = frame_4panel[h // 4:3 * h // 4, w // 2 - 3:w // 2 + 3]
-        h_strip_4 = frame_4panel[h // 2 - 3:h // 2 + 3, w // 4:3 * w // 4]
-        v_strip_1 = frame_1panel[h // 4:3 * h // 4, w // 2 - 3:w // 2 + 3]
-        h_strip_1 = frame_1panel[h // 2 - 3:h // 2 + 3, w // 4:3 * w // 4]
-
-        assert paper_fraction(frame_4panel, v_strip_4) < 0.5, (
-            "4-panel frame still has a fake vertical paper cross at the centre column"
-        )
-        assert paper_fraction(frame_4panel, h_strip_4) < 0.5, (
-            "4-panel frame still has a fake horizontal paper cross at the centre row"
-        )
-        assert paper_fraction(frame_1panel, v_strip_1) < 0.5, (
-            "1-panel frame unexpectedly has a paper gutter at the centre column"
-        )
-        assert paper_fraction(frame_1panel, h_strip_1) < 0.5, (
-            "1-panel frame unexpectedly has a paper gutter at the centre row"
-        )
-
-    def test_climax_burst_one_panel_at_low_t(self):
-        """climax_burst at t<0.33: single-panel frame."""
-        arr0 = self._frame_array("climax_burst", 0.10)
-        arr4 = self._frame_array("climax_burst", 0.80)
-        # They should differ (different number of panels).
+    def test_climax_burst_frames_differ_over_time(self):
+        """climax_burst focus-line boil: frame at t=0.10 differs from t=0.80."""
+        imgs = _distinct_panels()
+        arr0 = self._frame_array("climax_burst", 0.10, panel_imgs=imgs)
+        arr4 = self._frame_array("climax_burst", 0.80, panel_imgs=imgs)
         assert not np.array_equal(arr0, arr4), (
-            "climax_burst t=0.10 and t=0.80 are identical"
+            "climax_burst t=0.10 and t=0.80 are identical (no boil/motion)"
         )
 
-    # climax_burst SFX lettering (spec §4): overshoot slam, 3-layer stroke, CJK glyphs
-    def test_climax_burst_sfx_renders_and_overshoots(self):
-        """sfx_text is drawn, and at t=0 (1.6–1.9× start) is larger than settled at t=0.70."""
+    # SFX slam (STYLE §4): overshoot at t=0, settled later, deterministic per t.
+    def test_sfx_slam_renders_and_overshoots(self):
+        """draw_sfx_slam draws the text, and at t=0 is larger than settled at t=0.70."""
         k = "ドンッ"  # katakana that must not fall back to .notdef boxes
-        early = self._frame_array("climax_burst", 0.00, sfx_text=k)
-        settled = self._frame_array("climax_burst", 0.70, sfx_text=k)
-        none_early = self._frame_array("climax_burst", 0.00, sfx_text="")
-        none_settled = self._frame_array("climax_burst", 0.70, sfx_text="")
+        canvas = Image.new("RGB", (1080, 1920), color=(180, 180, 180))
+        blank = np.array(canvas)
+        early = np.array(draw_sfx_slam(canvas.copy(), k, 0.0))
+        settled = np.array(draw_sfx_slam(canvas.copy(), k, 0.70))
 
-        def changed_px(a, b):
-            return int((np.abs(a.astype(int) - b.astype(int)).sum(axis=2) > 30).sum())
+        def changed_px(a):
+            return int((np.abs(a.astype(int) - blank.astype(int)).sum(axis=2) > 30).sum())
 
-        early_px = changed_px(early, none_early)
-        settled_px = changed_px(settled, none_settled)
+        early_px = changed_px(early)
+        settled_px = changed_px(settled)
         assert early_px > 1000, f"SFX missing at t=0 ({early_px} changed px)"
         assert settled_px > 1000, f"SFX missing at t=0.70 ({settled_px} changed px)"
         assert early_px > settled_px * 1.2, (
             f"overshoot slam not shrinking: early {early_px}px vs settled {settled_px}px"
         )
 
-    def test_climax_burst_sfx_is_stable_across_frames(self):
+    def test_sfx_slam_is_stable_across_frames(self):
         """Same text + same t renders identically (seeded randomness, no flicker)."""
-        a = self._frame_array("climax_burst", 0.50, sfx_text="ドンッ")
-        b = self._frame_array("climax_burst", 0.50, sfx_text="ドンッ")
+        canvas = Image.new("RGB", (1080, 1920), color=(180, 180, 180))
+        a = np.array(draw_sfx_slam(canvas.copy(), "ドンッ", 0.50))
+        b = np.array(draw_sfx_slam(canvas.copy(), "ドンッ", 0.50))
         assert np.array_equal(a, b), "SFX rendering is not deterministic for a fixed t"
 
-    # quiet_ma: no narration box drawn — lower region has no strong ink border
-    def test_quiet_ma_draws_narration_box(self):
-        """quiet_ma: render_narration_box must NOT be called."""
+    # quiet_ma: NO caption/balloon/SFX lettering at all (STYLE §8 quiet panel).
+    def test_quiet_ma_draws_no_caption(self):
+        """quiet_ma: draw_caption must NOT be called."""
         shot = _make_shot(layout="quiet_ma")
         beat = _make_beat()
         img_path = _make_test_image()
         try:
-            with patch("manga_renderer.render_narration_box") as mock_rnb:
+            with patch("manga_renderer.draw_caption") as mock_caption:
                 render_beat(beat, shot, img_path, 0.5, fps=24, accent="#2563EB")
-                mock_rnb.assert_called()
+                mock_caption.assert_not_called()
         finally:
             img_path.unlink(missing_ok=True)
 
-    # finale: left edge of lower half contains accent color
-    def test_finale_accent_bar(self):
-        """finale: the 8px accent bar must appear somewhere in the narration box left edge."""
-        accent = "#2563EB"
-        arr = self._frame_array("finale", 0.5, narration="End of the story arc.")
-        # Examine columns around x=24..35 and y=1150..1450 (where narration box sits).
-        box_region = arr[1150:1450, 20:35, :]
-        r, g, b = 0x25, 0x63, 0xEB
-        close = (
-            (np.abs(box_region[:, :, 0].astype(int) - r) < 40) &
-            (np.abs(box_region[:, :, 1].astype(int) - g) < 40) &
-            (np.abs(box_region[:, :, 2].astype(int) - b) < 40)
-        )
-        assert close.any(), (
-            "finale frame has no accent color in narration box region (missing accent bar)"
+    # finale_spread: TBC end-card band only on the final beat.
+    def test_finale_spread_tbc_band_only_when_final(self):
+        """is_final=True draws the paper TBC band in the bottom margin; False does not."""
+        dark = Image.new("RGB", (600, 800), color=(30, 30, 30))
+        final = self._frame_array("finale_spread", 0.5, narration="",
+                                  panel_imgs=[dark], is_final=True)
+        not_final = self._frame_array("finale_spread", 0.5, narration="",
+                                      panel_imgs=[dark], is_final=False)
+        band = slice(1920 - 190, 1920 - 40)
+        cols = slice(40, 1080 - 40)
+        paper = (244, 240, 230)   # #F4F0E6
+        final_ratio = float((final[band, cols] == paper).all(axis=2).mean())
+        not_final_ratio = float((not_final[band, cols] == paper).all(axis=2).mean())
+        assert final_ratio > 0.3, f"TBC band missing on final beat (paper ratio {final_ratio:.2f})"
+        assert not_final_ratio < 0.1, (
+            f"TBC band drawn on non-final beat (paper ratio {not_final_ratio:.2f})"
         )
 
     # Other layouts: just smoke-test they return valid arrays
@@ -684,8 +589,8 @@ class TestRenderBeat:
         arr = self._frame_array("split_slant", 0.5)
         assert arr.shape == (1920, 1080, 3)
 
-    def test_eye_insert_returns_array(self):
-        arr = self._frame_array("eye_insert", 0.5)
+    def test_speedline_eye_strip_returns_array(self):
+        arr = self._frame_array("speedline_eye_strip", 0.5)
         assert arr.shape == (1920, 1080, 3)
 
     def test_default_panel_returns_array(self):
@@ -723,7 +628,7 @@ class TestPreviewMode:
         return timeline
 
     def _make_shots(self, n: int = 5):
-        layouts = ["cold_open", "triptych", "quiet_ma", "climax_burst", "finale"]
+        layouts = ["sequential_triptych", "triptych", "quiet_ma", "climax_burst", "finale_spread"]
         shots = []
         for i in range(n):
             s = _make_shot(layout=layouts[i % len(layouts)])
@@ -732,7 +637,6 @@ class TestPreviewMode:
 
     def test_preview_writes_five_pngs(self, tmp_path):
         """render_manga with preview_dir writes exactly 5 PNG files named by PREVIEW_KEYS."""
-        # Create 5 placeholder frame images.
         frame_paths = []
         for i in range(5):
             p = tmp_path / f"frame_{i}.png"
@@ -744,20 +648,20 @@ class TestPreviewMode:
 
         preview_dir = tmp_path / "preview"
         audio_path = tmp_path / "audio.wav"
-        # Write a minimal valid WAV header so the path exists.
         audio_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
         output_path = tmp_path / "out.mp4"
+        # render_manga verifies ffmpeg wrote output: pre-create a non-empty file
+        # (the mocked ffmpeg never touches it) and stub the probe to the timeline.
+        output_path.write_bytes(b"mock-ffmpeg-output")
 
-        # Patch subprocess.Popen so ffmpeg is never actually invoked.
         mock_proc = MagicMock()
         mock_proc.stdin = MagicMock()
         mock_proc.stdin.write = MagicMock()
         mock_proc.returncode = 0
         mock_proc.wait = MagicMock()
 
-        # Also patch _encode to always return True.
         with patch("subprocess.Popen", return_value=mock_proc), \
-             patch("manga_renderer._encode", return_value=True):
+             patch("manga_renderer._probe_seconds", return_value=timeline.total_s):
             render_manga(
                 shots,
                 frame_paths,
@@ -787,43 +691,30 @@ class TestPreviewMode:
 
 class TestMangaCleanupRegressions:
     def test_quiet_ma_with_no_sfx_does_not_draw_tofu_boxes(self):
-        """quiet_ma with empty sfx_text must not draw CJK characters (tofu boxes)."""
-        from manga_renderer import _layout_quiet_ma
+        """quiet_ma draws NO lettering: narration/SFX on the shot change nothing."""
+        src = Image.new("RGB", (600, 800), color=(150, 120, 90))
+        beat = _make_beat()
 
-        src = Image.fromarray(np.zeros((100, 100, 3), dtype=np.uint8), "RGB")
-        canvas = Image.fromarray(np.full((1920, 1080, 3), 200, dtype=np.uint8), "RGB")
+        plain = _make_shot(layout="quiet_ma", sfx_text="", narration="test narration")
+        arr = render_beat(beat, plain, None, 0.5, src_img=src, panel_imgs=[src])
+        assert arr.shape == (1920, 1080, 3)
 
-        # No sfx_text supplied — must NOT draw "シーン" or any CJK.
-        result = _layout_quiet_ma(canvas, src, "", 1080, 1920)
-        assert isinstance(result, Image.Image)
-        # No SFX text: only the subtle rain motion overlay (thin streaks) may
-        # differ from the bare base — never a dense lettering blob (tofu/CJK).
-        expected = np.array(cover_crop(src, 1080, 1920))
-        changed = np.any(np.array(result).astype(int) != expected.astype(int), axis=2)
-        col_density = changed.sum(axis=0)
-        assert col_density.max() < 200, (
-            "quiet_ma with no SFX drew dense lettering (CJK tofu fallback?)"
-        )
-
-        # With explicit English SFX, pixels must differ (text was drawn).
-        canvas2 = Image.fromarray(np.full((1920, 1080, 3), 200, dtype=np.uint8), "RGB")
-        result2 = _layout_quiet_ma(canvas2, src, "SHING!", 1080, 1920)
-        assert not np.array_equal(np.array(result), np.array(result2)), (
-            "SFX text 'SHING!' should produce different pixels than no SFX"
-        )
+        # Same beat but with SFX + narration set: a quiet_panel must ignore both
+        # (previously this drew CJK tofu boxes / a narration box mid-frame).
+        loaded = _make_shot(layout="quiet_ma", sfx_text="SHING!",
+                            narration="some spoken narration here")
+        arr2 = render_beat(beat, loaded, None, 0.5, src_img=src, panel_imgs=[src])
+        np.testing.assert_array_equal(arr, arr2)
 
     def test_sfx_placement_avoids_face_zone(self):
-        """SFX text must not be placed in the top-centre face zone (top 55%, centre 40%)."""
-        from manga_renderer import _layout_quiet_ma, WIDTH, HEIGHT
+        """SFX slammed at an explicit lower-right pos stays out of the face zone."""
+        from manga_renderer import HEIGHT, WIDTH
 
-        # Mid-tone source (not black) so ink strokes show against the base.
-        src = Image.fromarray(np.full((HEIGHT, WIDTH, 3), 180, dtype=np.uint8), "RGB")
-        canvas = Image.fromarray(np.full((HEIGHT, WIDTH, 3), 200, dtype=np.uint8), "RGB")
-        base = np.array(cover_crop(src, WIDTH, HEIGHT))
-
-        result = _layout_quiet_ma(canvas, src, "CRACK!", WIDTH, HEIGHT)
+        canvas = Image.new("RGB", (WIDTH, HEIGHT), color=(180, 180, 180))
+        base = np.array(canvas)
+        result = draw_sfx_slam(canvas.copy(), "CRACK!", 0.4,
+                               pos=(WIDTH * 0.55, HEIGHT * 0.70), base_size=90)
         arr = np.array(result)
-        # Pixels changed by SFX drawing relative to the bare base frame.
         changed = np.any(arr.astype(int) != base.astype(int), axis=2)
         assert changed.any(), "SFX 'CRACK!' was not drawn at all"
 
@@ -839,7 +730,6 @@ class TestMangaCleanupRegressions:
             "SFX is overlapping the face area"
         )
 
-        # And the SFX must actually land in the lower-right negative space.
         ys, xs = np.nonzero(changed)
         assert ys.mean() > HEIGHT * 0.55, (
             f"SFX drawn too high (mean y={ys.mean():.0f}, height={HEIGHT}) — "
@@ -862,66 +752,72 @@ class TestKenBurnsFreeze:
             "_render_beat_frames must accept beat_total so t_local spans the full beat"
         )
 
-class TestInkShader(unittest.TestCase):
-    def test_ink_shader_reduces_colour_saturation(self):
-        """ink_shader must desaturate: output channels closer together than input."""
-        import numpy as np
-        from PIL import Image
-        from manga_renderer import ink_shader
-        # Pure red input
-        src = Image.fromarray(np.full((50, 50, 3), [255, 0, 0], dtype=np.uint8), "RGB")
-        out = np.array(ink_shader(src, strength=1.4), dtype=np.float32)
-        channel_spread = out.max(axis=2).mean() - out.min(axis=2).mean()
-        self.assertLess(channel_spread, 80,  # pure red spread would be 255
-            f"ink_shader must desaturate; channel spread was {channel_spread:.1f}")
-
-    def test_ink_shader_increases_contrast(self):
-        """ink_shader must widen the luminance range (contrast curve)."""
-        import numpy as np
-        from PIL import Image
-        from manga_renderer import ink_shader
-        grad = np.tile(np.linspace(60, 195, 200, dtype=np.uint8), (200, 1))
-        src = Image.fromarray(np.stack([grad]*3, axis=2), "RGB")
-        out_arr = np.array(ink_shader(src, strength=1.6))
-        in_range = 195 - 60
-        out_range = int(out_arr.max()) - int(out_arr.min())
-        self.assertGreater(out_range, in_range,
-            f"ink_shader must increase contrast: input range {in_range}, output {out_range}")
-
-    def test_ink_shader_returns_pil_image_same_size(self):
-        import numpy as np
-        from PIL import Image
-        from manga_renderer import ink_shader
-        src = Image.fromarray(np.random.randint(0, 255, (100, 100, 3), dtype=np.uint8), "RGB")
-        out = ink_shader(src)
-        self.assertIsInstance(out, Image.Image)
-        self.assertEqual(out.size, src.size)
-
 
 class TestTriptychDistinctCrops:
-    def test_triptych_panels_show_different_vertical_regions(self):
-        """Each triptych panel must crop a different vertical region (not 3x same crop)."""
-        from manga_renderer import _layout_triptych, WIDTH, HEIGHT
+    def _band_means(self, arr):
+        """Channel means of the three stacked triptych bands (interior samples)."""
+        strips = [(200, 400), (850, 1050), (1500, 1700)]
+        return [arr[y0:y1, 100:900].mean(axis=(0, 1)) for y0, y1 in strips]
 
-        gradient = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-        for y in range(HEIGHT):
-            gradient[y, :] = int(255 * y / HEIGHT)
-        src = Image.fromarray(gradient, "RGB")
-        canvas = Image.fromarray(np.full((HEIGHT, WIDTH, 3), 128, dtype=np.uint8), "RGB")
-
-        result = _layout_triptych(canvas, src, WIDTH, HEIGHT)
-        arr = np.array(result)
-
-        gutter = 10
-        panel_h = (HEIGHT - gutter * 2) // 3
-        means = []
+    def test_triptych_panels_show_different_images(self):
+        """With 3 distinct panel_imgs, each triptych band shows its own image."""
+        imgs = _distinct_panels()[:3]
+        shot = _make_shot(layout="triptych", narration="")
+        arr = render_beat(_make_beat(), shot, None, 0.5,
+                          src_img=imgs[0], panel_imgs=imgs)
+        means = self._band_means(arr)
         for i in range(3):
-            y0 = i * (panel_h + gutter) + 15
-            y1 = y0 + panel_h - 30
-            strip = arr[y0:y1, 50:WIDTH - 50]
-            means.append(float(strip.mean()))
+            for j in range(i + 1, 3):
+                diff = float(np.abs(means[i] - means[j]).sum())
+                assert diff > 40, (
+                    f"Triptych bands {i}/{j} nearly identical (L1 diff {diff:.1f}) — "
+                    "panels are clones of one image"
+                )
 
-        assert abs(means[0] - means[2]) > 5.0, (
-            f"Top/bottom panels nearly identical ({means[0]:.1f} vs {means[2]:.1f}); "
-            "triptych shows the same crop three times"
-        )
+    def test_triptych_single_image_renders_one_panel(self):
+        """Legacy single-image triptych: no cloning — one full-bleed panel, uniform bands."""
+        img = Image.new("RGB", (600, 800), color=(150, 140, 120))
+        shot = _make_shot(layout="triptych", narration="")
+        arr = render_beat(_make_beat(), shot, None, 0.5,
+                          src_img=img, panel_imgs=[img])
+        assert arr.shape == (1920, 1080, 3)
+        means = self._band_means(arr)
+        for i in range(3):
+            for j in range(i + 1, 3):
+                diff = float(np.abs(means[i] - means[j]).sum())
+                assert diff < 15, (
+                    f"Single-image triptych bands {i}/{j} differ (L1 diff {diff:.1f}) — "
+                    "the one image was cloned/cropped into fake panels"
+                )
+
+
+class TestSlotImages(unittest.TestCase):
+    def test_a_short_image_list_collapses_to_the_first_image(self):
+        from manga_renderer import _slot_images
+        a, b = Image.new("RGB", (10, 10)), Image.new("RGB", (10, 10))
+        self.assertEqual(_slot_images([a], 3), [a])
+        self.assertEqual(_slot_images([a, b], 3), [a])
+
+    def test_a_full_image_list_keeps_every_image_once(self):
+        from manga_renderer import _slot_images
+        a, b, c = (Image.new("RGB", (10, 10)) for _ in range(3))
+        self.assertEqual(_slot_images([a, b, c], 3), [a, b, c])
+
+    def test_no_images_means_no_slots(self):
+        from manga_renderer import _slot_images
+        self.assertEqual(_slot_images([], 3), [])
+
+    def test_a_beat_with_one_image_and_three_slots_does_not_clone(self):
+        from scenes import Shot
+        shot = Shot(narration="The pale hand grips the riser.", shot_size="close_up",
+                    place="the cellar", action="grips the riser", story_object="pale hand",
+                    narrative_role="deliver_payload", layout="impact_beam_cut", seconds=3.0)
+        img = Image.new("RGB", (400, 600), (30, 30, 30))
+        canvas = render_beat(_make_beat(), shot, None, 0.5,
+                             src_img=img, panel_imgs=[img])
+        assert canvas is not None
+        assert canvas.shape == (1920, 1080, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,10 +8,8 @@ the state file was only written after an early `return`.
 import unittest
 from unittest.mock import patch
 
-import numpy as np
-
 from orchestrator import (
-    advance_series, beat_track, caption_preflight, published_video, quota_spent_today,
+    advance_series, published_video, quota_spent_today,
     record_published, resolve_part, resolve_voice, run_pipeline, story_description,
     story_upload_title, upload_privacy, uploads_today,
 )
@@ -25,6 +23,83 @@ CFG = {
 }
 
 
+class TestPendingPlan(unittest.TestCase):
+    def test_plan_only_writes_the_pending_plan_and_leaves_state_alone(self):
+        import json
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from orchestrator import run_pipeline
+        cfg = {"CFAI_TOKEN": "", "CF_ACCOUNT_ID": "", "OPENROUTER_API_KEY": "",
+               "SHOTS_PER_PART": 0, "PREFERRED_SECONDS": 55.0, "MIN_SECONDS": 45.0,
+               "MAX_SECONDS": 75.0, "HARD_MAX_SECONDS": 175.0, "IMAGE_STRATEGY": "edit",
+               "SERIES_PARTS": 1, "KOKORO_VOICE": "auto", "MUSIC_ENABLED": False,
+               "CTA_SECONDS": 0.0, "THUMBNAIL": False, "CLEANUP_AFTER_UPLOAD": False}
+        state = {"processed": [], "daily": {}}
+        stub_shots = plan(10)
+        for i, s in enumerate(stub_shots, 1):
+            s.image_prompt_ref = i
+            s.image_generation_prompt = f"prompt {i}: the lantern scene in black ink"
+        stub_prompts = {i: f"prompt {i}: the lantern scene in black ink" for i in range(1, 11)}
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as td:
+            os.chdir(td)
+            try:
+                with patch("orchestrator.load_config", return_value=cfg), \
+                     patch("orchestrator.load_state", return_value=state), \
+                     patch("orchestrator.save_state", return_value="{}") as saver, \
+                     patch("orchestrator.plan_shorts_detailed",
+                           return_value=(stub_shots, stub_prompts, False, 1, "The Lantern")):
+                    run_pipeline(plan_only=True)
+            finally:
+                os.chdir(original_cwd)
+            pending = Path(td) / "build" / "pending_plan.json"
+            assert pending.exists(), "plan-only must write build/pending_plan.json"
+            data = json.loads(pending.read_text(encoding="utf-8"))
+            assert data["shots"] and data["image_prompts"]
+            self.assertFalse((Path(td) / "state.json").exists(),
+                             "plan-only must not write state.json")
+            saver.assert_not_called()
+
+    def test_from_plan_and_plan_only_together_is_an_error(self):
+        from orchestrator import run_pipeline
+        with self.assertRaises(ValueError):
+            run_pipeline(plan_only=True, from_plan="build/pending_plan.json")
+
+
+class TestPanelBudget(unittest.TestCase):
+    def test_the_climax_is_never_the_tail_that_gets_cut(self):
+        from scenes import Shot, collapse_to_budget
+        shots = [Shot(narration="The pale hand grips the riser.", shot_size="close_up",
+                      place="the cellar", action="grips the riser", story_object="pale hand",
+                      narrative_role="deliver_payload", layout="impact_beam_cut",
+                      seconds=5.0) for _ in range(4)]
+        out = collapse_to_budget(shots, 12)
+        self.assertTrue(all(len(s.panels_list()) == 3 for s in out), out)
+
+    def test_a_clue_beat_collapses_before_the_climax(self):
+        from scenes import Shot, collapse_to_budget
+        clue = Shot(narration="The boot print is fresh.", shot_size="insert", place="the stair",
+                    action="shows a boot print", story_object="boot print",
+                    narrative_role="evidence", layout="sequential_triptych", seconds=5.0)
+        climax = Shot(narration="The pale hand grips the riser.", shot_size="close_up",
+                      place="the cellar", action="grips the riser", story_object="pale hand",
+                      narrative_role="deliver_payload", layout="impact_beam_cut", seconds=5.0)
+        out = collapse_to_budget([clue, climax], 4)
+        self.assertEqual(len(out[0].panels_list()), 1)
+        self.assertEqual(len(out[1].panels_list()), 3)
+
+    def test_more_beats_than_budget_is_refused(self):
+        from scenes import Shot, collapse_to_budget
+        shots = [Shot(narration="A line.", shot_size="medium", place="a room",
+                      action="waits", story_object="no object",
+                      narrative_role="build_tension", layout="panel", seconds=5.0)
+                 for _ in range(5)]
+        with self.assertRaises(RuntimeError):
+            collapse_to_budget(shots, 3)
+
+
 def plan(n: int = 13) -> list[Shot]:
     return _template_shots(n)
 
@@ -35,48 +110,6 @@ def series_state(parts: int, next_part: int) -> dict:
         "parts": [[s.as_dict() for s in plan(3)] for _ in range(parts)],
         "next_part": next_part, "image_prompts": {},
     }}
-
-
-class TestBeatTrack(unittest.TestCase):
-    """Silent beats hold the frame; every still is held long enough for its own line."""
-
-    def beat(self, narration: str, seconds: float = 3.0) -> Shot:
-        return Shot(narration=narration, shot_size="wide", place="a rooftop",
-                    action="she waits", story_object="no object",
-                    narrative_role="build_tension", seconds=seconds)
-
-    def voice(self, seconds: float):
-        return np.zeros(int(seconds * 24000), dtype=np.float32)
-
-    def test_silent_beat_keeps_its_planned_hold(self):
-        shots = [self.beat("The city glows."), self.beat("none", 4.0)]
-        beats, _, holds = beat_track(shots, [self.voice(2.0)])
-        self.assertEqual(len(beats[1]) / 24000, 4.0)
-        self.assertAlmostEqual(holds[0], 2.0 + 0.35)
-        self.assertAlmostEqual(holds[1], 4.0 + 0.6)
-
-    def test_the_cut_is_exactly_as_long_as_the_track(self):
-        shots = [self.beat("The city glows."), self.beat("none", 2.0),
-                 self.beat("She lifts it.")]
-        _, audio, holds = beat_track(shots, [self.voice(2.0), self.voice(2.5)])
-        self.assertAlmostEqual(len(audio) / 24000, sum(holds), places=3)
-
-    def test_a_fully_silent_short_still_renders(self):
-        shots = [self.beat("silent", 2.0), self.beat("", 3.0)]
-        beats, audio, holds = beat_track(shots, [])
-        self.assertEqual([round(len(b) / 24000, 2) for b in beats], [2.0, 3.0])
-        self.assertAlmostEqual(len(audio) / 24000, 2.0 + 3.0 + 0.35 + 0.6, places=3)
-        self.assertEqual(len(holds), 2)
-
-    def test_a_rewritten_voice_track_maps_back_onto_the_right_beats(self):
-        shots = [self.beat("none", 1.0), self.beat("She lifts it.")]
-        beats, _, _ = beat_track(shots, [self.voice(2.0)])
-        self.assertEqual(len(beats[0]) / 24000, 1.0)   # silence, not the voice
-        self.assertEqual(len(beats[1]) / 24000, 2.0)   # the voice lands on the spoken beat
-
-    def test_a_zero_length_beat_still_gets_a_frame(self):
-        _, _, holds = beat_track([self.beat("none", 0.0)], [])
-        self.assertGreaterEqual(holds[0], 0.8)
 
 
 class TestGenreRotation(unittest.TestCase):
@@ -338,7 +371,7 @@ class TestResolvePart(unittest.TestCase):
             shots, part, total, out = resolve_part(CFG, state)
         self.assertEqual(len(shots), 13)          # the plan, not its length
         self.assertEqual((part, total), (1, 1))
-        self.assertEqual(planner.call_args.kwargs["want"], 8)   # 55s / 6.8s per cut
+        self.assertEqual(planner.call_args.kwargs["want"], 10)   # shots_for_duration(55) = clamped to 6-10 beats
         self.assertEqual(out["series"]["next_part"], 0)
         self.assertEqual(len(out["series"]["parts"]), 1)
         self.assertEqual(out["series"]["total_parts"], 1)
@@ -362,7 +395,9 @@ class TestResolvePart(unittest.TestCase):
                    return_value=(plan(8), {}, False, 1)) as planner:
             resolve_part(CFG, state)
         ceiling = planner.call_args.kwargs["max_words"]
-        self.assertGreaterEqual(ceiling, 180)          # 8 shots, 75 s window
+        # want is now shots_for_duration(55) = 10 beats; overhead is
+        # BEAT_GAP*(want-1) + TAIL_HOLD = 0.30*9 + 0.6 = 3.3 s off the 75 s window.
+        self.assertGreaterEqual(ceiling, 170)          # 10 beats, 75 s window minus overhead
         self.assertLess(ceiling, words_for_duration(75))
 
     def test_shot_count_follows_the_pacing_window(self):
@@ -371,7 +406,7 @@ class TestResolvePart(unittest.TestCase):
         with patch("orchestrator.plan_shorts_detailed",
                    return_value=(plan(9), {}, False, 1)) as planner:
             resolve_part(cfg, state)
-        self.assertEqual(planner.call_args.kwargs["want"], 9)   # (45+75)//2 = 60 / 6.8
+        self.assertEqual(planner.call_args.kwargs["want"], 10)   # shots_for_duration(60) = 11 -> clamped to 10
 
 
 class TestAdvanceSeries(unittest.TestCase):
@@ -434,21 +469,35 @@ class TestNarratorPinning(unittest.TestCase):
     """One arc, one narrator: a new story matches the protagonist, an old arc keeps its voice."""
 
     def test_a_new_story_matches_a_male_protagonist(self):
-        voice = resolve_voice({"KOKORO_VOICE": "auto"}, {"id": "2026-01-01"}, "a boy in a track jacket")
+        # No genre pinned on the (new) series -> gender pool at 1.0x.
+        voice, speed = resolve_voice({"KOKORO_VOICE": "auto"}, {"id": "2026-01-01"}, "a boy in a track jacket")
         self.assertTrue(voice.startswith("am_") or voice.startswith("bm_"))
+        self.assertEqual(speed, 1.0)
+
+    def test_a_dark_genre_new_story_draws_the_stoic_pool(self):
+        voice, speed = resolve_voice({"KOKORO_VOICE": "auto"},
+                                     {"id": "2026-01-01", "genre": "supernatural horror"},
+                                     "a boy in a track jacket")
+        self.assertIn(voice, ("bm_george", "am_michael", "am_adam"))
+        self.assertEqual(speed, 1.0)   # brief wins: 1.0x everywhere, stoic voice kept
 
     def test_an_arc_that_shipped_before_pinning_keeps_the_old_default(self):
         series = {"id": "2026-11-22", "parts": [[{}]], "voice": ""}
-        self.assertEqual(resolve_voice({"KOKORO_VOICE": "auto"}, series,
-                                       "a young woman in a chef's apron"), "af_heart")
+        voice, speed = resolve_voice({"KOKORO_VOICE": "auto"}, series,
+                                     "a young woman in a chef's apron")
+        self.assertEqual(voice, "af_heart")
+        self.assertEqual(speed, 1.0)
 
     def test_a_stored_voice_is_never_redrawn(self):
         series = {"id": "x", "parts": [[{}]], "voice": "am_fenrir"}
-        self.assertEqual(resolve_voice({"KOKORO_VOICE": "auto"}, series, "a girl"), "am_fenrir")
+        voice, speed = resolve_voice({"KOKORO_VOICE": "auto"}, series, "a girl")
+        self.assertEqual(voice, "am_fenrir")
+        self.assertEqual(speed, 1.0)   # no genre -> genre speed is the light pool's 1.0
 
     def test_an_explicit_setting_still_wins(self):
-        self.assertEqual(resolve_voice({"KOKORO_VOICE": "af_bella"}, {"id": "x"}, "a boy"),
-                         "af_bella")
+        voice, speed = resolve_voice({"KOKORO_VOICE": "af_bella"}, {"id": "x"}, "a boy")
+        self.assertEqual(voice, "af_bella")
+        self.assertEqual(speed, 1.0)
 
 
 class TestUploadVisibility(unittest.TestCase):
@@ -465,35 +514,6 @@ class TestUploadVisibility(unittest.TestCase):
     def test_an_explicit_test_upload_is_respected(self):
         self.assertEqual(upload_privacy({"PUBLISH_PRIVACY": "UNLISTED"}), "unlisted")
         self.assertEqual(upload_privacy({"PUBLISH_PRIVACY": "private"}), "private")
-
-
-class TestCaptionPreflight(unittest.TestCase):
-    """The run must say out loud when its interpreter cannot produce subtitles."""
-
-    def test_a_healthy_interpreter_is_quiet(self):
-        with patch("captions.missing_caption_dependencies", return_value=[]), \
-             self.assertNoLogs("orchestrator", level="WARNING"):
-            caption_preflight({"WORD_CAPTIONS": True})
-
-    def test_missing_faster_whisper_warns_with_the_interpreter_and_the_fix(self):
-        with patch("captions.missing_caption_dependencies", return_value=["faster_whisper"]), \
-             self.assertLogs("orchestrator", level="WARNING") as logs:
-            caption_preflight({"WORD_CAPTIONS": True})
-        text = "\n".join(logs.output)
-        self.assertIn("faster_whisper", text)
-        self.assertIn("requirements.txt", text)
-        self.assertIn("line per beat", text)
-
-    def test_missing_pillow_is_an_error_because_no_subtitles_can_render(self):
-        with patch("captions.missing_caption_dependencies", return_value=["PIL"]), \
-             self.assertLogs("orchestrator", level="ERROR") as logs:
-            caption_preflight({"WORD_CAPTIONS": True})
-        self.assertIn("WITHOUT subtitles", "\n".join(logs.output))
-
-    def test_captions_disabled_skips_the_check(self):
-        with patch("captions.missing_caption_dependencies") as check:
-            caption_preflight({"WORD_CAPTIONS": False})
-        check.assert_not_called()
 
 
 class TestUploadMetadata(unittest.TestCase):

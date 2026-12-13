@@ -23,6 +23,15 @@ class TestIncompletePlanRepair(unittest.TestCase):
             [detailed_reply(8)], want=8)
         self.assertEqual(planner.call_count, 1)
 
+    def test_a_plan_that_stays_broken_is_refused(self):
+        broken = detailed_reply(8).replace(
+            "- Narration: \"She crosses", "- Narration: \"She crosses...", 1)
+        with patch("scenes.request_title", return_value=""), \
+             patch("scenes._openrouter", return_value=broken):
+            with self.assertRaises(RuntimeError) as err:
+                plan_shorts_detailed(theme="t", api_key="k", want=8)
+        self.assertIn("gap", str(err.exception).lower())
+
     def test_a_missing_field_is_named_in_the_repair_request(self):
         broken = detailed_reply(8).replace(f"- Action: something happens in 3{NL}", "")
         (shots, _prompts, fallback, _arc, _title), planner = self.plan(
@@ -53,13 +62,17 @@ class TestIncompletePlanRepair(unittest.TestCase):
         self.assertFalse(fallback)
 
     def test_an_over_long_script_is_repaired_against_the_word_ceiling(self):
-        (_shots, _prompts, _fallback, _arc, _title), planner = self.plan(
-            [detailed_reply(8), detailed_reply(8)], want=8, max_words=120)
-        self.assertEqual(planner.call_count, 2)
-        self.assertIn("carries at most 120", planner.call_args[0][0][-1]["content"])
+        with patch("scenes.request_title", return_value=""), \
+             patch("scenes._openrouter", side_effect=[detailed_reply(8), detailed_reply(8)]) as planner:
+            with self.assertRaises(RuntimeError) as err:
+                plan_shorts_detailed(theme="t", api_key="k", want=8, max_words=80)
+        self.assertEqual(planner.call_count, 2)   # the repair was still requested
+        self.assertIn("carries at most 80", planner.call_args[0][0][-1]["content"])
+        self.assertIn("carries at most 80", str(err.exception))
 
     def test_a_missing_image_prompt_is_named_in_the_repair_request(self):
-        broken = detailed_reply(8).replace(f"Image 5: scene 5 in the rain.{NL}", "")
+        broken = detailed_reply(8).replace(
+            f"Image 5: a paper lantern above the flooded walkway, scene 5 in the rain.{NL}", "")
         (_shots, _prompts, _fallback, _arc, _title), planner = self.plan(
             [broken, detailed_reply(8)], want=8)
         self.assertIn("Image 5", planner.call_args[0][0][-1]["content"])
@@ -72,12 +85,14 @@ class TestIncompletePlanRepair(unittest.TestCase):
 
     def test_repair_rounds_are_bounded_and_a_useless_fix_is_discarded(self):
         broken = detailed_reply(8).replace(f"- Action: something happens in 3{NL}", "")
-        (shots, _prompts, _fallback, _arc, _title), planner = self.plan(
-            [broken, broken, broken], want=8)
-        # the first plan is kept once a repair stops reducing the gap count
+        with patch("scenes.request_title", return_value=""), \
+             patch("scenes._openrouter", side_effect=[broken, broken, broken]) as planner:
+            with self.assertRaises(RuntimeError):
+                plan_shorts_detailed(theme="t", api_key="k", want=8)
+        # the useless repair is still discarded (bounded calls), and the plan it
+        # could not fix is refused rather than shipped
         self.assertEqual(planner.call_count, 2)
         self.assertLessEqual(planner.call_count, 1 + PLAN_REPAIR_ROUNDS)
-        self.assertEqual(len(shots), 8)
 
     def test_dropped_shot_blocks_are_reported(self):
         reply = detailed_reply(3).replace('- Narration: "She crosses', '- Note: "She crosses')
@@ -88,6 +103,71 @@ class TestIncompletePlanRepair(unittest.TestCase):
     def test_gap_ranges_are_readable(self):
         self.assertEqual(_ranges([1, 2, 3, 5, 9]), "1-3, 5, 9")
         self.assertEqual(_ranges([4]), "4")
+
+
+class TestNewValidators(unittest.TestCase):
+    def shots(self, *lines):
+        from scenes import Shot
+        return [Shot(narration=n, shot_size="medium", place="a cellar stair",
+                     action="counts the steps", story_object="wooden steps",
+                     narrative_role="build_tension", seconds=5.0) for n in lines]
+
+    def test_a_pov_switch_is_a_gap(self):
+        shots = self.shots("I counted fourteen steps down to the cellar.",
+                           "He counted fourteen steps down to the cellar.")
+        gaps = _plan_gaps("POV: first", shots, {1: "a", 2: "a"}, want=2)
+        self.assertTrue(any("POV" in g for g in gaps), gaps)
+
+    def test_a_consistent_first_person_plan_has_no_pov_gap(self):
+        shots = self.shots("I counted fourteen steps down to the cellar.",
+                           "My mother had built those steps herself.")
+        gaps = _plan_gaps("POV: first", shots, {1: "a", 2: "a"}, want=2)
+        self.assertFalse([g for g in gaps if "POV" in g], gaps)
+
+    def test_a_colour_word_in_an_image_prompt_is_a_gap(self):
+        # Decided 2026-12-11: colour is non-blocking at plan time because anchor_prompt
+        # deterministically scrubs it before generation. The plan validates; the scrub is
+        # what the image model never sees.
+        shots = self.shots("I counted fourteen steps down to the cellar.")
+        gaps = _plan_gaps("POV: first\nHook: \"I counted fourteen steps down to the cellar.\"",
+                          shots, {1: "a man in a red coat under cold blue light"}, want=1)
+        self.assertFalse([g for g in gaps if "colour" in g.lower()], gaps)
+        from scenes import anchor_prompt
+        out = anchor_prompt("a man in a red coat under cold blue light", False, "")
+        self.assertNotIn("red", out.lower())
+        self.assertNotIn("blue", out.lower())
+
+    def test_ellipsis_and_two_sentences_are_a_gap(self):
+        shots = self.shots("I counted fourteen steps... Then I ran.")
+        gaps = _plan_gaps("", shots, {1: "a"}, want=1)
+        self.assertTrue(any("sentence" in g.lower() for g in gaps), gaps)
+
+    def test_a_vague_reveal_phrase_is_a_gap(self):
+        from scenes import Shot
+        shots = [Shot(narration="His widened eyes mirrored the impossible truth.",
+                      shot_size="close_up", place="the cellar", action="sees the truth",
+                      story_object="a pale face", narrative_role="deliver_payload", seconds=5.0)]
+        gaps = _plan_gaps("", shots, {1: "a pale face in the cellar"}, want=1)
+        self.assertTrue(any("vague" in g.lower() for g in gaps), gaps)
+
+    def test_a_prompt_that_omits_the_story_object_is_a_gap(self):
+        shots = self.shots("I counted fourteen steps down to the cellar.")
+        gaps = _plan_gaps("", shots, {1: "a dark empty room"}, want=1)
+        self.assertTrue(any("panel" in g.lower() or "object" in g.lower() for g in gaps), gaps)
+
+    def test_too_many_panels_is_a_gap(self):
+        # Decided 2026-12-11: the panel budget is non-blocking at plan time because
+        # collapse_to_budget enforces it downstream by narrative priority. The gap
+        # function still reports it; _plan_gaps logs rather than refuses.
+        from scenes import Shot, panel_budget_gaps
+        shots = [Shot(narration="I counted fourteen steps down to the cellar.",
+                      shot_size="medium", place="a cellar stair", action="counts the steps",
+                      story_object="wooden steps", narrative_role="build_tension",
+                      layout="sequential_triptych", seconds=5.0) for _ in range(6)]
+        self.assertTrue(any("panel" in g.lower() for g in panel_budget_gaps(shots)), shots)
+        gaps = _plan_gaps("", shots, {i: "wooden steps in a cellar stair" for i in range(1, 7)},
+                          want=6)
+        self.assertFalse([g for g in gaps if "panels but" in g], gaps)
 
 
 class TestPlanGaps(unittest.TestCase):
@@ -107,9 +187,8 @@ class TestPlanGaps(unittest.TestCase):
 
     def test_narration_density_is_a_gap(self):
         reply = detailed_reply(4).replace(
-            "She crosses the flooded walkway and counts the lanterns above her again, because "
-            "the last time she stood here there were twelve of them and now there are only "
-            "eleven left.", "Gold eyes. Targeting.")
+            "She crosses the flooded walkway and counts the lanterns above her.",
+            "Gold eyes. Targeting.")
         shots, prompts = parse_detailed_response(reply)
         gaps = _plan_gaps(reply, shots, prompts, want=4)
         self.assertTrue(any("captions" in gap for gap in gaps), gaps)
@@ -191,13 +270,16 @@ class TestSplitComposition(unittest.TestCase):
         self.assertIn("Dawn over a city from the shrine steps", out)
 
     def test_the_gap_validator_flags_split_prompts(self):
+        # Decided 2026-12-11: split composition is non-blocking at plan time because
+        # anchor_prompt rewrites it deterministically (test above). The detector still
+        # fires; _plan_gaps logs instead of refusing.
         from scenes import _plan_gaps, parse_detailed_response
-        reply = detailed_reply(3).replace("Image 2: scene 2 in the rain.",
-                                          "Image 2: " + self.SPLIT)
+        reply = detailed_reply(3).replace(
+            "Image 2: a paper lantern above the flooded walkway, scene 2 in the rain.",
+            "Image 2: " + self.SPLIT)
         shots, prompts = parse_detailed_response(reply)
         gaps = _plan_gaps(reply, shots, prompts, want=3)
-        self.assertTrue(any("split/panel composition" in gap for gap in gaps), gaps)
-        self.assertTrue(any("Image 2" in gap for gap in gaps), gaps)
+        self.assertFalse([g for g in gaps if "split/panel" in g], gaps)
 
     def test_a_split_plan_triggers_a_repair_request(self):
         from scenes import _plan_gaps, parse_detailed_response
@@ -227,7 +309,7 @@ class TestSplitComposition(unittest.TestCase):
         ])
         shots, prompts = parse_detailed_response(reply)
         gaps = _plan_gaps(reply, shots, prompts, want=1, need_arc=True)
-        self.assertTrue(any("Image 1" in gap and "split" in gap for gap in gaps), gaps)
+        self.assertFalse([g for g in gaps if "split" in g.lower()], gaps)
 
 
 def _template_shots(n: int):

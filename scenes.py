@@ -40,12 +40,13 @@ logger = logging.getLogger(__name__)
 
 MAX_PARTS = 7
 
-# Seconds per cut. 3.4 s is the short-form change rate, but at that rhythm each beat gets ~8 words
-# of narration — 13 captions rather than a story. Fewer, longer cuts let one continuous voice-over
-# carry the scene instead of a string of clipped assertions.
-SECONDS_PER_CUT = 6.8
+# Seconds per cut: a 45-55 s short tells one 4-part arc in 6-10 beats, so each beat
+# gets ~5.5 s — room for one complete spoken sentence and one clear panel action.
+SECONDS_PER_CUT = 5.5
 
-# Kokoro af_heart at speed 1.0 measured on rendered shorts: 104 words in 39.6 s.
+# Kokoro at speed 1.0 measured on rendered shorts: 104 words in 39.6 s. Genre voice
+# (voice_for_genre) scales the effective rate by its native speed; speech is never
+# time-scaled, only read slower/faster.
 NARRATOR_WPM = 158
 
 
@@ -74,12 +75,35 @@ CAMERA_MOVES = (
     "tracking_left", "tracking_right", "crane_up", "crane_down", "handheld", "zoom_in",
 )
 
-# The frame compositions the manga-panels renderer can lay out. `panel` is the plain single-frame
-# fallback, so a shot with no stated layout is still renderable.
+# The page compositions the manga-panels renderer can lay out (STYLE.md §6/§8 grammar,
+# vertical 9:16). `panel` is the plain single-frame fallback. Old names (cold_open,
+# eye_insert, finale) from stored state are migrated in Shot.from_dict.
 LAYOUTS = (
-    "cold_open", "split_slant", "triptych", "eye_insert", "quiet_ma", "climax_burst",
-    "finale", "panel",
+    "intro_montage", "title_hero_split", "pip_inset", "sequential_triptych",
+    "asymmetric_split", "speedline_eye_strip", "impact_beam_cut", "silent_beat",
+    "book_spread_finale", "panel",
 )
+
+# Old layout spellings -> dynamic choreography names, for state.json written before
+# the rebuild (including the first page-grammar generation).
+_LAYOUT_ALIASES = {
+    "cold_open": "intro_montage",
+    "hero_stack": "sequential_triptych",
+    "triptych": "sequential_triptych",
+    "split_slant": "asymmetric_split",
+    "eye_push": "speedline_eye_strip",
+    "eye_insert": "speedline_eye_strip",
+    "climax_burst": "impact_beam_cut",
+    "quiet_ma": "silent_beat",
+    "finale_spread": "book_spread_finale",
+    "finale": "book_spread_finale",
+}
+
+
+def _migrate_layout(layout: str) -> str:
+    cand = (layout or "").strip().lower().replace(" ", "_")
+    cand = _LAYOUT_ALIASES.get(cand, cand)
+    return cand if cand in LAYOUTS else "panel"
 
 
 def default_layout(role: str) -> str:
@@ -89,34 +113,28 @@ def default_layout(role: str) -> str:
     plain single-frame layout instead of crashing the renderer.
     """
     return {
-        "establish_context": "cold_open",
-        "emotional_beat": "quiet_ma",
-        "deliver_payload": "climax_burst",
-        "resolution": "finale",
-        "call_to_action": "finale",
+        "establish_context": "title_hero_split",
+        "introduce_subject": "pip_inset",
+        "evidence": "sequential_triptych",
+        "deliver_payload": "impact_beam_cut",
+        "emotional_beat": "silent_beat",
+        "build_tension": "asymmetric_split",
+        "resolution": "book_spread_finale",
+        "call_to_action": "book_spread_finale",
     }.get((role or "").strip().lower(), "panel")
 
-
-# Saturated, Shorts-friendly accents. The accent is one flat colour in an otherwise
-# black-and-white panel, so it has to read on a phone screen at arm's length.
-ACCENT_PALETTE = (
-    "#E0405A", "#FF6B35", "#FFC145", "#7CB518", "#2EC4B6", "#3A86FF",
-    "#7B2FBF", "#E060A5", "#F2545B", "#19D3C5", "#FF9F1C", "#B5179E",
-)
-
-
-def next_accent(seed: str) -> str:
-    """A stable accent colour for one story: same seed, same colour, no LLM call.
-
-    Seeded like make_character so every part of an arc shares the accent while different
-    arcs draw different ones. The renderer falls back to this when a shot has no accent set.
-    """
-    rng = random.Random(f"accent-{seed or 'arc'}")
-    return rng.choice(ACCENT_PALETTE)
-
+# STYLE.md §9 suffix, appended to every image prompt: pure B&W manga art with FLAT LIGHT-GREY
+# midtones (screentone replaces them at print) and absolutely no lettering in the image — all
+# lettering, and the one accent colour, are applied by the renderer as UI/FX overlays.
 STYLE = (
-    "Anime key visual, 2D cel-shaded illustration, clean bold lineart, saturated flat colours, "
-    "cinematic lighting, no text, no watermark"
+    "Style: clean high-contrast black-and-white ink manga art — crisp black ink linework on warm "
+    "cream manga paper #F4F0E6, clean white highlights, subtle shading only (soft pencil-like "
+    "grey washes drawn as light grey areas, NEVER halftone dots or dithering). No colour whatsoever "
+    "in the artwork: pure black ink, warm cream paper and flat light-grey washes only. The video's "
+    "spot accent colour is applied by the renderer as UI and lettering overlays only; it never "
+    "appears in the artwork. Absolutely no text, no letters, no sound effects, no speech bubbles, "
+    "no panel borders, no signature, no watermark. Original character, not resembling any existing "
+    "anime or manga character."
 )
 
 
@@ -140,40 +158,40 @@ GENRES: tuple[Genre, ...] = (
     Genre("shonen action",
           "a fighter who has just been outclassed has one round left against the person who "
           "trained them",
-          "hard daylight, high contrast, dust and speed lines, saturated primaries"),
+          "hard daylight, high contrast, dust and speed lines"),
     Genre("slice of life",
           "one ordinary afternoon where a small kindness changes someone's whole week",
-          "warm late-afternoon sun, soft shadows, muted pastels, lived-in rooms"),
+          "warm late-afternoon sun, soft shadows, soft light, lived-in rooms"),
     Genre("school romance",
           "two people who almost say the thing out loud, and the interruption neither chose",
-          "golden hour, summer haze, warm skin tones, shallow depth of field"),
+          "late-afternoon light, summer haze, warm light, shallow depth of field"),
     Genre("sports",
           "the last minute of a match, one exhausted player, one decision that decides it",
-          "bright stadium light, sweat and chalk dust, low dynamic angles, team colours"),
+          "flat stadium light, sweat and chalk dust, low dynamic angles, flat contrast"),
     Genre("comedy",
           "a plan that goes wrong in exactly the way the character has earned",
-          "flat bright daylight, bold saturated colour, exaggerated expressions, clean rooms"),
+          "flat bright daylight, bold contrast, exaggerated expressions, clean rooms"),
     Genre("supernatural horror",
           "something in the house has learned the character's routine and is waiting for it",
-          "cold blue night, hard practical light, deep black shadow, wet surfaces"),
+          "cold night, hard practical light, deep black shadow, wet surfaces"),
     Genre("sci-fi mecha",
           "a pilot and a machine that has started making its own decisions",
-          "industrial grey, hot cockpit glow, hard rim light, sodium haze, screens"),
+          "industrial steel, hot cockpit glow, hard rim light, haze, screens"),
     Genre("heist thriller",
           "one job, one guard, and one thing nobody put in the plan",
-          "neon night, wet asphalt, hard practicals, long-lens compression"),
+          "wet night, wet asphalt, hard practicals, long-lens compression"),
     Genre("historical samurai",
           "a promise made in a courtyard that cannot be kept without loss",
-          "overcast period light, earth and indigo, paper and wood, low mist"),
+          "overcast period light, earth and slate, paper and wood, low mist"),
     Genre("magical girl",
           "the power arrives on the worst possible day, and it asks for something back",
-          "pastel twilight, sparkle highlights, candy palette, soft bloom"),
+          "pale twilight, sparkle highlights, soft bloom"),
     Genre("fantasy adventure",
           "a map that ends exactly where the character needs to go, and cannot be read",
-          "open daylight fantasy, green and gold, painted skies, weather in the frame"),
+          "open daylight, painted skies, weather in the frame"),
     Genre("cooking",
           "one dish that has to come out right for one person, and does not",
-          "warm kitchen light, steam, close textures, rich reds and browns"),
+          "warm kitchen light, steam, close textures, warm deep tones"),
 )
 
 
@@ -195,38 +213,66 @@ def genre_by_name(name: str) -> "Genre | None":
     """The genre an arc opened in, so its later parts stay in that world."""
     return next((genre for genre in GENRES if genre.name == (name or "").strip()), None)
 
-# The character signature is deliberately SHORT and placed last in the prompt: a leading
-# paragraph of description overpowers the scene and collapses every frame into a portrait.
-# Each arc gets its own signature (make_character): fixed for the whole arc so every part and
-# every image edit stays consistent, while different arcs draw different protagonists.
+# The character sheet (STYLE.md §9/§10): a LOCKED identity string — fixed age/face/hair/outfit
+# per arc — prepended to every image prompt so the protagonist stays consistent across cuts.
+# Each arc gets its own sheet (make_character): fixed for the whole arc so every part and every
+# image edit stays consistent, while different arcs draw different protagonists.
 
 _CHARACTER_POOL = (
     ("a girl", "a boy", "a young woman", "a man", "a child"),
-    ("a black hooded raincoat", "a red trench coat", "a grey hooded poncho",
-     "a navy school blazer", "a track jacket", "a pilot's flight suit",
-     "a shrine maiden's white haori", "a chef's apron over a black shirt",
-     "a green hooded jacket", "a charcoal waxed coat"),
-    ("with a red scarf", "with a paper mask", "with glowing goggles",
-     "with a knitted beanie", "with a worn satchel", "with silver rings",
+    # Face/hair locks ride inside the person descriptor (before " in ") so a genre-costume
+    # swap keeps them: hair shape is silhouette-defining and must survive every prompt.
+    ("a girl with a short bob haircut and a round face",
+     "a boy with messy hair and freckles",
+     "a young woman with long hair in a ponytail and sharp eyes",
+     "a man with a topknot and a trimmed beard",
+     "a child with a bowl haircut and round cheeks"),
+    ("a long raincoat", "a charcoal trench coat", "a wool hooded poncho",
+     "a school blazer", "a track jacket", "a pilot's flight suit",
+     "a shrine maiden's haori", "a chef's apron over a shirt",
+     "a canvas hooded jacket", "a waxed coat"),
+    ("with a pale scarf", "with a paper mask", "with goggles",
+     "with a knitted beanie", "with a worn satchel", "with plain rings",
      "with a bandaged hand",
-     "with a cracked wristwatch", "with a soy-sauce stain on the sleeve"),
+     "with a cracked wristwatch", "with a stain on the sleeve"),
 )
 
 
 def make_character(series_id: str) -> str:
-    """A short, stable identity signature: unique per arc, fixed within it.
+    """A locked identity sheet: unique per arc, fixed within it (age, face, hair, outfit).
 
     Seeded by the series id so every part and image edit of one arc keeps the same face, while
     different arcs come out different. Deterministic, so no LLM call and no spend.
     """
     rng = random.Random(series_id or "arc")
-    return f"{rng.choice(_CHARACTER_POOL[0])} in {rng.choice(_CHARACTER_POOL[1])} {rng.choice(_CHARACTER_POOL[2])}"
+    person = rng.choice(_CHARACTER_POOL[1])
+    return f"{person} in {rng.choice(_CHARACTER_POOL[2])} {rng.choice(_CHARACTER_POOL[3])}"
+
+
+def character_sheet(signature: str, genre_name: str = "") -> str:
+    """The locked sheet string prepended to every panel prompt (STYLE.md §9).
+
+    `signature` already carries face/hair/outfit (make_character); a stored pre-rebuild
+    signature may not, so append a generic face/hair lock when none is present. Era genres
+    swap the outfit via genre_costume, keeping the person+hair descriptor.
+    """
+    from colour_scrub import strip_colour_clauses
+    sig = migrate_character_signature(signature or "", genre_name)
+    # A signature stored before the B&W rebuild can still say "red scarf". Scrub it BEFORE the
+    # face/hair lock is inserted: the lock adds commas, and clause-stripping afterwards would
+    # drop the whole outfit clause instead of just the colour-bearing tail.
+    sig = strip_colour_clauses(sig)
+    low = sig.lower()
+    hair_words = ("hair", "bob", "ponytail", "topknot", "braid", "beard")
+    if sig and not any(w in low for w in hair_words):
+        sig = f"{sig.split(' in ')[0]}, with short black hair and a clear readable face, in {' in '.join(sig.split(' in ')[1:])}".strip(" ,")
+    return strip_colour_clauses(sig)
 
 
 _GENRE_COSTUMES: dict[str, tuple[str, ...]] = {
     "historical samurai": (
-        "in a dark haori and hakama",
-        "in an indigo kimono with a travel cloak",
+        "in a haori and hakama",
+        "in a kimono with a travel cloak",
         "in battered kendo armour with a worn obi",
     ),
     "fantasy adventure": (
@@ -240,23 +286,161 @@ _GENRE_COSTUMES: dict[str, tuple[str, ...]] = {
     ),
     "magical girl": (
         "in a sailor-collared uniform with a ribbon brooch",
-        "in a pastel layered dress with a wand holster",
+        "in a layered dress with a wand holster",
+    ),
+    "shonen action": (
+        "in a sleeveless training gi with wrist wraps",
+        "in a torn battle jacket and fingerless gloves",
+    ),
+    "slice of life": (
+        "in a cardigan over a plain t-shirt and jeans",
+        "in a work apron over a sweater",
+    ),
+    "school romance": (
+        "in a school uniform blazer with a loosened tie",
+        "in a sailor school uniform with a cardigan",
+    ),
+    "sports": (
+        "in a numbered team jersey and shorts",
+        "in a track uniform with a starting bib",
+    ),
+    "comedy": (
+        "in an oversized novelty hoodie-free sweater and cap",
+        "in a loud patterned shirt and shorts",
+    ),
+    "supernatural horror": (
+        "in a dark raincoat with a flashlight belt",
+        "in a worn nightshirt and bare feet",
+    ),
+    "heist thriller": (
+        "in a dark suit with a wire earpiece",
+        "in a courier jacket and gloves",
+    ),
+    "cooking": (
+        "in a chef's jacket and apron",
+        "in a rolled-sleeve shirt and kitchen apron",
     ),
 }
 
 
 def genre_costume(genre_name: str) -> str:
-    """An era-appropriate costume fragment for non-modern genres, else "".
+    """An era/world-appropriate costume fragment per genre, else "" for unknown genres.
 
     The random `_CHARACTER_POOL` dresses every protagonist in modern clothes (track jacket,
-    school blazer). In a feudal or fantasy world that signature is an anachronism
-    in every frame. Genres whose world is modern (and unknown ones) keep the pool as-is.
-    Deterministic per genre name, so an arc in one world keeps one costume.
+    school blazer). In a feudal or fantasy world that signature is an anachronism in every
+    frame, so every genre carries its own costume table now. Deterministic per genre name,
+    so an arc in one world keeps one costume.
     """
     options = _GENRE_COSTUMES.get((genre_name or "").strip().lower())
     if not options:
         return ""
     return random.Random(f"costume-{genre_name.strip().lower()}").choice(options)
+
+
+# Genres told in a deep, grounded, stoic register (STYLE.md rebuild §5): never the bright
+# sing-song narrator. Everything else keeps the lighter gender-matched treatment.
+DARK_GENRES = frozenset({"supernatural horror", "heist thriller", "historical samurai"})
+
+DARK_VOICES = ("bm_george", "am_michael", "am_adam")
+# Brief wins: 1.0x everywhere. Dark genres keep the stoic voice pool; the register
+# comes from the voice + music mood, not from a slowed rate. Revert = this one line.
+DARK_SPEED = 1.0
+
+
+def voice_for_genre(genre_name: str, gender: str = "", *, seed: str = "",
+                    configured: str = "") -> tuple[str, float]:
+    """(voice, native speed) matched to the genre. Kokoro speed at synth time, never a
+    time-scale pass: the read is simply spoken slower/faster.
+
+    Dark/dramatic genres get the stoic pool (at DARK_SPEED, currently 1.0x); lighter
+    genres keep the gender-matched pool at 1.0x. An explicit KOKORO_VOICE always
+    wins the voice (speed still follows the genre register).
+    """
+    dark = (genre_name or "").strip().lower() in DARK_GENRES
+    if configured and configured.strip().lower() != "auto":
+        return configured.strip(), (DARK_SPEED if dark else 1.0)
+    if dark:
+        voice = random.Random(f"dark-voice-{seed or gender}").choice(DARK_VOICES)
+        return voice, DARK_SPEED
+    from audio import narrator_voice
+    return narrator_voice(gender, seed=seed, configured=configured), 1.0
+
+
+# ---------------------------------------------------------------------------
+# Spot colour: one random-but-stable accent per story (decided: random pick).
+# ---------------------------------------------------------------------------
+
+SPOT_PALETTE: tuple[tuple[str, str], ...] = (
+    ("#2563EB", "azure"),
+    ("#DC2626", "crimson"),
+    ("#D97706", "amber"),
+    ("#F03C1E", "vermilion"),
+)
+
+_SPOT_NAME_BY_HEX = {h.lower(): n for h, n in SPOT_PALETTE}
+_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def pick_spot_color(seed: str) -> tuple[str, str]:
+    """Deterministic per-story spot pick: same series id -> same (hex, name) forever.
+
+    Seeded via random.Random(str) (never built-in hash(), which is PYTHONHASHSEED-
+    randomized across processes), so parts of an arc always agree.
+    """
+    return random.Random(f"spot-{seed or 'arc'}").choice(SPOT_PALETTE)
+
+
+def resolve_spot_color(state: dict, cfg_accent: str = "") -> tuple[str, str]:
+    """Precedence: valid env ACCENT_COLOR > persisted series.spot_color > seeded pick.
+
+    An invalid env value is ignored (falls through), never shipped. The persisted
+    value is written back by the orchestrator beside the voice pin.
+    """
+    cfg_accent = (cfg_accent or "").strip()
+    if _HEX_RE.match(cfg_accent):
+        return cfg_accent.upper(), _SPOT_NAME_BY_HEX.get(cfg_accent.lower(), "custom")
+    series = (state or {}).get("series") or {}
+    stored = str(series.get("spot_color") or "").strip()
+    if _HEX_RE.match(stored):
+        name = str(series.get("spot_name") or "").strip() \
+            or _SPOT_NAME_BY_HEX.get(stored.lower(), "custom")
+        return stored.upper(), name
+    seed = str(series.get("id") or series.get("title") or "arc")
+    return pick_spot_color(seed)
+
+
+# Music/FX mood per genre (drives track picking + particle kind defaults).
+GENRE_MOOD: dict[str, str] = {
+    "shonen action": "action", "slice of life": "quiet", "school romance": "emotional",
+    "sports": "action", "comedy": "resolved", "supernatural horror": "tense",
+    "sci-fi mecha": "tense", "heist thriller": "tense", "historical samurai": "emotional",
+    "magical girl": "emotional", "fantasy adventure": "resolved", "cooking": "quiet",
+}
+
+MOOD_PARTICLES: dict[str, str] = {
+    "emotional": "petals", "action": "embers", "tense": "ash",
+    "quiet": "snow", "resolved": "petals",
+}
+
+
+def mood_for_genre(genre_name: str) -> str:
+    return GENRE_MOOD.get((genre_name or "").strip().lower(), "emotional")
+
+
+def cta_voice_for_genre(genre_name: str, narrator: str, narrator_speed: float, *,
+                        configured: str = "") -> tuple[str, float]:
+    """CTA (voice, speed): dark genres demote the ask to the narrator's own demoted register
+    (no bright bridge into a dark story); lighter genres keep the brighter CTA treatment.
+    An explicitly configured CTA_VOICE always wins.
+    """
+    if configured and configured.strip().lower() != "auto":
+        from cta import CTA_SPEED
+        return configured.strip(), CTA_SPEED
+    if (genre_name or "").strip().lower() in DARK_GENRES:
+        return narrator, narrator_speed
+    from audio import cta_voice
+    from cta import CTA_SPEED
+    return cta_voice(narrator), CTA_SPEED
 
 
 def _genre_character_signature(character: str, genre_name: str) -> str:
@@ -328,7 +512,7 @@ PLAN_SYSTEM_PROMPT = (
     "- shot_size: one of {sizes}\n"
     "- narrative_role: one of {roles}\n"
     "- character: the word 'character' if the girl is on screen, otherwise 'none'\n"
-    "- narration: ONE spoken sentence of 8-16 words ending with punctuation\n"
+    "- narration: ONE spoken sentence of 5-13 words ending with punctuation (tight manga cadence, ~3s per beat)\n"
     "- aim for a mix: at least 3 shots with character 'none' (places, objects, inserts)\n"
     "- every shot needs a DIFFERENT place or a different object; never repeat a place twice in a row\n"
     "- place and action are concrete and physical (a painter can draw them), no mood words\n"
@@ -355,18 +539,54 @@ as a coherent story, not a random image sequence.
 - The story must be complete.
 - Each Short advances the story and resolves or deepens a clear thread.
 - Use as many images as possible while keeping each image clearly relevant.
-- **Narration is the story.** The Narration lines, read in order, must sound like one storyteller
-telling one story out loud — not a sequence of captions for the pictures. Each line continues
-the previous line's thought, sentence or action, and may carry a clause of explanation, memory
-or consequence that the frame cannot show. Write full sentences, with the character named or
-clearly referred to, and use linking words (and, but, so, until, because, then) where the story
-needs them. One word sentences, labels, slogans and noun stacks are forbidden: "Gold eyes.
-Targeting." is not narration, it is a caption.
+- **Narration is the story, in tight manga cadence.** Each Narration line is one punchy beat of
+2-5 seconds (about 5-13 words): short clauses, real dramatic pauses between beats. Read in order
+they tell one continuous story — but never a held, sing-song read. Name or clearly refer to the
+character, and let each beat carry its consequence (what it costs, what just changed). The
+panel shows the beat's prop and action, so the line and the picture must agree: if the line is
+about a thrust, the frame shows the blade.
 - **Place changes are spoken.** When a shot's `Place` is not the one before it, the first clause of
 that shot's Narration carries the move — "By the time he reached the Spire", "Back at the shrine,
 the rain had stopped", "Inside, the machine was already awake". Fuse the move into the sentence
 that does the story work; never spend a whole line announcing a location ("Later, at the
 temple.") — that is padding, and it describes what the frame already shows.
+- **One complete spoken sentence per beat.** Every Narration line is a single sentence of 5-16
+  words ending in a full stop. No ellipses, no mid-sentence pauses, no two sentences in one beat:
+each beat is one clean TTS call at 1.0x.
+
+**Story arc (mandatory).** This short is 9-10 beats in four parts, and every beat belongs to one:
+- Beats 1-2 — Hook and setup: who this person is, where they are, and the one concrete mystery
+  or goal. Beat 1 states the POV (see below); beat 2 sharpens the anomaly with a countable detail.
+- Beats 3-5 — Escalation and clues: each clue causes the character's next action. One or two of
+  these beats may be a short spoken line instead of narration.
+- Beats 6-8 — Reveal and climax: name and show what they find. No placeholders, no vagueness.
+- Beats 9-10 — Twist and ending: the twist answers the beat 1 hook directly, and the last beat
+  is the button.
+
+**Causality (the beats are a chain, not a list).** Every beat after beat 1 happens BECAUSE of
+the beat before it, and the Narration line must carry that because-clause visibly: what was
+found in beat N is what the character acts on in beat N+1, and the beat N+1 line must name the
+thing found. A list of incidents in one location is a failed plan even if every beat is vivid.
+Worked shape (first person):
+- B1 "I found the fourteenth step missing from my own cellar stairs."
+- B2 "I counted thirteen risers twice, and the thirteenth was painted fresh."
+- B3 "Because the fresh paint was still tacky, I pressed my palm flat to the riser." (B3 acts on B2's clue)
+- B4 "Under my palm the riser swung inward on a hinge I had never seen." (B4 answers B3's action)
+- B5-8 continue the chain: each reveal causes the next move...
+- B9 "The hiding place held my own name carved forty years before I was born." (the reveal names the found thing)
+- B10 "I carved a fifteenth step below it so the next climber would count me coming." (B10 answers B1: the missing step is now supplied, deliberately)
+Weave the because into the sentence itself — because, so, until, under, when — never as a
+separate explanatory beat. Beat 10 must echo beat 1's concrete noun or number (the missing
+step, the locked override, the empty hook) and resolve it, not introduce a new subject.
+The Story object's name in beat 10 should be beat 1's object transformed, not a new prop.
+
+**POV (one narrator, locked).** Begin the reply with `POV: first` or `POV: third`. Every
+Narration line uses that person for the protagonist, from beat 1 to beat 10. Never switch
+mid-story. A first-person story says "I"; a third-person story says "he" or "she".
+
+**The panel shows the line.** Each Image prompt depicts exactly the objects and action its own
+Narration line names. If the line counts steps, the frame shows the character counting steps.
+If the line says pale fingers grip the door, the frame shows fingers on the doorframe.
 
 **Per Shot output format (one entry per shot, in order):**
 
@@ -381,12 +601,15 @@ Shot N:
 - Narrative role: <establish_context|introduce_subject|build_tension|deliver_payload|emotional_beat|evidence|resolution|call_to_action>
 - Visual description: <what appears on screen>
 - Action: <action taking place>
-- Narration: "<2-3 full sentences of connected prose: what she does, what it costs her, what she has just understood>"     (or "none" if silent; Shot 1's Narration must begin with the Hook sentence, word for word)
+- Narration: "<one tight beat, 5-13 words: what she does and what it costs her>"     (or "none" if silent; Shot 1's Narration must begin with the Hook sentence, word for word)
 - Audio notes: "<music/SFX/ambient or silence>"
 - Transition: <cut|fade|dissolve>
-- Layout: <cold_open|split_slant|triptych|eye_insert|quiet_ma|climax_burst|finale|panel>
-- SFX text: "<short onomatopoeia or sound word rendered over the frame, or none>"
-- Accent color: <one saturated #RRGGBB hex accent for the frame, or none>
+- Layout: <intro_montage|title_hero_split|pip_inset|sequential_triptych|asymmetric_split|speedline_eye_strip|impact_beam_cut|silent_beat|book_spread_finale|panel>
+- Motion: <static|slow_push|hero_push|push_point|slow_pan|ken_burns|pull_back|gutter_pan> (optional)
+- Particles: <petals|embers|snow|ash|debris|none> (optional)
+- Mood: <emotional|action|tense|quiet|resolved> (optional)
+- Timestamp tag: "<YEAR 0|+50 YEARS|...>" (optional, only on time-jump beats)
+- SFX text: "<short katakana onomatopoeia rendered over the frame (ドンッ, ザワ…), or none>"
 - Image prompt ref: Image N
 ```
 
@@ -421,9 +644,8 @@ name, and never as the whole of the hook's content.
   mid-action, never on scenery or setup. The Hook sentence lands there.
 - Every 8-10 seconds the tension escalates: a new fact, a reversal, or a cost the character
   cannot take back. No stretch of the plan may sit at one heat for longer than that.
-- The final 3 seconds pay the hook off by looping back to its opening line — the last thing the
-  narrator says answers or echoes the first thing they said, so the Short closes the loop it
-  opened instead of trailing off.
+- The final beat pays the hook off with a NEW line that answers it — never repeat the opening
+  line in the outro.
 
 **Before the count line, state the story's name:**
 ```
@@ -445,14 +667,15 @@ the sound of a thumb moving to the next video.
 --- IMAGE GENERATION PROMPTS ---
 ```
 Then list every image prompt, one per line, numbered sequentially (Image 1:, Image 2:, …). Write
-**70-110 words** per prompt, because a viewer holds this frame for six or seven seconds and the
-frame has to keep rewarding that attention. Each prompt must be fully self-contained and contain,
-in this order: (1) art style, (2) setting, time, lighting and mood, (3) composition as a vertical
-9:16 portrait, (4) emotional beat, (5) one or two concrete physical details that sell the place
-(weather on a surface, wear on an object, what the light is landing on). The composition is ONE
-continuous single frame: never a split, diptych, panel, collage or side-by-side layout, and never
-two scenes in one image — the renderer holds this frame for six seconds and a split reads as a
-glitch, not a moment.
+**70-110 words** per prompt, one per PANEL (a multi-panel layout's panels are separate images,
+never one image cropped). Each prompt describes ONE continuous single frame for that panel:
+setting, time, lighting and mood in black-and-white manga ink, the beat's one physical detail
+(weather on a surface, wear on an object, what the light lands on), and the action the narration
+describes — prop and pose must match the line. The renderer adds borders, gutters, screentone
+and lettering; the image itself carries no text, no panel borders, no second scene.
+
+**Black and white only.** Every image prompt is pure black ink on warm cream paper:
+no colour words, no named colours, no coloured lighting. Describe tone and contrast, never hue.
 __CHARACTER_SIGNATURE__
 
 Keep each field concise and concrete so the output can be extracted programmatically.
@@ -466,17 +689,86 @@ sentence: "a flooded brick alley", "the gap between two vending machines". `Stor
 single drawable thing the frame is about, or `no object`. `Narrative role` is the job this cut
 does for the story, and must be one of the listed values, spelled exactly.
 
-**Layout, SFX text, Accent color.** `Layout` is how the renderer composes the frame on screen,
-and must be one of the listed values, spelled exactly — `cold_open` for the opening beat,
-`quiet_ma` for a held emotional beat, `climax_burst` for the payload, `finale` for the close,
-`panel` when a plain single frame serves the cut. `SFX text` is one short sound word the frame
-carries (ドンッ, ザワ…) or `none`. `Accent color` is one saturated `#RRGGBB` hex the frame's
-world is keyed to, or `none`."""
+**Layout, Motion, Particles, Mood, Timestamp tag, SFX text.** `Layout` is the dynamic manga
+page choreography the renderer builds from this beat's panels (each panel its own distinct
+image), spelled exactly — `intro_montage` for the opening slam beat, `title_hero_split` for
+the chapter intro, `pip_inset` for a wide scene with a reaction close-up, `sequential_triptych`
+for time-jumps/escalation, `asymmetric_split` for action/dialogue, `speedline_eye_strip` for
+tension, `impact_beam_cut` for the climax strike, `silent_beat` for one breathing beat,
+`book_spread_finale` for the close, `panel` when a plain single frame serves the cut.
+`Motion`, `Particles`, `Mood` and `Timestamp tag` are optional choreography hints (write
+them only when they add something; defaults are derived). `SFX text` is one short katakana
+sound word the frame carries (ドンッ, ザワ…) or `none`."""
 )
 
 
 # The detailed planner is allowed to write a silent beat; these are the words it uses for one.
 SILENT_MARKERS = {"none", "n/a", "na", "silent", "no narration", "no voice", "-", "—", "(silent)"}
+
+
+@dataclass
+class Panel:
+    """One manga panel inside a shot's page (STYLE.md §8: panel = cut).
+
+    A shot lays out as a vertical page of 1-3 panels (hero + stacked support/insert);
+    the timeline expands panels into beats — each panel gets its own narration fragment
+    and its own distinct generated image. `role="empty"` renders a dashed empty panel
+    (no generation) when the image budget is exhausted.
+    """
+
+    role: str = "hero"            # hero | support | insert | empty (dashed, ungenerated)
+    narration: str = ""           # this panel's spoken fragment ("" = silent panel)
+    speaker: str = ""             # ""/NARRATOR = caption box; named = speech balloon + pill
+    speaker_anchor: str = "top_right"
+    sfx_text: str = ""            # katakana fired on this panel's ink-in beat
+    accent_subject: bool = False  # only this panel's prop may carry the spot colour
+    image_prompt: str = ""        # "" -> derive from the shot's prompt + pose
+    camera: str = "static"        # static | slow_push | push_point | gutter_pan | pull_back
+    # Dynamic choreography extras (all defaulted; old state.json loads unchanged):
+    hold_s: float = 0.0           # silent-panel hold override (intro montage); 0 = derive
+    reveal_at01: float = -1.0     # beat-local reveal fraction; -1 = derive from reveal mode
+    timestamp_tag: str = ""       # e.g. "YEAR 0" / "+50 YEARS"; "" = shot default/none
+    foley_cue: str = ""           # explicit foley synth name for this panel; "" = derive
+    fx_overlay: list = None       # per-panel FX subset [speedlines/magic_circle/beam/...]
+
+    def as_dict(self) -> dict:
+        return {
+            "role": self.role, "narration": self.narration, "speaker": self.speaker,
+            "speaker_anchor": self.speaker_anchor, "sfx_text": self.sfx_text,
+            "accent_subject": self.accent_subject, "image_prompt": self.image_prompt,
+            "camera": self.camera, "hold_s": self.hold_s,
+            "reveal_at01": self.reveal_at01, "timestamp_tag": self.timestamp_tag,
+            "foley_cue": self.foley_cue,
+            "fx_overlay": list(self.fx_overlay) if self.fx_overlay else [],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Panel":
+        if not isinstance(d, dict):
+            return cls()
+        return cls(
+            role=d.get("role", "hero") or "hero",
+            narration=d.get("narration", ""),
+            speaker=d.get("speaker", ""),
+            speaker_anchor=d.get("speaker_anchor", "top_right") or "top_right",
+            sfx_text=d.get("sfx_text", ""),
+            accent_subject=bool(d.get("accent_subject", False)),
+            image_prompt=d.get("image_prompt", ""),
+            camera=d.get("camera", "static") or "static",
+            hold_s=float(d.get("hold_s", 0.0) or 0.0),
+            reveal_at01=float(d.get("reveal_at01", -1.0)
+                              if d.get("reveal_at01") is not None else -1.0),
+            timestamp_tag=d.get("timestamp_tag", "") or "",
+            foley_cue=d.get("foley_cue", "") or "",
+            fx_overlay=list(d.get("fx_overlay") or []) or None,
+        )
+
+    @property
+    def speech(self) -> str:
+        text = " ".join((self.narration or "").split()).strip()
+        if not text or text.lower().strip(" .\"'") in SILENT_MARKERS:
+            return ""
+        return text
 
 
 @dataclass
@@ -502,28 +794,101 @@ class Shot:
     # state.json dicts still load):
     layout: str = "panel"
     sfx_text: str = ""
-    accent_color: str = ""
+    accent_color: str = ""   # deprecated: the ONE video accent is manga_renderer.ACCENT_COLOR
+    # The shot's page: 1-3 panels, each with its own fragment + distinct image. Empty means
+    # "derive one hero panel from the shot fields" (old state.json, template plans).
+    panels: list = None
+    # Dynamic choreography extras (all defaulted; old state.json loads unchanged):
+    motion_type: str = ""         # "" = derive from layout table in the renderer
+    fx_overlay: list = None       # [speedlines|magic_circle|beam|freeze|spine_shadow|particles]
+    particles_kind: str = ""      # none|petals|embers|snow|ash|debris; "" = derive from mood
+    particles_density: int = 0    # 0 = renderer default for the kind
+    mood: str = ""                # emotional|action|tense|quiet|resolved; "" = derive
+    timestamp_tag: str = ""       # e.g. "YEAR 0" / "+50 YEARS"
+    sfx_cue01: float = -1.0       # beat-local SFX pop fraction; -1 = derive from layout
+    foley_cues: list = None       # explicit synth names; None/[] = derive from layout
+    title_jp: str = ""            # vertical Japanese title (title_hero_split)
+    end_card_text: str = ""       # book_spread_finale card title; "" = series title
+    reveal_mode: str = ""         # all_at_once|slam_stagger|midpoint_pop|word_share|cumulative
+    reveal_stagger_ms: int = 0    # slam stagger for intro_montage; 0 = renderer default
+
+    def panels_list(self) -> list[Panel]:
+        """This shot's page: the stored page, or a derived dynamic-layout page.
+
+        A derived page is ONE hero panel unless the layout is one of the five
+        multi-panel layouts (intro_montage 4 silent panels, triptych/asymmetric/
+        impact 3, pip 2). Role-based derivation (evidence -> 2, payload -> 3) is
+        gone: an ordinary beat is one panel, and a multi-panel layout is an
+        explicit choreography choice the plan (and the panel budget) pays for.
+        The shot's narration is sentence-split across panels so each panel
+        carries its own fragment and its own distinct image.
+        """
+        if self.panels:
+            return list(self.panels)
+        accent = self.story_object not in ("", "no object")
+        layout = _migrate_layout(self.layout or "panel")
+        if layout == "intro_montage":
+            return [
+                Panel(role="hero", narration="", camera="static", hold_s=0.45),
+                Panel(role="support", narration="", camera="static", hold_s=0.45),
+                Panel(role="support", narration="", camera="static", hold_s=0.45),
+                Panel(role="insert", narration="", camera="static", hold_s=0.45),
+            ]
+        if layout in ("sequential_triptych", "asymmetric_split", "impact_beam_cut"):
+            frags = _split_sentences(self.narration)
+            frags = (frags + ["", "", ""])[:3]
+            return [
+                # NOTE: derived panels deliberately do NOT copy shot sfx_text —
+                # the renderer gates shot-level SFX to impact layouts; only a
+                # stored panel's explicit sfx_text fires on any layout.
+                Panel(role="hero", narration=frags[0],
+                      accent_subject=accent, camera="static"),
+                Panel(role="support", narration=frags[1], camera="static"),
+                Panel(role="insert", narration=frags[2], camera="slow_push"),
+            ]
+        if layout == "pip_inset":
+            frags = _split_sentences(self.narration)
+            frags = (frags + [""])[:2]
+            if len(frags) == 1 and len(frags[0].split()) > 7:
+                words = frags[0].split()
+                mid = len(words) // 2
+                frags = [" ".join(words[:mid]) + ".", " ".join(words[mid:])]
+            return [
+                Panel(role="hero", narration=frags[0], accent_subject=accent),
+                Panel(role="insert", narration=frags[1] if len(frags) > 1 else "",
+                      camera="slow_push"),
+            ]
+        return [Panel(role="hero", narration=self.narration,
+                      accent_subject=accent)]
+
+    # Short alias used across the pipeline.
+    panels_for_render = panels_list
 
     @property
     def speech(self) -> str:
-        """Narration text for TTS, or "" for a silent beat.
+        """Narration text for TTS, or "" for a silent beat. (Panel fragments are
+        synthesised per panel by the orchestrator; this joins them for legacy callers.)
 
         The schema lets the planner write `none`, `silent` or "" for a beat it wants carried by
-        music alone. Feeding that to Kokoro speaks the word "none" over the shot.
+        music alone. Feeding that to Kokoro speaks the word "none" over the shot. With an
+        explicit multi-panel page, the fragments join into the shot's spoken line.
         """
+        if self.panels:
+            joined = " ".join(p.speech for p in self.panels if p.speech).strip()
+            return joined
         text = " ".join((self.narration or "").split()).strip()
         if not text or text.lower().strip(" .\"'") in SILENT_MARKERS:
             return ""
         return text
 
     def prompt(self, character: str = "") -> str:
-        """Scene and action lead; the character signature is short and comes last."""
+        """Locked character sheet first, then scene/action, STYLE suffix last (STYLE §9)."""
         size = SHOT_SIZES.get(self.shot_size, "Medium shot")
         obj = "" if self.story_object in ("", "no object") else f" Key object: {self.story_object}."
-        who = f" {character}, seen as part of the scene." if self.character and character else ""
+        who = f"{character}. " if character else ""
         return (
-            f"{STYLE}. {size}: {self.place}. {self.action}.{obj} "
-            f"Camera: {self.camera.replace('_', ' ')}.{who}"
+            f"{who}{size}: {self.place}. {self.action}.{obj} "
+            f"Camera: {self.camera.replace('_', ' ')}. {STYLE}"
         )
 
     def as_dict(self) -> dict:
@@ -535,11 +900,38 @@ class Shot:
             "image_prompt_ref": self.image_prompt_ref,
             "image_generation_prompt": self.image_generation_prompt,
             "audio_notes": self.audio_notes,
-            "layout": self.layout, "sfx_text": self.sfx_text, "accent_color": self.accent_color,
+            "layout": self.layout, "layout_type": self.layout,
+            "sfx_text": self.sfx_text, "accent_color": self.accent_color,
+            "motion_type": self.motion_type,
+            "fx_overlay": list(self.fx_overlay) if self.fx_overlay else [],
+            "particles_kind": self.particles_kind,
+            "particles_density": int(self.particles_density or 0),
+            "mood": self.mood, "timestamp_tag": self.timestamp_tag,
+            "sfx_cue01": self.sfx_cue01,
+            "foley_cues": list(self.foley_cues) if self.foley_cues else [],
+            "title_jp": self.title_jp, "end_card_text": self.end_card_text,
+            "reveal_mode": self.reveal_mode,
+            "reveal_stagger_ms": int(self.reveal_stagger_ms or 0),
+            "panels": [p.as_dict() for p in self.panels] if self.panels else [],
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> "Shot":
+        panels = [Panel.from_dict(p) for p in (d.get("panels") or []) if isinstance(p, dict)]
+        # Canonical key is layout_type; legacy `layout` still accepted (layout_type wins).
+        raw_layout = d.get("layout_type", d.get("layout", "panel"))
+        # Accept both flat Shot.as_dict() keys and nested storyboard schema objects
+        # (sfx: {kana, cue01}, particles: {kind, density}, foley: [...], reveal: {mode, stagger_ms}).
+        sfx_obj = d.get("sfx") if isinstance(d.get("sfx"), dict) else {}
+        part_obj = d.get("particles") if isinstance(d.get("particles"), dict) else {}
+        rev_obj = d.get("reveal") if isinstance(d.get("reveal"), dict) else {}
+        sfx_text = d.get("sfx_text") if d.get("sfx_text") is not None else sfx_obj.get("kana", "")
+        cue = d.get("sfx_cue01") if d.get("sfx_cue01") is not None else sfx_obj.get("cue01")
+        particles_kind = d.get("particles_kind") if d.get("particles_kind") is not None else part_obj.get("kind", "")
+        particles_density = d.get("particles_density") if d.get("particles_density") is not None else part_obj.get("density", 0)
+        foley_cues = d.get("foley_cues") if d.get("foley_cues") is not None else d.get("foley")
+        reveal_mode = d.get("reveal_mode") if d.get("reveal_mode") is not None else rev_obj.get("mode", "")
+        reveal_stagger_ms = d.get("reveal_stagger_ms") if d.get("reveal_stagger_ms") is not None else rev_obj.get("stagger_ms", 0)
         return cls(
             narration=d["narration"], shot_size=d.get("shot_size", "medium"),
             place=d.get("place", "a rainy city street"), action=d.get("action", "she waits"),
@@ -550,10 +942,65 @@ class Shot:
             image_prompt_ref=int(d.get("image_prompt_ref", 0)),
             image_generation_prompt=d.get("image_generation_prompt", ""),
             audio_notes=d.get("audio_notes", ""),
-            layout=d.get("layout", "panel"),
-            sfx_text=d.get("sfx_text", ""),
+            layout=_migrate_layout(raw_layout),
+            sfx_text=sfx_text or "",
             accent_color=d.get("accent_color", ""),
+            panels=panels or None,
+            motion_type=d.get("motion_type", "") or "",
+            fx_overlay=list(d.get("fx_overlay") or []),
+            particles_kind=particles_kind or "",
+            particles_density=int(particles_density or 0),
+            mood=d.get("mood", "") or "",
+            timestamp_tag=d.get("timestamp_tag", "") or "",
+            sfx_cue01=float(cue) if cue is not None else -1.0,
+            foley_cues=list(foley_cues or []),
+            title_jp=d.get("title_jp", "") or "",
+            end_card_text=d.get("end_card_text", "") or "",
+            reveal_mode=reveal_mode or "",
+            reveal_stagger_ms=int(reveal_stagger_ms or 0),
         )
+
+
+# Layouts whose panels form ONE intra-beat page: one timeline Beat and one TTS call
+# per shot (the whole sentence), however many panels the page shows. Every other
+# layout (incl. `panel`) keeps the legacy one-Beat-per-panel expansion.
+GROUPED_LAYOUTS = frozenset({
+    "intro_montage", "title_hero_split", "pip_inset", "sequential_triptych",
+    "asymmetric_split", "speedline_eye_strip", "impact_beam_cut", "silent_beat",
+    "book_spread_finale",
+})
+
+
+def is_grouped_layout(layout: str) -> bool:
+    return _migrate_layout(layout or "panel") in GROUPED_LAYOUTS
+
+
+def group_panels(shot: "Shot") -> list[list[Panel]]:
+    """Group a shot's panels into timeline/TTS units (the single grouping rule).
+
+    Grouped layouts -> one group holding every panel (one Beat, one TTS call with
+    the joined sentence). Expanded layouts (`panel`, unknown) -> one group per
+    panel (today's behaviour verbatim). Consumed by audio_mixer.build_timeline,
+    the orchestrator TTS loop, and the renderer.
+    """
+    panels = shot.panels_list() if hasattr(shot, "panels_list") else []
+    if not panels:
+        return []
+    if is_grouped_layout(getattr(shot, "layout", "panel")):
+        return [list(panels)]
+    return [[p] for p in panels]
+
+
+def _split_sentences(text: str) -> list[str]:
+    """Split narration into sentence fragments for derived multi-panel pages."""
+    parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", (text or "").strip()) if p.strip()]
+    cleaned = []
+    for part in parts:
+        low = part.lower().strip(" .\"'")
+        if low in SILENT_MARKERS or low == "none":
+            continue
+        cleaned.append(part)
+    return cleaned or ([(text or "").strip()] if (text or "").strip() else [])
 
 
 def _coerce(value: str, allowed, default: str) -> str:
@@ -647,8 +1094,8 @@ def _split_parts(text: str, parts: int, per_part: int) -> list[list[Shot]]:
 
 
 def shots_for_duration(duration_seconds: float) -> int:
-    """8 shots for 55s: ~6.8s per cut, long enough for two or three sentences of story."""
-    return max(6, min(10, int(round(duration_seconds / SECONDS_PER_CUT))))
+    """9-10 beats for a 45-55s short: ~5.5s per cut, clamped to 6-10 beats."""
+    return max(6, min(10, int(round(float(duration_seconds) / SECONDS_PER_CUT))))
 
 
 def plan_shots(
@@ -709,6 +1156,14 @@ def plan_arc(*, theme: str, parts: int, per_part: int, api_key: str = "",
 # raw reply, not the parsed Shot: the parser substitutes a default for anything missing (`Place`
 # becomes a shortened visual description, `Action` becomes "she watches", a character-less block is
 # dropped), so a fabricated field is indistinguishable from a written one after parsing.
+# The choreography hints (Motion/Particles/Mood/Timestamp tag) are OPTIONAL and live in
+# _OPTIONAL_SHOT_FIELDS: parsed when present, never repair-blocking when absent.
+_OPTIONAL_SHOT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Motion", ("- motion:",)),
+    ("Particles", ("- particles:",)),
+    ("Mood", ("- mood:",)),
+    ("Timestamp tag", ("- timestamp tag:", "- timestamp:")),
+)
 _SHOT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Duration", ("- duration:",)),
     ("Shot type", ("- shot type:",)),
@@ -723,7 +1178,6 @@ _SHOT_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Image prompt ref", ("- image prompt ref:",)),
     ("Layout", ("- layout:", "- layout :")),
     ("SFX text", ("- sfx text:", "- sfx :")),
-    ("Accent color", ("- accent color:", "- accent :")),
 )
 
 PLAN_REPAIR_ROUNDS = 2
@@ -788,22 +1242,296 @@ def _plan_gaps(text: str, shots: list[Shot], image_prompts: dict[int, str], *,
         split = sorted(ref for ref, prompt in image_prompts.items()
                        if _asks_for_split(prompt))
         if split:
-            gaps.append(f"Image {_ranges(split)} asks for a split/panel composition: describe ONE "
-                        "continuous single frame instead (no diptych, no side-by-side panels, "
-                        "no two scenes in one image)")
+            # Non-blocking (decided 2026-12-11): anchor_prompt rewrites a split request into
+            # one continuous frame deterministically (_unsplit_layout), so refusing the whole
+            # plan over it only re-rolls the planner. Logged so it stays visible.
+            logger.warning("Image %s asks for a split/panel composition; anchor_prompt will "
+                           "rewrite it to one continuous frame", _ranges(split))
     if need_arc and not re.search(r"\barc\b\s*[:=]?\s*(\d+)\s*parts?\b", text or "", re.I):
         gaps.append("the `Arc: N parts` line is missing, so the story's length is unknown")
-    if _spoken_words(shots) < 11:
+    if _spoken_words(shots) < 4:
         gaps.append(f"the narration reads as captions ({_spoken_words(shots):.0f} words per "
-                    "shot): rewrite every Narration line as 2-3 connected sentences of a "
-                    "storyteller's voice-over, 16-20 words each, each line continuing the one "
-                    "before it, without describing the picture")
+                    "shot): rewrite every Narration line as one tight beat of 5-13 words in "
+                    "manga cadence, continuing the one before it")
+    # VO-to-visual alignment (STYLE.md rebuild): each beat's line must touch its own
+    # story object or action — a thrust line over bare fists is a failed beat.
+    stop = {"the", "and", "with", "into", "from", "her", "his", "its", "she", "she's", "over",
+            "under", "then", "that", "this", "when", "while", "but", "and", "for", "are", "was",
+            "were", "has", "have", "had", "not", "into", "onto"}
+    for i, shot in enumerate(shots, 1):
+        if not shot.speech:
+            continue
+        wanted = {w.strip(".,;:!?\"'").lower()
+                  for w in f"{shot.story_object} {shot.action}".split()
+                  if len(w) >= 4 and w.strip(".,;:!?\"'").lower() not in stop}
+        heard = {w.strip(".,;:!?\"'").lower() for w in shot.speech.split()}
+        heard |= {w.rstrip("s") for w in list(heard)}  # lantern ~ lanterns
+        if wanted and not (wanted & heard):
+            gaps.append(f"shot {i}'s narration never touches its story object or action "
+                        f"({shot.story_object!r} / {shot.action!r}): rewrite the line so the "
+                        f"voice and the panel agree on what is happening")
     total = _total_spoken_words(shots) if max_words else 0
     if total > max_words:
         gaps.append(f"the narration is {total} words, but at the narrator's fixed pace this short "
                     f"carries at most {max_words}: cut about {total - max_words} words by "
                     f"tightening lines and dropping beats — the read is never sped up to fit")
+    gaps.extend(pov_switch_gaps(shots, text))
+    gaps.extend(single_sentence_gaps(shots))
+    gaps.extend(vague_phrase_gaps(shots, image_prompts))
+    gaps.extend(visual_match_gaps(shots, image_prompts))
+    # Two gap classes are deliberately NOT blocking (decided 2026-12-11, after two real
+    # plan-only rolls kept dying on them): the panel budget is enforced deterministically
+    # by collapse_to_budget in the orchestrator (narrative priority, climax never cut),
+    # and colour words are stripped deterministically by anchor_prompt's scrub. Both are
+    # still computed and logged so an over-budget or colourful plan stays visible.
+    for note in panel_budget_gaps(shots):
+        logger.warning("Panel budget (non-blocking, collapsed downstream): %s", note)
+    if image_prompts:
+        from colour_scrub import find_colour_terms
+        for ref, prompt in sorted(image_prompts.items()):
+            terms = find_colour_terms(prompt)
+            if terms:
+                logger.warning("Image %d names a colour (%s); anchor_prompt will scrub it",
+                               ref, ", ".join(terms))
     return gaps
+
+
+# ---------------------------------------------------------------------------
+# Cinematic arc validators (spec §5.3): POV lock, single-sentence VO, vague
+# reveal phrases, literal visual match and the panel budget. Wired into
+# _plan_gaps above; each returns repair instructions, never raises.
+# ---------------------------------------------------------------------------
+
+_FIRST_PERSON = re.compile(r"\b(i|my|me|mine|myself|we|our|us|ours)\b", re.I)
+_THIRD_PERSON = re.compile(r"\b(he|she|his|her|him|hers|himself|herself|they|their|them|theirs)\b", re.I)
+
+
+def declared_pov(text: str, shots: list[Shot]) -> str:
+    """The narrator person the plan declares: "first", "third" or "".
+
+    Reads the mandatory `POV:` header when the planner wrote one; otherwise infers from the
+    first two spoken lines (a first-person line is "first", a third-person subject is "third").
+    """
+    match = re.search(r"\bPOV\s*:\s*(first|third)\b", text or "", re.I)
+    if match:
+        return match.group(1).lower()
+    for shot in shots[:2]:
+        line = shot.speech
+        if line:
+            return "first" if _FIRST_PERSON.search(line) else (
+                "third" if _THIRD_PERSON.search(line) else "")
+    return ""
+
+
+def pov_switch_gaps(shots: list[Shot], text: str) -> list[str]:
+    """One narrator, locked: a beat that changes person mid-story is a gap.
+
+    A third-person possessive trailing a first-person marker ("my mother", "her
+    mother" said by the narrator) is not a protagonist marker; the protagonist's
+    person is judged by the line's subject position.
+    """
+    expected = declared_pov(text, shots)
+    if not expected:
+        return []
+    gaps: list[str] = []
+    for i, shot in enumerate(shots, 1):
+        line = shot.speech
+        if not line:
+            continue
+        first = bool(_FIRST_PERSON.search(line))
+        third = bool(_THIRD_PERSON.search(line))
+        if expected == "first" and third and not first:
+            gaps.append(f"shot {i} switches the narrator's POV to third person: keep the one "
+                        f"declared POV ({expected}) for the protagonist from beat 1 to the end")
+        elif expected == "third" and first and not third:
+            gaps.append(f"shot {i} switches the narrator's POV to first person: keep the one "
+                        f"declared POV ({expected}) for the protagonist from beat 1 to the end")
+        elif expected == "first" and first and third:
+            # Both sets present: flag only when the third-person set sits in subject position
+            # (start of the line or right after a comma) — "my mother" is a possessive tail.
+            subject = re.split(r"[.,;:!?\"]", line)[0]
+            if _THIRD_PERSON.search(subject) and re.match(r"\s*(he|she|they)\b", subject, re.I):
+                gaps.append(f"shot {i} mixes POVs: the line uses both 'I' and a third-person "
+                            f"subject — keep the one declared POV ({expected}) throughout")
+        elif expected == "third" and third and first:
+            subject = re.split(r"[.,;:!?\"]", line)[0]
+            if _FIRST_PERSON.search(subject) and re.match(r"\s*(i|we)\b", subject, re.I):
+                gaps.append(f"shot {i} mixes POVs: the line uses both a third-person subject and "
+                            f"'I' — keep the one declared POV ({expected}) throughout")
+    return gaps
+
+
+def single_sentence_gaps(shots: list[Shot]) -> list[str]:
+    """Natural VO pacing: one clean complete sentence per beat, 5-16 words, no `...`."""
+    gaps: list[str] = []
+    for i, shot in enumerate(shots, 1):
+        line = shot.speech
+        if not line:
+            continue
+        if "..." in line or "…" in line:
+            gaps.append(f"shot {i}'s narration contains an ellipsis: one clean complete sentence "
+                        f"per beat, spoken in a single 1.0x TTS call with no mid-sentence break")
+        else:
+            terminators = len(re.findall(r"[.!?]", line))
+            if terminators > 1:
+                gaps.append(f"shot {i}'s narration is {terminators} sentences: write one complete "
+                            f"sentence per beat")
+        words = len(line.split())
+        if words < 5 or words > 16:
+            gaps.append(f"shot {i}'s narration is {words} words: one complete spoken sentence of "
+                        f"5-16 words per beat")
+    return gaps
+
+
+_VAGUE_PHRASES = (
+    "impossible truth", "something moving", "unspeakable", "indescribable", "a presence",
+    "something in the dark", "the truth of it all",
+)
+
+
+def vague_phrase_gaps(shots: list[Shot], image_prompts: dict = None) -> list[str]:
+    """The reveal must name what is found; banned vague phrases are gaps wherever they appear."""
+    gaps: list[str] = []
+    for i, shot in enumerate(shots, 1):
+        for phrase in _VAGUE_PHRASES:
+            if phrase in (shot.speech or "").lower():
+                gaps.append(f"shot {i}'s narration uses the vague phrase {phrase!r}: name and show "
+                            f"exactly what is found — no placeholders, no vagueness")
+                break
+        if image_prompts and shot.image_prompt_ref in image_prompts:
+            prompt = image_prompts[shot.image_prompt_ref].lower()
+            for phrase in _VAGUE_PHRASES:
+                if phrase in prompt:
+                    gaps.append(f"shot {i}'s image prompt uses the vague phrase {phrase!r}: depict "
+                                f"the exact object and action the line names")
+                    break
+    return gaps
+
+
+def _content_tokens(text: str) -> set[str]:
+    stop = {"the", "and", "with", "into", "from", "her", "his", "its", "she", "over", "under",
+            "then", "that", "this", "when", "while", "but", "for", "are", "was", "were", "has",
+            "have", "had", "not", "onto", "upon", "about"}
+    return {w.strip(".,;:!?\"'").lower() for w in (text or "").split()
+            if len(w.strip(".,;:!?\"'")) >= 3 and w.strip(".,;:!?\"'").lower() not in stop}
+
+
+def visual_match_gaps(shots: list[Shot], image_prompts: dict = None) -> list[str]:
+    """The panel shows the line: the story object (or a stem of it) must appear in the prompt."""
+    if not image_prompts:
+        return []
+    gaps: list[str] = []
+    for i, shot in enumerate(shots, 1):
+        ref = shot.image_prompt_ref or i
+        if ref not in image_prompts:
+            continue
+        prompt = image_prompts[ref].lower()
+        wanted = set()
+        for source in (shot.story_object, shot.action):
+            for token in _content_tokens(source):
+                wanted.add(token)
+                if token.endswith("s"):
+                    wanted.add(token[:-1])
+                if token.endswith("ing"):
+                    wanted.add(token[:-3])
+                if token.endswith("ed"):
+                    wanted.add(token[:-2])
+        action_tokens = _content_tokens(shot.action)
+        object_tokens = {t for t in _content_tokens(shot.story_object)
+                         if t not in ("no", "a", "an", "object")}
+        if not object_tokens:
+            continue
+        missing = [t for t in sorted(object_tokens)
+                   if t not in prompt and t.rstrip("s") not in prompt]
+        if missing and not (action_tokens & {t for t in wanted if t in prompt}):
+            gaps.append(f"shot {i}'s panel does not show its story object ({shot.story_object!r}): "
+                        f"the image prompt must depict the exact object and action the line names")
+    return gaps
+
+
+def arc_slot(index: int, total: int) -> str:
+    """The 4-part arc slot of beat `index` (0-based) in a `total`-beat short."""
+    if total <= 0:
+        return "Opening"
+    if index <= 1:
+        return "Hook/Setup"
+    if index <= 4:
+        return "Escalation/Clues"
+    if index <= total - 3:
+        return "Reveal/Climax"
+    return "Twist/Ending"
+
+
+def format_plan_report(shots: list[Shot], image_prompts: dict, *, title: str = "",
+                       pov: str = "", genre: str = "", max_images: int = 16) -> str:
+    """The human-readable plan: script, panel counts and scrubbed prompts.
+
+    Printed by `--plan-only` so the story can be approved before a single image
+    is generated. Prompts shown are the scrubbed, anchored ones exactly as they
+    would be sent.
+    """
+    from colour_scrub import strip_colour_clauses
+    total_panels = sum(len(s.panels_list()) for s in shots)
+    est_seconds = sum(float(s.seconds or 0) for s in shots)
+    lines = [
+        f"Title: {title or '(untitled)'}",
+        f"POV: {pov or declared_pov('', shots) or '(undeclared)'}   Genre: {genre or '(none)'}",
+        f"Beats: {len(shots)}   Panels: {total_panels} distinct images "
+        f"(budget {max_images})   Est. seconds: {est_seconds:.0f}",
+        "",
+    ]
+    running = 0
+    for i, shot in enumerate(shots):
+        panels = shot.panels_list()
+        lines.append(
+            f"Beat {i + 1}/{len(shots)} [{arc_slot(i, len(shots))}] "
+            f"role={shot.narrative_role} layout={shot.layout or 'panel'} panels={len(panels)}")
+        lines.append(f"  Narration: {shot.speech}")
+        lines.append(f"  Place: {shot.place} | Action: {shot.action} | Object: {shot.story_object}")
+        for pi, panel in enumerate(panels):
+            running += 1
+            prompt = (getattr(panel, "image_prompt", "") or "").strip() \
+                or (image_prompts.get(shot.image_prompt_ref, "") if shot.image_prompt_ref else "") \
+                or shot.image_generation_prompt or ""
+            # Show exactly what generation will send: derived siblings beyond the
+            # first carry their panel_prompt_variant, colour scrubbed.
+            if prompt and pi > 0 and not (getattr(panel, "image_prompt", "") or "").strip():
+                prompt = panel_prompt_variant(prompt, panel)
+            lines.append(f"  Panel {pi + 1} [{running}/{total_panels}]: "
+                         f"{strip_colour_clauses(prompt) if prompt else '(built prompt)'}")
+    return "\n".join(lines)
+
+
+def save_pending_plan(path, shots: list[Shot], image_prompts: dict, *, title: str = "",
+                      pov: str = "", genre: str = "", character: str = "") -> None:
+    """Write the approved-plan file `--from-plan` will render verbatim."""
+    import json
+    from pathlib import Path as _P
+    payload = {
+        "title": title, "pov": pov, "genre": genre, "character": character,
+        "shots": [s.as_dict() for s in shots],
+        "image_prompts": {str(k): v for k, v in (image_prompts or {}).items()},
+    }
+    target = _P(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_pending_plan(path) -> dict:
+    """Read a pending plan written by `save_pending_plan`."""
+    import json
+    from pathlib import Path as _P
+    return json.loads(_P(path).read_text(encoding="utf-8"))
+
+
+def panel_budget_gaps(shots: list[Shot], max_panels: int = 14) -> list[str]:
+    """Feasibility: every derived panel is a distinct generated image, against the budget."""
+    total = sum(len(s.panels_list()) for s in shots)
+    if total > max_panels:
+        return [f"the plan derives {total} panels but the image budget allows at most "
+                f"{max_panels} distinct images: collapse multi-panel beats to single frames "
+                f"(earliest non-climax beats first) or cut beats"]
+    return []
 
 
 def _hook_gaps(text: str, shots: list[Shot]) -> list[str]:
@@ -887,13 +1615,18 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
         layout = ""  # empty means "not written": the role's default decides, not "panel"
         sfx_text = ""
         accent_color = ""
+        motion_type = ""
+        particles_kind = ""
+        mood = ""
+        timestamp_tag = ""
 
         for line in block.splitlines():
             line = line.strip()
             lower = line.lower()
             if lower.startswith("- duration:"):
                 try:
-                    duration = float(re.search(r"([\d.]+)", line).group(1))
+                    # Beats are 2-5 s by design; clamp anything the planner stated outside.
+                    duration = max(1.5, min(5.5, float(re.search(r"([\d.]+)", line).group(1))))
                 except Exception:
                     pass
             elif lower.startswith("- shot type:"):
@@ -926,15 +1659,24 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
                     img_ref = int(m.group(1))
             elif lower.startswith(("- layout:", "- layout :")):
                 candidate = line.split(":", 1)[1].strip().strip('"').lower().replace(" ", "_")
+                candidate = _LAYOUT_ALIASES.get(candidate, candidate)
                 layout = candidate if candidate in LAYOUTS else ""
             elif lower.startswith(("- sfx text:", "- sfx :")):
                 sfx_text = line.split(":", 1)[1].strip().strip('"')
                 if sfx_text.lower().strip(" .\"'") in SILENT_MARKERS:
                     sfx_text = ""  # "none" is the planner's way of saying no SFX, not a word to draw
             elif lower.startswith("- accent color:"):
-                candidate = line.split(":", 1)[1].strip()
-                m = re.fullmatch(r"(#[0-9A-Fa-f]{6})", candidate)
-                accent_color = m.group(1) if m else ""
+                # Deprecated field: one video accent is fixed by the renderer, never per-shot.
+                # Parse-and-ignore would poison repair rounds, so simply don't read it.
+                pass
+            elif lower.startswith("- motion:"):
+                motion_type = line.split(":", 1)[1].strip().strip('"').lower().replace(" ", "_")
+            elif lower.startswith("- particles:"):
+                particles_kind = line.split(":", 1)[1].strip().strip('"').lower().replace(" ", "_")
+            elif lower.startswith("- mood:"):
+                mood = line.split(":", 1)[1].strip().strip('"').lower().replace(" ", "_")
+            elif lower.startswith(("- timestamp tag:", "- timestamp:")):
+                timestamp_tag = line.split(":", 1)[1].strip().strip('"')
 
         # Skip shots without narration (unless explicitly "none")
         if not narration and img_ref == 0:
@@ -961,6 +1703,14 @@ def parse_detailed_response(text: str) -> tuple[list[Shot], dict[int, str]]:
             layout=layout or default_layout(role),
             sfx_text=sfx_text,
             accent_color=accent_color,
+            motion_type=motion_type if motion_type in (
+                "static", "slow_push", "hero_push", "push_point", "slow_pan",
+                "ken_burns", "pull_back", "gutter_pan") else "",
+            particles_kind=particles_kind if particles_kind in (
+                "none", "petals", "embers", "snow", "ash", "debris") else "",
+            mood=mood if mood in (
+                "emotional", "action", "tense", "quiet", "resolved") else "",
+            timestamp_tag=timestamp_tag,
         )
         shots.append(shot)
 
@@ -979,7 +1729,12 @@ _CHARACTER_TOKENS = re.compile(
 
 
 def _strip_signature(text: str, character: str) -> str:
-    """Remove the identity signature from a prompt for a frame the shot list says is empty."""
+    """Remove the identity signature from a prompt for a frame the shot list says is empty.
+
+    Kept only for cleaning planner-written prompts that mention the protagonist on a
+    character-less beat; anchor_prompt no longer calls it (the sheet is prepended to
+    every panel instead — STYLE §9).
+    """
     if character:
         text = re.sub(r",?\s*" + re.escape(character) + r"(,\s*seen as part of the scene)?",
                       "", text, flags=re.IGNORECASE)
@@ -1068,7 +1823,8 @@ def with_pose(prompt: str, shot: "Shot") -> str:
     """Put the planned action back into a prompt as the pose for this frame.
 
     Only character frames need it (an insert has no body), the clause is added once, and it lands
-    before the trailing `No text, no watermark.` guard rather than after it.
+    before the trailing STYLE suffix rather than after it — the suffix is the prompt's last
+    sentence so the generator ends on its constraints, not the pose.
     """
     if not shot.character or "Pose and body:" in prompt:
         return prompt
@@ -1076,9 +1832,9 @@ def with_pose(prompt: str, shot: "Shot") -> str:
     if not clause:
         return prompt
     text, tail = prompt or "", ""
-    match = re.search(r"\s*No text, no watermark\.?\s*$", text, re.IGNORECASE)
+    match = re.search(r"\s*" + re.escape(STYLE[:40]) + r".*$", text, re.IGNORECASE | re.DOTALL)
     if match:
-        text, tail = text[:match.start()], " No text, no watermark."
+        text, tail = text[:match.start()], " " + STYLE
     return f"{text.rstrip(' .')}. {clause}{tail}"
 
 
@@ -1104,41 +1860,79 @@ def reframe_composition(text: str, framing: str = "") -> str:
     return " ".join(out.split()).strip()
 
 
+_PANEL_VIEW = {
+    "hero": "wide establishing view of the whole scene",
+    "support": "closer view of the character's hands and the story object reacting",
+    "insert": "tight close-up detail of the story object",
+    "empty": "wide establishing view of the whole scene",
+}
+
+
+def panel_prompt_variant(base_prompt: str, panel) -> str:
+    """Make a derived panel's prompt distinct from its siblings'.
+
+    Derived panels (triptych gaps, intro montage, pip) share the shot's one
+    prompt; sent verbatim they generate near-identical sibling images — the
+    cloning bug through derivation. Each panel gets its own view clause plus
+    its narration fragment, so siblings are genuinely different frames. The
+    STYLE suffix must stay last, so the variant lands before it.
+    """
+    role = (getattr(panel, "role", "hero") or "hero").strip().lower()
+    view = _PANEL_VIEW.get(role, _PANEL_VIEW["hero"])
+    fragment = " ".join((getattr(panel, "speech", "") or "").split()).strip()
+    clause = f"Panel view: {view}."
+    if fragment and fragment.lower() not in (base_prompt or "").lower():
+        clause += f" Moment: {fragment}"
+        if not clause.endswith("."):
+            clause += "."
+    text = (base_prompt or "").rstrip()
+    match = re.search(r"\s*" + re.escape(STYLE[:40]) + r".*$", text, re.IGNORECASE | re.DOTALL)
+    if match:
+        return text[:match.start()].rstrip(" .") + ". " + clause + " " + STYLE
+    return (text.rstrip(" .") + ". " + clause).strip()
+
+
 def anchor_prompt(prompt: str, character: bool, character_sig: str = "",
                   framing: str = "") -> str:
-    """Force the art direction and identity anchor onto a planner-written image prompt.
+    """Force the locked character sheet + STYLE suffix onto a planner-written image prompt.
 
-    The detailed planner writes prompts that share no style words between frames ('Cyberpunk art
-    style', 'Vibrant cyberpunk art') and name no costume accent, so identity has nothing to
-    hold onto. Order is preserved from `Shot.prompt()`: style, scene, identity last, format last.
-    The shot's `character` flag wins over what the prompt happens to mention. `character_sig` is
-    the arc's own signature, so each arc anchors to its own protagonist.
+    Order (STYLE §9): character sheet FIRST (the locked identity every panel is conditioned
+    on), then the scene, then framing, STYLE suffix last. The sheet is prepended to every
+    panel — inserts included — so identity never depends on a per-shot flag; a panel with no
+    character simply doesn't depict her. Idempotent: re-anchoring an anchored prompt is a no-op.
     """
     text = " ".join((prompt or "").split()).strip()
+    # Strip a previously prepended sheet / trailing suffix before re-deriving so the
+    # result is stable under re-anchoring.
+    sheet = character_sheet(character_sig, "") if character_sig else ""
+    if sheet and text.lower().startswith(sheet.lower()):
+        text = text[len(sheet):].strip(" .")
+    if STYLE[:40].lower() in text.lower():
+        text = re.sub(re.escape(STYLE[:40]) + r".*$", "", text, flags=re.IGNORECASE | re.DOTALL).strip(" .")
     text, unsplit = _unsplit_layout(text)
     if unsplit:
         logger.info("Rewrote a split/panel composition request into one continuous frame")
+    # Deterministic colour scrub (spec §5.3c net): a colour word that survived the planner
+    # prompt and the repair rounds is stripped here, clause by clause, so no hue ever reaches
+    # the image model. This is what makes the colour gap in _plan_gaps non-blocking.
+    from colour_scrub import strip_colour_clauses
+    scrubbed = strip_colour_clauses(text)
+    if scrubbed != text:
+        logger.info("Scrubbed colour clause(s) from an image prompt: %r", text[:90])
+        text = scrubbed
     text = re.sub(r"[,.]?\s*engagement hook of [^.,]+[.,]?", "", text, flags=re.IGNORECASE)
     # "9:16 portrait composition" is planner boilerplate that lands in every prompt, so a wide
     # cliffside and a close-up both ask for a portrait and the shot size stops mattering. The
     # aspect ratio stays; the framing now comes from the shot itself (`framing`).
     text = reframe_composition(text, framing)
-    if not character:
-        text = _strip_signature(text, character_sig)
     text = " ".join(text.split()).strip()
-    low = text.lower()
-
-    style = "" if ("cel-shaded" in low or "lineart" in low) else STYLE.rstrip(".") + "."
     body = text.rstrip(" .") + "." if text else ""
     trail = []
-    if character and character_sig and character_sig.lower() not in low:
-        trail.append(f"{character_sig}, seen as part of the scene.")
-    if "9:16" not in text and "portrait" not in low:
+    if "9:16" not in text and "portrait" not in body.lower():
         trail.append(f"Vertical 9:16 framing, {framing}." if framing else
                      "Vertical 9:16 framing.")
-    if "no text" not in low:
-        trail.append("No text, no watermark.")
-    return " ".join(part for part in (style, body, *trail) if part)
+    parts = [p for p in (sheet + "." if sheet else "", body, *trail, STYLE) if p]
+    return " ".join(parts)
 
 
 def _infer_character(*fields: str) -> bool:
@@ -1215,6 +2009,52 @@ def unique_prompts(shots: list[Shot], image_prompts: dict | None = None,
             ordered.append(prompt)
         slots.append(index)
     return ordered, slots
+
+
+_COLLAPSE_ORDER = ("establish_context", "introduce_subject", "evidence",
+                   "emotional_beat", "build_tension")
+_NEVER_COLLAPSE = frozenset({"deliver_payload", "resolution", "call_to_action"})
+
+
+def collapse_to_budget(shots: list[Shot], budget: int) -> list[Shot]:
+    """Collapse multi-panel beats to single frames until the plan fits the image budget.
+
+    Every derived panel is a distinct generated image, so an over-budget plan is
+    trimmed by narrative priority — establish_context first, then
+    introduce_subject, evidence, emotional_beat, build_tension (the latest beat
+    of a role first) — never by cutting the tail. The climax, resolution and CTA
+    are never collapsed. Returns a copy; the input is untouched. Raises
+    RuntimeError when even the single-panel beats exceed the budget: there is no
+    honest rendering of that plan, and blank tail panels are what it looked like
+    before.
+    """
+    import copy as _copy
+    out = _copy.deepcopy(shots)
+
+    def total() -> int:
+        return sum(len(s.panels_list()) for s in out)
+
+    if total() <= budget:
+        return out
+    for role in _COLLAPSE_ORDER:
+        for shot in reversed(out):
+            if total() <= budget:
+                break
+            if (shot.narrative_role or "").strip().lower() != role:
+                continue
+            if shot.narrative_role.strip().lower() in _NEVER_COLLAPSE:
+                continue
+            if len(shot.panels_list()) > 1:
+                shot.layout = "panel"
+                shot.panels = None
+                logger.info("Panel budget: collapsed a %s beat to one panel", role)
+        if total() <= budget:
+            break
+    if total() > budget:
+        raise RuntimeError(
+            f"the plan needs {total()} panel images but the budget allows {budget} — even "
+            "after collapsing every collapsible beat; refusing to render the climax blank")
+    return out
 
 
 def fit_shot_count(shots: list[Shot], want: int) -> list[Shot]:
@@ -1583,17 +2423,19 @@ def _declared_arc(text: str, lo: int, hi: int) -> int:
 def _signature_instruction(character: str) -> str:
     """The per-arc identity instruction the detailed planner is told to follow.
 
-    With a signature it is pinned verbatim (so the anchor step has a stable string to hold on
-    to); without one it only asks for a consistent protagonist, for callers that plan ad hoc.
+    The locked character sheet is prepended by the pipeline (anchor_prompt), so the planner
+    is told the sheet exists and must describe the SAME features (hair, outfit, prop parts)
+    in every prompt rather than inventing a new protagonist per frame (STYLE §9/§10).
     """
     if character:
-        return (f"Any prompt that shows the protagonist must describe them with exactly this "
-                f"signature, placed last and verbatim: `{character}`. Do not paraphrase the "
-                f"signature and do not add meta-language about engagement hooks — describe only "
-                f"what is in frame.")
-    return ("Any prompt that shows a character on screen must keep one consistent protagonist "
-            "with a single short signature placed last. Do not add meta-language about "
-            "engagement hooks — describe only what is in frame.")
+        return (f"The protagonist is locked by this character sheet, prepended to every "
+                f"panel prompt by the pipeline: `{character}`. Describe the same features "
+                f"(hair, outfit, the prop's parts) in every prompt — never paraphrase them "
+                f"into a different person, and never add meta-language about engagement "
+                f"hooks; describe only what is in frame.")
+    return ("One consistent protagonist across every panel: same face, hair and outfit in "
+            "every prompt that shows her. Do not add meta-language about engagement hooks — "
+            "describe only what is in frame.")
 
 
 def plan_shorts_detailed(
@@ -1659,7 +2501,8 @@ def plan_shorts_detailed(
     if genre:
         system += (f"\n\n## Genre\nThis story is {genre.name}. Its engine: {genre.engine}\n"
                    f"Its world and its light: {genre.look}. Every image prompt states that time "
-                   f"of day, lighting and palette, and the hook, names and places come from this "
+                   f"of day and the quality of the light, in black-and-white ink terms only "
+                   f"(no colour), and the hook, names and places come from this "
                    f"world rather than from an earlier story's. Do not default to night, rain, "
                    f"a hooded figure or a missing person unless this genre's world asks for them. "
                    f"The protagonist's costume must suit this world: {genre.look}.")
@@ -1673,17 +2516,15 @@ def plan_shorts_detailed(
         user += f"\nShots required: {want}"
         if target_seconds:
             total_words = words_for_duration(target_seconds)
-            per_shot = max(12, round(total_words / want))
+            per_shot = max(5, round(total_words / want))
             system += (f"\n\n## Narration length\nThe voice-over is read aloud over about "
                        f"{target_seconds:.0f} seconds at roughly {NARRATOR_WPM} words per minute, so "
-                       f"the whole short needs about {total_words} words: {per_shot - 3} to "
-                       f"{per_shot + 4} words in each of the {want} Narration lines. Count them. A "
-                       f"4-8 word line is a caption and will be rejected; the story has to be "
-                       f"told, so spend the words on tension, consequence and what she is "
-                       f"thinking — never on describing the picture, which the viewer can see. The "
-                       f"Hook is the first sentence of shot 1, so shot 1 spends its words on the "
-                       f"hook plus one clause that moves the story.")
-            user += (f"\nNarration: {per_shot - 3}-{per_shot + 4} words per shot, "
+                       f"the whole short needs about {total_words} words: {per_shot - 2} to "
+                       f"{per_shot + 3} words in each of the {want} Narration lines — tight manga "
+                       f"cadence, one punchy beat per panel. Count them. Spend the words on "
+                       f"tension, consequence and what she is thinking; the line names the beat's "
+                       f"prop or action so voice and panel agree. The Hook opens shot 1.")
+            user += (f"\nNarration: {per_shot - 2}-{per_shot + 3} words per shot, "
                      f"about {total_words} words in total.")
         if max_words:
             system += (f"\n\n## Word ceiling\nThe narration is read at a fixed pace and is never "
@@ -1774,6 +2615,19 @@ def plan_shorts_detailed(
                            len(remaining), len(gaps))
             break
         shots, image_prompts, text = shots2, image_prompts2, repaired
+
+    # Fail loudly (decided 2026-12-11): a plan that still has gaps after the repair rounds is
+    # refused, never shipped best-effort. The "keep the first plan" branch above does not bypass
+    # this check — a discarded repair leaves the original gaps, and they are fatal.
+    if shots:
+        remaining = _plan_gaps(text, shots, image_prompts, want=want, need_arc=decide_arc,
+                               max_words=max_words)
+        if remaining:
+            logger.error("Refusing a plan with %d gap(s) after %d repair round(s): %s",
+                         len(remaining), PLAN_REPAIR_ROUNDS, "; ".join(remaining))
+            raise RuntimeError(
+                f"The plan still has gaps after {PLAN_REPAIR_ROUNDS} repair round(s): "
+                + "; ".join(remaining))
 
     if not shots:
         logger.warning("Detailed planner returned 0 shots; falling back")

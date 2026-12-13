@@ -1,0 +1,130 @@
+{
+  "title": "The Last Letter",
+  "beats": [
+    {
+      "layout_type": "intro_montage",
+      "motion_type": "static",
+      "fx_overlay": [],
+      "particles": {"kind": "ash", "density": 24},
+      "sfx": {"kana": "ドン!!", "cue01": 0.0},
+      "foley": ["thud"],
+      "mood": "tense",
+      "narration": "none",
+      "seconds": 1.8,
+      "reveal": {"mode": "slam_stagger", "stagger_ms": 450, "start01": 0.0},
+      "panels": [
+        {"role": "hero", "camera": "static", "narration": "", "hold_s": 0.45},
+        {"role": "support", "camera": "static", "narration": "", "hold_s": 0.45},
+        {"role": "support", "camera": "static", "narration": "", "hold_s": 0.45},
+        {"role": "insert", "camera": "static", "narration": "", "hold_s": 0.45}
+      ]
+    },
+    {
+      "layout_type": "title_hero_split",
+      "motion_type": "slow_push",
+      "fx_overlay": ["particles"],
+      "particles": {"kind": "petals", "density": 28},
+      "sfx": {"kana": "", "cue01": -1},
+      "foley": ["paper_swish"],
+      "mood": "emotional",
+      "narration": "Mika burned the last letter before dawn could judge her.",
+      "timestamp_tag": "YEAR 0",
+      "title_jp": "最後の手紙",
+      "panels": [
+        {"role": "hero", "camera": "hero_push",
+         "narration": "Mika burned the last letter before dawn could judge her."}
+      ]
+    },
+    {
+      "layout_type": "pip_inset",
+      "motion_type": "slow_pan",
+      "fx_overlay": [],
+      "particles": {"kind": "none", "density": 0},
+      "sfx": {"kana": "キラッ…", "cue01": 0.5},
+      "foley": ["paper_swish", "chime"],
+      "mood": "emotional",
+      "narration": "Inside the ashes, one black key still refused to melt.",
+      "panels": [
+        {"role": "hero", "camera": "slow_pan",
+         "narration": "Inside the ashes, one black key still refused to melt."},
+        {"role": "insert", "camera": "static", "narration": ""}
+      ]
+    },
+    {
+      "layout_type": "sequential_triptych",
+      "motion_type": "static",
+      "fx_overlay": [],
+      "particles": {"kind": "snow", "density": 20},
+      "sfx": {"kana": "", "cue01": -1},
+      "foley": ["paper_swish"],
+      "mood": "quiet",
+      "timestamp_tag": "+50 YEARS",
+      "narration": "Fifty winters later, the shrine bell rang for a stranger.",
+      "reveal": {"mode": "word_share", "stagger_ms": 0, "start01": 0.04},
+      "panels": [
+        {"role": "hero", "camera": "static", "narration": "Fifty winters later,",
+         "timestamp_tag": "YEAR 0"},
+        {"role": "support", "camera": "static", "narration": "the shrine bell rang",
+         "timestamp_tag": "+25 YEARS"},
+        {"role": "insert", "camera": "slow_push", "narration": "for a stranger.",
+         "timestamp_tag": "+50 YEARS"}
+      ]
+    },
+    {
+      "layout_type": "speedline_eye_strip",
+      "motion_type": "push_point",
+      "fx_overlay": ["speedlines", "magic_circle"],
+      "particles": {"kind": "none", "density": 0},
+      "sfx": {"kana": "バチッ!!", "cue01": 0.05},
+      "foley": ["crackle"],
+      "mood": "tense",
+      "narration": "His eye caught the seal turning on its own.",
+      "panels": [
+        {"role": "hero", "camera": "push_point",
+         "narration": "His eye caught the seal turning on its own."}
+      ]
+    },
+    {
+      "layout_type": "impact_beam_cut",
+      "motion_type": "static",
+      "fx_overlay": ["beam", "freeze", "particles"],
+      "particles": {"kind": "debris", "density": 40},
+      "sfx": {"kana": "ドォォオン!!", "cue01": 0.0},
+      "foley": ["riser", "sub_hit"],
+      "mood": "action",
+      "narration": "The gate split open like a struck bell.",
+      "panels": [
+        {"role": "hero", "camera": "static", "accent_subject": true,
+         "narration": "The gate split open like a struck bell."}
+      ]
+    },
+    {
+      "layout_type": "silent_beat",
+      "motion_type": "static",
+      "fx_overlay": [],
+      "particles": {"kind": "petals", "density": 12},
+      "sfx": {"kana": "シーン", "cue01": 0.1},
+      "foley": [],
+      "mood": "quiet",
+      "narration": "none",
+      "panels": [
+        {"role": "hero", "camera": "static", "narration": "", "sfx_text": "シーン"}
+      ]
+    },
+    {
+      "layout_type": "book_spread_finale",
+      "motion_type": "pull_back",
+      "fx_overlay": ["spine_shadow", "particles"],
+      "particles": {"kind": "petals", "density": 48},
+      "sfx": {"kana": "", "cue01": -1},
+      "foley": ["resolve_chord"],
+      "mood": "resolved",
+      "narration": "She kept the key, and the town kept its secret.",
+      "end_card_text": "THE LAST LETTER",
+      "panels": [
+        {"role": "hero", "camera": "pull_back",
+         "narration": "She kept the key, and the town kept its secret."}
+      ]
+    }
+  ]
+}

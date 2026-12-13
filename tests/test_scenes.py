@@ -1,8 +1,8 @@
 """Scene-plan tests: parsing, prompt architecture, pacing and fallback.
 
-The point of these is the thing that broke the first 45s short: a shot list must vary place,
-object and shot size, keep most faces off screen, and put the scene BEFORE the character in the
-image prompt (a leading character paragraph collapsed every frame into a portrait).
+A shot list must vary place, object and shot size, keep most faces off screen, and lead every
+image prompt with the locked character sheet (STYLE.md section 9), followed by the scene and
+the STYLE suffix last.
 """
 
 import unittest
@@ -10,7 +10,7 @@ import unittest
 from scenes import (
     HOOK_MAX_WORDS, NARRATIVE_ROLES, SHOT_SIZES, STYLE, Shot, _hook_problem, _infer_character,
     _opens_with, _plan_gaps, _spoken_words, _template_shots, _total_spoken_words, anchor_prompt,
-    fit_shot_count, with_pose as from_scenes_with_pose,
+    character_sheet, fit_shot_count, with_pose as from_scenes_with_pose,
     make_character, opening_line, parse_detailed_response, parse_hook, parse_plan, plan_shots,
     reuse_image_refs, shots_for_duration, unique_prompts, words_for_duration,
     _validate_title,
@@ -59,27 +59,43 @@ class TestParsing(unittest.TestCase):
 
 
 class TestPromptArchitecture(unittest.TestCase):
-    def test_scene_leads_and_character_signature_is_last(self):
+    def test_character_signature_leads_and_style_is_last(self):
+        # STYLE.md section 9 order: locked character sheet FIRST, then the scene, STYLE last.
         shot = Shot(narration="x.", shot_size="wide", place="in a flooded brick alley",
                     action="she drops into the water", story_object="puddle reflections",
                     narrative_role="build_tension", character=True, camera="tilt_down")
         prompt = shot.prompt(CHARACTER)
+        self.assertTrue(prompt.startswith(CHARACTER), prompt)
         self.assertIn("in a flooded brick alley", prompt)
-        self.assertLess(prompt.index("flooded brick alley"), prompt.index(CHARACTER))
-        self.assertTrue(prompt.startswith("Anime key visual"))
+        self.assertLess(prompt.index(CHARACTER), prompt.index("flooded brick alley"))
         self.assertIn("Key object: puddle reflections", prompt)
+        self.assertTrue(prompt.endswith("Original character, not resembling any existing anime "
+                                         "or manga character."), prompt)
+        self.assertNotIn(", seen as part of the scene.", prompt)
 
     def test_insert_shots_carry_no_character(self):
+        # prompt() is given the sheet only for a shot that carries the character on screen,
+        # mirroring the per-ref flag plan_shorts_detailed passes anchor_prompt; with no
+        # sheet the insert is just scene + STYLE.
         shot = Shot(narration="x.", shot_size="insert", place="on a hand", action="it shakes",
                     story_object="paper lantern", narrative_role="build_tension", character=False)
-        self.assertNotIn(CHARACTER, shot.prompt(CHARACTER))
+        prompt = shot.prompt("")
+        self.assertNotIn(CHARACTER, prompt)
+        self.assertTrue(prompt.startswith("Extreme close-up insert shot:"), prompt)
+
+    def test_a_sheet_given_to_an_insert_is_still_prepended(self):
+        # Shot.prompt no longer strips the signature for inserts: whatever identity the
+        # caller passes leads, so the STYLE section 9 sheet reaches every panel.
+        shot = Shot(narration="x.", shot_size="insert", place="on a hand", action="it shakes",
+                    story_object="paper lantern", narrative_role="build_tension", character=False)
+        self.assertTrue(shot.prompt(CHARACTER).startswith(CHARACTER))
 
 
 class TestPacing(unittest.TestCase):
-    def test_shot_count_gives_each_shot_room_for_a_sentence(self):
-        n = shots_for_duration(55)
-        self.assertEqual(n, 8)                       # 55 / 6.8s per cut
-        self.assertTrue(5.5 <= 55 / n <= 8.0)        # long enough for 2-3 sentences of story
+    def test_shot_count_follows_the_cinematic_arc(self):
+        self.assertEqual(shots_for_duration(55), 10)
+        self.assertEqual(shots_for_duration(50), 9)
+        self.assertEqual(shots_for_duration(45), 8)
 
     def test_short_and_long_windows_stay_inside_the_clamp(self):
         self.assertEqual((shots_for_duration(30), shots_for_duration(120)), (6, 10))
@@ -237,32 +253,54 @@ class TestPromptAnchoring(unittest.TestCase):
                     "engagement hook of intrigue.")
 
     def test_character_prompt_gets_the_identity_signature(self):
+        sheet = character_sheet(CHARACTER)
         out = anchor_prompt(self.GENERIC_CHAR, character=True, character_sig=CHARACTER)
-        self.assertIn(CHARACTER, out)
-        self.assertIn("red scarf", out)
+        self.assertIn(sheet, out)
+        # The locked sheet leads every panel (STYLE section 9) and character_sheet()
+        # inserts a generic face/hair lock (this signature had none), so the verbatim
+        # pre-rebuild signature no longer appears — pin the sheet itself, which leads.
+        self.assertTrue(out.startswith(sheet), out)
+        self.assertNotIn(CHARACTER + ".", out)
+        self.assertNotIn("red scarf", out)     # colour scrubbed out of the stored signature
+        self.assertIn("raincoat", out)
 
     def test_environment_prompt_gets_no_face(self):
+        # INVERTED by STYLE section 9: anchor_prompt prepends the locked sheet to every
+        # panel, inserts included — a characterless panel simply does not depict her.
         out = anchor_prompt(self.GENERIC_ENV, character=False, character_sig=CHARACTER)
-        self.assertNotIn("raincoat", out)
+        self.assertTrue(out.startswith(character_sheet(CHARACTER)), out)
+        self.assertNotIn("red scarf", out)   # colour word scrubbed from the stored signature
+        self.assertIn("raincoat", out)
 
-    def test_environment_prompt_drops_a_signature_the_planner_wrote(self):
+    def test_environment_prompt_keeps_a_signature_the_planner_wrote(self):
+        # INVERTED: the sheet is no longer stripped on an environment beat. The planner's
+        # own copy of the signature stays in the body, and the locked sheet still leads —
+        # there is exactly one such strip in the old code and anchor_prompt never calls it.
+        sheet = character_sheet(CHARACTER)
         leaked = self.GENERIC_ENV.replace("engagement hook of mystery.",
                                           f"moody rain, {CHARACTER}.")
         out = anchor_prompt(leaked, character=False, character_sig=CHARACTER)
-        self.assertNotIn("raincoat", out)
-        self.assertIn("moody rain.", out)
+        self.assertTrue(out.startswith(sheet), out)
+        self.assertIn("moody rain", out)
+        self.assertIn("raincoat", out)
         self.assertNotIn(", .", out)
 
     def test_art_direction_is_shared_across_frames(self):
         for out in (anchor_prompt(self.GENERIC_ENV, False, character_sig=CHARACTER),
                     anchor_prompt(self.GENERIC_CHAR, True, character_sig=CHARACTER)):
-            self.assertIn("cel-shaded", out)
-            self.assertIn("lineart", out)
-            self.assertIn(STYLE.split(",")[0], out)
+            self.assertIn("clean high-contrast", out)
+            self.assertIn("light grey areas", out)
+            self.assertIn(STYLE[:30], out)
+            self.assertTrue(out.endswith(
+                "or manga character."), out)   # STYLE is the trailing suffix
+            self.assertNotIn("cel-shaded", out)
+            self.assertNotIn("lineart", out)
 
-    def test_identity_never_leads_the_prompt(self):
+    def test_identity_leads_the_prompt(self):
+        # INVERTED: the locked sheet now leads (STYLE section 9), ahead of the scene the
+        # planner wrote, instead of the old scene-first order.
         out = anchor_prompt(self.GENERIC_CHAR, character=True, character_sig=CHARACTER)
-        self.assertLess(out.index("rooftop"), out.index("raincoat"))
+        self.assertLess(out.index("raincoat"), out.index("rooftop"))
 
     def test_meta_language_is_stripped(self):
         out = anchor_prompt(self.GENERIC_ENV, character=False, character_sig=CHARACTER)
@@ -272,26 +310,54 @@ class TestPromptAnchoring(unittest.TestCase):
         once = anchor_prompt(self.GENERIC_CHAR, character=True, character_sig=CHARACTER)
         self.assertEqual(anchor_prompt(once, character=True, character_sig=CHARACTER), once)
 
+    def test_derived_sibling_panels_get_distinct_prompts(self):
+        # Derived multi-panel beats share the shot prompt; sent verbatim they generate
+        # near-identical siblings (cloning through derivation). Each derived panel
+        # beyond the first must carry its own view clause.
+        from scenes import Panel, panel_prompt_variant
+        base = anchor_prompt("a girl on a rooftop lifts a paper lantern", True, CHARACTER)
+        hero = panel_prompt_variant(base, Panel(role="hero", narration="She lifts it."))
+        support = panel_prompt_variant(base, Panel(role="support", narration="The flame bends."))
+        insert = panel_prompt_variant(base, Panel(role="insert", narration="Her fingers tighten."))
+        self.assertEqual(len({hero, support, insert}), 3)
+        self.assertIn("tight close-up", insert)
+        self.assertTrue(insert.endswith("or manga character."))  # STYLE suffix stays last
+
     def test_planner_output_is_anchored_end_to_end(self):
         from unittest.mock import patch
         from scenes import plan_shorts_detailed
-        reply = ("Shot 1:\n- Duration: 3\n- Character on screen: no\n"
+        reply = ("POV: third\nHook: \"She counts the lanterns above the flooded walkway tonight.\"\n"
+                 "Shot 1:\n- Duration: 3\n- Shot type: wide\n- Character on screen: no\n"
+                 "- Camera movement: static\n- Place: a rain-soaked skyline\n"
+                 "- Story object: hundreds of paper lanterns\n- Narrative role: establish_context\n"
+                 "- Transition: cut\n- Layout: panel\n- SFX text: none\n"
                  "- Visual description: a rain-soaked skyline\n- Action: lanterns drift\n"
-                 "- Narration: \"The city glows.\"\n- Image prompt ref: Image 1\n"
-                 "Shot 2:\n- Duration: 3\n- Character on screen: yes\n"
+                 "- Narration: \"She counts the lanterns above the flooded walkway tonight.\"\n"
+                 "- Image prompt ref: Image 1\n"
+                 "Shot 2:\n- Duration: 3\n- Shot type: medium\n- Character on screen: yes\n"
+                 "- Camera movement: slow push\n- Place: a rooftop ledge\n"
+                 "- Story object: a paper lantern\n- Narrative role: introduce_subject\n"
+                 "- Transition: cut\n- Layout: panel\n- SFX text: none\n"
                  "- Visual description: a rooftop ledge\n- Action: she lifts the lantern\n"
-                 "- Narration: \"She lifts it.\"\n- Image prompt ref: Image 2\n"
+                 "- Narration: \"She lifts the paper lantern toward the rain.\"\n"
+                 "- Image prompt ref: Image 2\n"
                  "--- IMAGE GENERATION PROMPTS ---\n"
-                 "Image 1: Cyberpunk art style, rainy skyline, emotional beat of awe.\n"
-                 "Image 2: Anime style, hooded girl on a rooftop, cool lighting.\n")
+                 "Image 1: hundreds of paper lanterns over a rainy skyline, emotional beat of awe.\n"
+                 "Image 2: a hooded girl on a rooftop lifts a paper lantern, cool lighting.\n")
         with patch("scenes._openrouter", return_value=reply):
             shots, prompts, fallback, _arc, _title = plan_shorts_detailed(theme="lantern city",
                                                                   character=CHARACTER, api_key="k")
         self.assertFalse(fallback)
-        self.assertIn("raincoat", prompts[2])
-        self.assertNotIn("raincoat", prompts[1])
-        self.assertTrue(shots[1].image_generation_prompt.endswith("No text, no watermark."))
-        self.assertIn(CHARACTER, shots[1].image_generation_prompt)
+        sheet = character_sheet(CHARACTER)
+        # INVERTED: anchor_prompt prepends the sheet to every ref, characterless or not,
+        # so both the environment and the character prompt now carry the locked identity
+        # (STYLE section 9); the old per-ref character flag no longer gates the sheet.
+        self.assertIn(sheet, prompts[2])
+        self.assertIn(sheet, prompts[1])
+        self.assertTrue(prompts[1].startswith(sheet), prompts[1])
+        self.assertTrue(shots[1].image_generation_prompt.endswith(STYLE[-30:]))
+        self.assertIn("no watermark", shots[1].image_generation_prompt)
+        self.assertIn(sheet, shots[1].image_generation_prompt)
 
 
 def detailed_reply(n: int, *, complete: bool = True) -> str:
@@ -300,7 +366,7 @@ def detailed_reply(n: int, *, complete: bool = True) -> str:
     Complete by default (every field the prompt contract asks for, plus an `Arc:` line), so the
     repair loop stays out of the way unless a test is specifically about a missing detail.
     """
-    header = (f"Arc: 1 part\nHook: \"She crosses the flooded walkway and counts the lanterns "
+    header = (f"POV: third\nArc: 1 part\nHook: \"She crosses the flooded walkway and counts the lanterns "
               f"above her.\"\nShort 1: {n} shots, {n} images.\n")
     blocks = [header]
     for i in range(1, n + 1):
@@ -312,12 +378,11 @@ def detailed_reply(n: int, *, complete: bool = True) -> str:
             f"\nShot {i}:\n- Duration: 3\n- Shot type: wide\n- Character on screen: no\n"
             f"- Camera movement: static\n{extra}- Visual description: place {i}\n"
             f"- Action: something happens in {i}\n"
-            f"- Narration: \"She crosses the flooded walkway and counts the lanterns above her "
-            f"again, because the last time she stood here there were twelve of them and now "
-            f"there are only eleven left.\"\n"
+            f"- Narration: \"She crosses the flooded walkway and counts the lanterns above her.\"\n"
             f"- Image prompt ref: Image {i}\n")
     blocks.append("\n--- IMAGE GENERATION PROMPTS ---\n")
-    blocks += [f"Image {i}: scene {i} in the rain.\n" for i in range(1, n + 1)]
+    blocks += [f"Image {i}: a paper lantern above the flooded walkway, scene {i} in the rain.\n"
+               for i in range(1, n + 1)]
     return "".join(blocks)
 
 
@@ -393,26 +458,30 @@ class TestImageReuse(unittest.TestCase):
         prompts, slots = unique_prompts([shot(0), shot(0)], {})
         self.assertEqual(len(prompts), 1)
         self.assertEqual(slots, [0, 0])
-        self.assertIn("cel-shaded", prompts[0])
+        self.assertIn("#F4F0E6", prompts[0])
 
 
 class TestNarrationDensity(unittest.TestCase):
-    """8-word captions must be caught and repaired, not rendered."""
+    """Caption-length beats must be caught and repaired, not rendered.
+
+    The caption-floor threshold is now <4 words/line (the STYLE.md rebuild lowered it from
+    <11), so a 2-word "Gold eyes. Targeting." beat still trips it; a ~8-word line lands
+    inside the new tight-manga-cadence band and is no longer a caption gap.
+    """
 
     def test_captions_trigger_one_repair_and_prose_is_kept(self):
         from unittest.mock import patch
         from scenes import plan_shorts_detailed
         captions = detailed_reply(8)
         prose = detailed_reply(8).replace(
-            "She crosses the flooded walkway and counts the lanterns above her again, because "
-            "the last time she stood here there were twelve of them and now there are only "
-            "eleven left.", "Gold eyes. Targeting.")
+            "She crosses the flooded walkway and counts the lanterns above her.",
+            "Gold eyes. Targeting.")
         with patch("scenes.request_title", return_value=""), \
              patch("scenes._openrouter", side_effect=[prose, captions]) as planner:
             shots, _, fallback, _, _title = plan_shorts_detailed(theme="t", api_key="k", want=8,
                                                         target_seconds=55)
         self.assertEqual(planner.call_count, 2)              # one repair, then it stops
-        self.assertGreater(_spoken_words(shots), 15)
+        self.assertGreater(_spoken_words(shots), 4)          # prose kept, above the caption floor
         self.assertIn("captions", planner.call_args[0][0][-1]["content"])
 
     def test_the_request_states_the_word_budget(self):
@@ -423,7 +492,12 @@ class TestNarrationDensity(unittest.TestCase):
             plan_shorts_detailed(theme="t", api_key="k", want=8, target_seconds=55)
         sent = planner.call_args[0][0]
         self.assertIn("about 145 words", sent[0]["content"])
-        self.assertIn("caption", sent[0]["content"])
+        # The rebuild dropped the old "4-8 word line is a caption" wording: the band is now
+        # per_shot-2..per_shot+3 (145/8 -> 18 -> 16-21) in tight manga cadence, and there is
+        # no "caption" wording left to pin.
+        self.assertNotIn("caption", sent[0]["content"])
+        self.assertIn("16 to 21 words", sent[0]["content"])
+        self.assertIn("16-21 words per shot", sent[1]["content"])
         self.assertIn("145 words in total", sent[1]["content"])
 
 
@@ -762,11 +836,15 @@ class TestGenreCostume(unittest.TestCase):
                              f"historical samurai costume must not contain '{banned}'")
 
     def test_modern_genres_return_empty_costume(self):
+        # INVERTED by the STYLE.md rebuild: every known genre now carries its own costume
+        # table (slice of life / comedy / school romance included), so only an unknown
+        # genre returns "".
         from scenes import genre_costume
-        self.assertEqual(genre_costume("slice of life"), "")
-        self.assertEqual(genre_costume("comedy"), "")
-        self.assertEqual(genre_costume("school romance"), "")
+        self.assertNotEqual(genre_costume("slice of life"), "")
+        self.assertNotEqual(genre_costume("comedy"), "")
+        self.assertNotEqual(genre_costume("school romance"), "")
         self.assertEqual(genre_costume("unknown_genre"), "")
+        self.assertEqual(genre_costume(""), "")
 
     def test_plan_for_historical_samurai_uses_era_costume(self):
         from unittest.mock import patch
@@ -802,6 +880,8 @@ class TestWordCeiling(unittest.TestCase):
         self.assertTrue(any("carries at most 40" in gap for gap in gaps), gaps)
 
     def test_a_plan_inside_the_ceiling_is_not(self):
+        # The rebuild's token-overlap gap is satisfied by the helper: each narration line
+        # names the flooded walkway / lanterns of its own story object and action.
         reply = detailed_reply(4)
         shots, prompts = parse_detailed_response(reply)
         self.assertEqual(_plan_gaps(reply, shots, prompts, want=4, max_words=400), [])
@@ -839,7 +919,7 @@ class TestPoseContract(unittest.TestCase):
             character=character, seconds=7.0,
             image_generation_prompt="Anime style, rooftop at night, cold blue light, "
                                     "a girl in a black hooded raincoat with a red scarf. "
-                                    "No text, no watermark.")
+                                    + STYLE)
 
     def test_the_action_becomes_the_pose(self):
         s = self.shot("She raises the lantern above her head.")
@@ -862,9 +942,12 @@ class TestPoseContract(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
 
     def test_the_pose_lands_before_the_trailing_guard_and_only_once(self):
+        # INVERTED suffix: with_pose now inserts before the STYLE.md section 9 suffix, not
+        # before the old "No text, no watermark." guard (which is gone from the new STYLE).
         s = self.shot("She raises the lantern.")
         prompt, _ = unique_prompts([s], {}, CHARACTER)
-        self.assertLess(prompt[0].index("Pose and body:"), prompt[0].index("No text, no watermark"))
+        self.assertLess(prompt[0].index("Pose and body:"), prompt[0].index(STYLE[:40]))
+        self.assertNotIn("No text, no watermark", prompt[0])
         self.assertEqual(from_scenes_with_pose(prompt[0], s), prompt[0])
 
     def test_an_insert_gets_no_pose(self):

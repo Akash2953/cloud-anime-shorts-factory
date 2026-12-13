@@ -12,8 +12,10 @@ This module tightens that to one contract:
   spec window) apart, spoken or silent alike.
 - **Timestamps.** Every beat — spoken or silent — gets a `Beat` entry whose
   start/end are sample-accurate at 24 kHz, so the renderer can cut panels to the
-  actual voice track instead of planned guesses. A spoken beat lasts exactly its
-  narration segment (the narration is never time-scaled to fit a plan); a silent
+  actual voice track instead of planned guesses. A spoken beat spans its exact
+  narration segment PLUS the following pause (clip + gap), so the renderer's
+  per-beat frame count matches the audio track sample-for-sample and the voice
+  can never drift or be cut off (the narration is never time-scaled); a silent
   beat holds its planned `seconds`, with a `quiet_ma` beat clamped into the
   0.8-1.2 s "ma" (held emotional pause) window.
 - **Foley at exact timestamps.** Sound cues are synthesized in NumPy (no sample
@@ -38,13 +40,27 @@ from audio import SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 
-# Spec windows the global constraints pin down.
-GAP_MIN_S, GAP_MAX_S = 0.10, 0.15
+# Spec windows the global constraints pin down (STYLE.md rebuild §5; brief: 0.30s).
+GAP_MIN_S, GAP_MAX_S = 0.25, 0.45
+DEFAULT_GAP_S = 0.30
 QUIET_MIN_S, QUIET_MAX_S = 0.8, 1.2
+INTRO_MIN_S, INTRO_MAX_S = 1.5, 2.0   # intro_montage silent hold window
+
+_QUIET_LAYOUTS = ("silent_beat", "quiet_ma")
+
+# VO warmth chain (spec §6): highpass rumble -> low-shelf warmth -> gentle compression.
+# Applied to the voice leg in BOTH graphs, before loudnorm. music.mix_graph carries the
+# identical chain string so the two graphs cannot drift apart on VO treatment.
+VO_CHAIN = (
+    "highpass=f=70,"
+    "equalizer=f=150:t=q:w=1:g=3,"
+    "acompressor=threshold=-18dB:ratio=3:attack=10:release=80"
+)
 
 # Music bed defaults, mirroring music.mix_graph so the manga path and the
-# legacy path duck identically.
-MUSIC_DB = -18.0
+# legacy path duck identically. -26 dB: a quiet ambient bed under the voice,
+# never a loud humming drone competing with the narration.
+MUSIC_DB = -26.0
 FADE_IN_S = 1.5
 FADE_OUT_S = 2.5
 DUCK_THRESHOLD = 0.04
@@ -57,12 +73,37 @@ OUTPUT_RATE = 44100
 
 @dataclass
 class Beat:
-    """One shot's span in the final track, sample-accurate at 24 kHz."""
+    """One panel's span in the final track, sample-accurate at 24 kHz.
+
+    A shot with an explicit multi-panel page expands into one Beat per panel
+    (panel_index 0..n-1, all sharing shot_index); a legacy single-panel shot is
+    one Beat with panel_index 0. `frame_index` addresses the distinct panel image
+    in the renderer's frames list (expanded timeline: one image per beat).
+
+    Span contract (bug fix 3): for a spoken beat, [start_s, end_s) covers the
+    exact TTS clip PLUS the following 0.35s pause — `clip_s` is the measured clip
+    duration, so the renderer emits frames for the full span and the next beat
+    (or the TO BE CONTINUED card) starts only after the voice has finished.
+    """
 
     start_s: float
     end_s: float
     shot_index: int
-    is_quiet: bool  # this shot's layout == "quiet_ma": the intentional held pause
+    is_quiet: bool  # this shot's layout is silent_beat/quiet_ma: the intentional held pause
+    panel_index: int = 0
+    frame_index: int = 0
+    clip_s: float = 0.0   # measured TTS clip duration inside this span (0 = silent)
+    # Grouped-beat snapshots (dynamic choreography): all panel frames in this beat,
+    # the shot's layout/mood at build time, and the beat's global sequence number.
+    frame_indices: tuple = ()
+    layout: str = ""
+    mood: str = ""
+    global_index: int = 0
+
+    @property
+    def pause_s(self) -> float:
+        """Trailing pause inside this beat's span (span minus the spoken clip)."""
+        return max(0.0, (self.end_s - self.start_s) - self.clip_s)
 
 
 @dataclass
@@ -78,65 +119,173 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+def _shot_panels(shot) -> list:
+    """The panel list a shot expands into (derived single hero panel when unstated)."""
+    if hasattr(shot, "panels_list"):
+        try:
+            panels = shot.panels_list()
+            if panels:
+                return list(panels)
+        except Exception:
+            pass
+    narration = getattr(shot, "narration", "") or ""
+    return [type("P", (), {"narration": narration,
+                            "speech": getattr(shot, "speech", "")})()]
+
+
 def build_timeline(
     shots: list,
-    voiced: list[np.ndarray],
+    voiced: list[np.ndarray] | None = None,
     *,
-    gap_s: float = 0.12,
+    gap_s: float = DEFAULT_GAP_S,
     tail_s: float = 0.6,
     quiet_hold: float = 1.0,
+    panel_segments: list[np.ndarray] | None = None,
 ) -> Timeline:
-    """Lay the spoken segments onto the full shot list with tight gaps.
+    """Lay narration onto the panel-expanded shot list with dramatic gaps.
 
-    `voiced` holds the narration segments for the spoken beats, in spoken order
-    (the same zip convention as `orchestrator.beat_track`: spoken beats are
-    `shots` whose `.speech` is non-empty). Every shot — spoken or silent —
-    becomes a `Beat`, so the renderer can time panels to the whole timeline.
+    Two segment conventions, both supported:
 
-    A spoken beat lasts exactly its segment (never time-scaled). A silent beat
-    holds its planned `shot.seconds`; a `quiet_ma` beat is clamped into the
-    0.8-1.2 s window (`quiet_hold` stands in when the plan stated no duration).
-    One `tail_s` pad closes the track.
+    - ``panel_segments`` (new): one segment per SPOKEN PANEL across all shots, in
+      order. Multi-panel shots expand into one Beat per panel, each Beat carrying
+      its own distinct frame_index.
+    - ``voiced`` (legacy): one segment per spoken SHOT; each shot is one Beat.
+
+    A spoken beat spans its exact segment PLUS the following gap (clip + pause,
+    never time-scaled, never estimated): the renderer's frames for that beat run
+    for the full span, so audio and picture cannot drift apart and the final
+    card starts only after the last voice line. A silent beat holds its planned
+    seconds; a `quiet_ma` beat is clamped into the 0.8-1.2 s "ma" window. Gaps
+    sit in the 0.25-0.45 s STYLE window. One tail pad closes the track.
     """
     if not _clamp(gap_s, GAP_MIN_S, GAP_MAX_S) == gap_s:
-        logger.warning("gap_s=%.3f outside the 0.10-0.15 s spec window; clamping", gap_s)
+        logger.warning("gap_s=%.3f outside the 0.25-0.45 s spec window; clamping", gap_s)
         gap_s = _clamp(gap_s, GAP_MIN_S, GAP_MAX_S)
-
-    spoken = [i for i, shot in enumerate(shots) if shot.speech]
-    if len(voiced) != len(spoken):
-        raise ValueError(
-            f"{len(voiced)} voiced segment(s) for {len(spoken)} spoken beat(s)")
 
     gap_n = int(round(gap_s * SAMPLE_RATE))
     parts: list[np.ndarray] = []
     beats: list[Beat] = []
     cursor = 0  # in samples
+    frame_index = 0
 
-    segments = dict(zip(spoken, (np.asarray(v, dtype=np.float32) for v in voiced)))
-    for index, shot in enumerate(shots):
-        if index:  # the gap belongs before every beat but the first
-            parts.append(np.zeros(gap_n, dtype=np.float32))
-            cursor += gap_n
-        start = cursor
-        if index in segments:
-            seg = segments[index]
-        else:
-            hold = shot.seconds
-            if shot.layout == "quiet_ma":
-                # The intentional "ma": a held pause, never a flash and never a
-                # dead stretch. The plan's seconds are honoured when they land
-                # in the window; `quiet_hold` stands in for an unstated one.
-                hold = _clamp(hold if hold > 0 else quiet_hold, QUIET_MIN_S, QUIET_MAX_S)
-                if not QUIET_MIN_S <= shot.seconds <= QUIET_MAX_S and shot.seconds > 0:
-                    logger.info("quiet_ma beat planned at %.2fs; held %.2fs",
-                                shot.seconds, hold)
-            seg = np.zeros(int(round(hold * SAMPLE_RATE)), dtype=np.float32)
-        parts.append(seg)
-        cursor += seg.size
-        beats.append(Beat(start_s=start / SAMPLE_RATE,
-                          end_s=cursor / SAMPLE_RATE,
-                          shot_index=index,
-                          is_quiet=shot.layout == "quiet_ma"))
+    def _shot_layout(shot):
+        try:
+            from scenes import _migrate_layout
+            return _migrate_layout(getattr(shot, "layout", "panel") or "panel")
+        except Exception:
+            return getattr(shot, "layout", "panel") or "panel"
+
+    def _shot_groups(shot):
+        try:
+            from scenes import group_panels
+            groups = group_panels(shot)
+            if groups:
+                return groups
+        except Exception:
+            pass
+        return [[p] for p in _shot_panels(shot)]
+
+    if panel_segments is not None:
+        segments_list = [np.asarray(v, dtype=np.float32) for v in panel_segments]
+        segments_iter = iter(segments_list)
+        for index, shot in enumerate(shots):
+            layout = _shot_layout(shot)
+            grouped = layout not in ("panel",)
+            for group in _shot_groups(shot):
+                start = cursor
+                # Group speech: grouped beats speak the joined sentence once;
+                # expanded beats speak this panel's fragment.
+                if grouped:
+                    speech = getattr(shot, "speech", "") or ""
+                else:
+                    speech = getattr(group[0], "speech", "") or ""
+                if speech:
+                    try:
+                        seg = next(segments_iter)
+                    except StopIteration:
+                        raise ValueError("panel_segments exhausted before all spoken beats")
+                    clip_s = seg.size / SAMPLE_RATE
+                else:
+                    hold = float(getattr(shot, "seconds", 3.0) or 3.0)
+                    if layout == "intro_montage":
+                        planned = sum(float(getattr(p, "hold_s", 0.0) or 0.0) for p in group)
+                        hold = _clamp(planned if planned > 0 else hold,
+                                      INTRO_MIN_S, INTRO_MAX_S)
+                    elif layout in _QUIET_LAYOUTS:
+                        hold = _clamp(hold if hold > 0 else quiet_hold,
+                                      QUIET_MIN_S, QUIET_MAX_S)
+                    seg = np.zeros(int(round(hold * SAMPLE_RATE)), dtype=np.float32)
+                    clip_s = 0.0
+                parts.append(seg)
+                cursor += seg.size
+                # The pause belongs INSIDE this beat's span (after its clip), so the
+                # renderer's frame count for the beat matches the audio exactly.
+                if speech:
+                    parts.append(np.zeros(gap_n, dtype=np.float32))
+                    cursor += gap_n
+                indices = tuple(range(frame_index, frame_index + len(group)))
+                beats.append(Beat(start_s=start / SAMPLE_RATE,
+                                  end_s=cursor / SAMPLE_RATE,
+                                  shot_index=index,
+                                  is_quiet=layout in _QUIET_LAYOUTS,
+                                  panel_index=0,
+                                  frame_index=indices[0] if indices else frame_index,
+                                  clip_s=clip_s,
+                                  frame_indices=indices,
+                                  layout=layout,
+                                  mood=getattr(shot, "mood", "") or "",
+                                  global_index=len(beats)))
+                frame_index += len(group)
+        # Any leftover segments mean the caller voiced more than the plan has.
+        try:
+            next(segments_iter)
+            raise ValueError("more panel_segments than spoken beats")
+        except StopIteration:
+            pass
+    else:
+        voiced = list(voiced or [])
+        spoken = [i for i, shot in enumerate(shots) if shot.speech]
+        if len(voiced) != len(spoken):
+            raise ValueError(
+                f"{len(voiced)} voiced segment(s) for {len(spoken)} spoken beat(s)")
+        segments = dict(zip(spoken, (np.asarray(v, dtype=np.float32) for v in voiced)))
+        for index, shot in enumerate(shots):
+            start = cursor
+            if index in segments:
+                seg = segments[index]
+                clip_s = seg.size / SAMPLE_RATE
+            else:
+                hold = float(getattr(shot, "seconds", 3.0) or 3.0)
+                if _shot_layout(shot) == "intro_montage":
+                    planned = sum(float(getattr(p, "hold_s", 0.0) or 0.0)
+                                  for p in _shot_panels(shot))
+                    hold = _clamp(planned if planned > 0 else hold,
+                                  INTRO_MIN_S, INTRO_MAX_S)
+                elif _shot_layout(shot) in _QUIET_LAYOUTS:
+                    hold = _clamp(hold if hold > 0 else quiet_hold,
+                                  QUIET_MIN_S, QUIET_MAX_S)
+                    if not QUIET_MIN_S <= shot.seconds <= QUIET_MAX_S and shot.seconds > 0:
+                        logger.info("quiet beat planned at %.2fs; held %.2fs",
+                                    shot.seconds, hold)
+                seg = np.zeros(int(round(hold * SAMPLE_RATE)), dtype=np.float32)
+                clip_s = 0.0
+            parts.append(seg)
+            cursor += seg.size
+            if clip_s > 0:
+                parts.append(np.zeros(gap_n, dtype=np.float32))
+                cursor += gap_n
+            beats.append(Beat(start_s=start / SAMPLE_RATE,
+                              end_s=cursor / SAMPLE_RATE,
+                              shot_index=index,
+                              is_quiet=_shot_layout(shot) in _QUIET_LAYOUTS,
+                              panel_index=0,
+                              frame_index=frame_index,
+                              clip_s=clip_s,
+                              frame_indices=(frame_index,),
+                              layout=_shot_layout(shot),
+                              mood=getattr(shot, "mood", "") or "",
+                              global_index=len(beats)))
+            frame_index += 1
 
     tail_n = int(round(tail_s * SAMPLE_RATE))
     parts.append(np.zeros(tail_n, dtype=np.float32))
@@ -144,6 +293,35 @@ def build_timeline(
     track = (np.concatenate(parts) if parts
              else np.zeros(0, dtype=np.float32)).astype(np.float32, copy=False)
     return Timeline(track=track, beats=beats, total_s=track.size / SAMPLE_RATE)
+
+
+def format_timing_report(timeline: Timeline, texts: list[str] | None = None) -> str:
+    """Human-verifiable A/V timing table: exact measured clip duration per beat
+    alongside its assigned [start, end) window. Printed before every render so
+    sync drift is visible in the log instead of discovered in the upload."""
+    lines = ["A/V timing (exact TTS clip durations; beat span = clip + pause):"]
+    for i, beat in enumerate(timeline.beats):
+        text = ""
+        if texts and beat.shot_index < len(texts):
+            text = f"  {str(texts[beat.shot_index])[:48]!r}"
+        frames = beat.frame_indices or (beat.frame_index,)
+        if len(frames) > 1:
+            fdesc = f"frames {frames[0]}-{frames[-1]}"
+        else:
+            fdesc = f"frame {frames[0]}" if frames else "frame -"
+        lines.append(
+            f"  beat {i + 1:>2} (shot {beat.shot_index + 1}, panel {beat.panel_index + 1}, "
+            f"{beat.layout or 'panel'}, {fdesc}): "
+            f"clip={beat.clip_s:.3f}s beat={beat.start_s:.3f}-{beat.end_s:.3f}s "
+            f"pause={beat.pause_s:.3f}s{text}"
+        )
+    lines.append(
+        f"  total={timeline.total_s:.3f}s "
+        f"(last voice ends at {timeline.beats[-1].end_s - timeline.beats[-1].pause_s:.3f}s; "
+        f"TO BE CONTINUED card starts at {timeline.beats[-1].end_s:.3f}s)"
+        if timeline.beats else "  total=0.000s (no beats)"
+    )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +381,48 @@ def _paper_swish(rng) -> np.ndarray:
     return (out * envelope / (np.abs(out).max() or 1.0) * 0.35).astype(np.float32)
 
 
+def _thud(rng) -> np.ndarray:
+    """Deep montage slam: lower and longer than panel_slam (50 Hz, 0.18 s)."""
+    return _thump(50.0, 0.18, 30.0, 0.95, 0.7, rng)
+
+
+def _chime() -> np.ndarray:
+    """Glint chime for キラッ (pip pop): sine partials with exponential decay."""
+    seconds = 0.6
+    n = int(round(seconds * SAMPLE_RATE))
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    out = np.zeros(n)
+    for freq, amp in ((1568.0, 0.5), (2093.0, 0.35), (2637.0, 0.22)):
+        out += amp * np.sin(2 * np.pi * freq * t) * np.exp(-t * 7.0)
+    return out.astype(np.float32)
+
+
+def _crackle(rng) -> np.ndarray:
+    """Electric crackle for バチッ (eye-strip zap): short highpassed impulses."""
+    seconds = 0.25
+    n = int(round(seconds * SAMPLE_RATE))
+    noise = rng.standard_normal(n) * np.exp(-np.arange(n) / (n / 5.0))
+    sos = signal.butter(2, 2500.0, btype="highpass", fs=SAMPLE_RATE, output="sos")
+    out = signal.sosfilt(sos, noise).astype(np.float64)
+    # Sparkle transient on top.
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    out += 0.5 * np.sin(2 * np.pi * 3400.0 * t) * np.exp(-t * 18.0)
+    return (out / (np.abs(out).max() or 1.0) * 0.6).astype(np.float32)
+
+
+def _resolve_chord() -> np.ndarray:
+    """Clean resolving pad for the end card: A-minor tones easing to major (1.8 s)."""
+    seconds = 1.8
+    n = int(round(seconds * SAMPLE_RATE))
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    envelope = np.sin(np.pi * np.clip(t / seconds, 0, 1)) ** 0.7
+    out = np.zeros(n)
+    for freq in (220.0, 261.63, 329.63, 440.0):
+        out += 0.3 * np.sin(2 * np.pi * freq * t)
+    out *= envelope
+    return np.tanh(out * 1.4).astype(np.float32) * 0.7
+
+
 def _riser() -> np.ndarray:
     """200 -> 2000 Hz over 1.5 s, rising in volume into the beat it ends on."""
     seconds = 1.5
@@ -217,9 +437,14 @@ def _riser() -> np.ndarray:
 _FOLEY_SYNTH = {
     "panel_slam": lambda rng: _panel_slam(rng),
     "paper_swish": lambda rng: _paper_swish(rng),
+    "whoosh": lambda rng: _paper_swish(rng),   # alias: panel slide whoosh
     "heartbeat": lambda rng: _heartbeat(rng),
     "sub_hit": lambda rng: _sub_hit(),
     "riser": lambda rng: _riser(),
+    "thud": lambda rng: _thud(rng),
+    "chime": lambda rng: _chime(),
+    "crackle": lambda rng: _crackle(rng),
+    "resolve_chord": lambda rng: _resolve_chord(),
 }
 
 
@@ -263,7 +488,7 @@ def foley(timeline: Timeline, *, sfx_events: list[tuple[float, str]],
 
 _VOICE_STEREO = (
     "aresample={rate},pan=stereo|c0=c0|c1=c0,apad,atrim=0:duration={dur:.3f},"
-    "asetpts=PTS-STARTPTS"
+    "asetpts=PTS-STARTPTS," + VO_CHAIN
 )
 
 _VOICE_ONLY_GRAPH = (

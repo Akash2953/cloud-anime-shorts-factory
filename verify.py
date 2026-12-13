@@ -17,10 +17,10 @@ from pathlib import Path
 
 import gemini
 from agnes import image_models as agnes_image_models
-from audio import SAMPLE_RATE, Narration, join_with_gaps, write_wav
+from audio import SAMPLE_RATE, Narration, write_wav
 from config import load_config
 from images import KLEIN, SCHNELL, image_ext, load_frames, produce_images
-from render import render_narration
+from manga_renderer import render_manga
 from scenes import Shot, make_character, plan_shots, shots_for_duration
 
 BUILD = Path("build")
@@ -143,16 +143,15 @@ def main() -> int:
     # read, so this check has to measure the same thing the render will.
     segments = [narration.wav(b) for b in beats]
     speech = sum(len(s) for s in segments) / SAMPLE_RATE
-    audio, starts = join_with_gaps(segments, gap_seconds=GAP)
-    audio_path = write_wav(BUILD / "narration_check.wav", audio)
+    from audio_mixer import build_timeline
+    timeline = build_timeline(shots, segments)
+    audio_path = write_wav(BUILD / "narration_check.wav", timeline.track)
     cut_rate = (speech + gaps) / len(beats)
     record("narration", 1.5 <= cut_rate <= 6.0,
            f"{speech:.2f}s speech at natural pace, ~{cut_rate:.1f}s per cut over {len(beats)} cuts")
 
     # 4. Render ---------------------------------------------------------------
-    durations = [len(s) / SAMPLE_RATE + GAP for s in segments]
-    durations[-1] = durations[-1] - GAP + 0.6
-    ok = render_narration(frames, durations, audio_path, VIDEO)
+    ok = render_manga(shots, frames, timeline, audio_path, VIDEO, workers=1)
     if not ok or not VIDEO.exists():
         record("render", False, "ffmpeg produced no output")
     else:
@@ -169,8 +168,8 @@ def main() -> int:
             "1080x1920": (v["width"], v["height"]) == (1080, 1920),
             f"<= {MAX_SECONDS:.0f}s": duration <= MAX_SECONDS + 0.5,
             "h264 yuv420p": v["codec_name"] == "h264" and v["pix_fmt"] == "yuv420p",
-            "aac stereo 48k": bool(a) and a["codec_name"] == "aac"
-                              and a["channels"] == 2 and int(a["sample_rate"]) == 48000,
+            "aac stereo 44.1k": bool(a) and a["codec_name"] == "aac"
+                              and a["channels"] == 2 and int(a["sample_rate"]) == 44100,
             "no bars": crop_box.startswith("1080:1920:0:0"),
             "cut every 1.5-6s": 1.5 <= duration / len(frames) <= 6.0,
         }

@@ -22,10 +22,7 @@ from scenes import character_gender, _template_shots
 CFG = {
     "KOKORO_VOICE": "af_heart", "PREFERRED_SECONDS": 55.0, "MIN_SECONDS": 45.0,
     "MAX_SECONDS": 75.0, "IMAGE_STRATEGY": "edit", "SERIES_PARTS": 1,
-    # These pipeline tests patch render_narration (legacy path); pin the engine so
-    # the manga default doesn't reroute them into a real render.
-    "RENDERER": "slideshow",
-    "CTA_SECONDS": 0, "MUSIC_ENABLED": False, "WORD_CAPTIONS": False,
+    "CTA_SECONDS": 0, "MUSIC_ENABLED": False,
 }
 
 
@@ -131,9 +128,14 @@ class TestPipelineAbortsOnAMissingLine(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
-        (self.dir / "build" / "frames").mkdir(parents=True)
-        for i in range(3):
-            (self.dir / "build" / "frames" / f"frame_{i}.jpg").write_bytes(b"\xff\xd8\xff\xe0jpeg")
+        # Real distinct portrait frames in this run's per-run directory (the
+        # pre-render gate refuses undecodable/MagicMock frames).
+        from PIL import Image as _Image
+        _frames = self.dir / "build" / "frames" / "2026-01-01-p1-edit"
+        _frames.mkdir(parents=True)
+        for i in range(8):
+            arr = np.random.default_rng(i).integers(0, 255, (600, 400, 3), dtype=np.uint8)
+            _Image.fromarray(arr).save(_frames / f"frame_{i}.png")
         self.cwd = os.getcwd()
         os.chdir(self.dir)
         self._backoff = audio.LINE_BACKOFF_S
@@ -158,7 +160,7 @@ class TestPipelineAbortsOnAMissingLine(unittest.TestCase):
              patch("orchestrator.load_state", return_value=state), \
              patch("orchestrator.resolve_part", return_value=(shots, 1, 1, state)), \
              patch("orchestrator.Narration", return_value=narration), \
-             patch("orchestrator.render_narration", return_value=True) as mocked:
+             patch("manga_renderer.render_manga", return_value=True) as mocked:
             run_pipeline(render_only=True, reuse_frames=True)
         return mocked
 
@@ -180,7 +182,13 @@ class TestPipelineAbortsOnAMissingLine(unittest.TestCase):
         kokoro = ScriptedKokoro(silent_voices={CTA_VOICE})
         render = self._run(make_narration(kokoro), cfg_extra={"CTA_SECONDS": 4})
         self.assertTrue(render.called)
-        frames = render.call_args.args[0]
+        # render_manga(shots, panel_frames, timeline, ...): arg 0 is the shot list
+        # (the CTA shot stays in it for metadata filtering), arg 1 is the per-panel
+        # frame list the CTA beat was dropped from.
+        frames = render.call_args.args[1]
+        # 3 template shots derive 3 panels (layout-only derivation: ordinary beats
+        # are one panel each); the dropped CTA panel is absent, so exactly the
+        # story panels remain.
         self.assertEqual(len(frames), 3)                   # the CTA beat is gone, the story is not
 
 

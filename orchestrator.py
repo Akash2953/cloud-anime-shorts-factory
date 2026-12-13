@@ -1,9 +1,9 @@
-"""Daily production pipeline: narrated vertical short, one upload per day.
+"""Daily production pipeline: narrated vertical manga short, one upload per day.
 
     1. Pick the next narration part (a new multi-part series is created when none is pending)
-    2. Render one image per beat  (strategy: edit -> canonical frame + conditioned edits)
-    3. Kokoro narration, paced into the accepted duration window
-    4. Render: each image held for its own line, Ken Burns, AAC, loudness-normalised
+    2. Render one DISTINCT image per panel  (strategy: edit -> canonical frame + conditioned edits)
+    3. Kokoro narration (genre-matched voice/speed), panel-expanded timeline
+    4. Render: manga-panels compositor (screentone, lettering, foley+music mix), AAC, -14 LUFS
     5. Upload to YouTube as private
 
 Every stage degrades instead of crashing, so an unattended run either publishes or leaves
@@ -12,25 +12,24 @@ the queue untouched for tomorrow.
 
 import argparse
 import logging
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import numpy as np
 
-from audio import (AudioLineError, Narration, cta_voice, join_with_gaps, narrator_voice,
-                   write_wav, SAMPLE_RATE)
+from audio import (AudioLineError, Narration, write_wav, SAMPLE_RATE)
 from config import load_config, Limits
 from images import load_frames, produce_images
 from publish import exchange_refresh_token, upload_thumbnail, upload_video
-from render import render_narration
-# manga_renderer and audio_mixer are imported lazily so the slideshow path never pays
-# their import cost, and so a missing PIL/NumPy on a minimal CI image doesn't break startup.
-# captions is imported lazily inside run_pipeline; an offline or fast-iteration run that doesn't
-# have faster-whisper installed shouldn't pay its import cost on startup.
-from scenes import (MAX_PARTS, Shot, character_gender, genre_by_name, make_character, next_genre,
+# manga_renderer and audio_mixer are imported lazily inside run_pipeline so a missing
+# PIL/NumPy on a minimal CI image doesn't break startup (plan-only runs never render).
+from scenes import (MAX_PARTS, Shot, character_gender, collapse_to_budget, genre_by_name,
+                    make_character, next_genre,
                     migrate_character_signature, opening_line, plan_arc, plan_shorts_detailed,
                     reuse_image_refs, shots_for_duration, title_from_line, unique_prompts,
+                    voice_for_genre, cta_voice_for_genre,
                     _validate_title as validate_title,
                     validate_story_position, words_for_duration)
 from state import parse_state, save_state, today_key
@@ -38,28 +37,16 @@ from state import parse_state, save_state, today_key
 logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 logger = logging.getLogger(__name__)
 
-BEAT_GAP = 0.35      # breath between narration lines
+# Gaps now live in audio_mixer (0.25-0.45 s STYLE window); aliased for the word-ceiling
+# overhead arithmetic in resolve_part.
+BEAT_GAP = 0.30      # breath between panel beats (mirrors audio_mixer.DEFAULT_GAP_S)
 TAIL_HOLD = 0.6      # last frame held after the voice stops
 MIN_CUT = 0.8        # shortest a still may be held, so a silent beat cannot flash past
 
 
-# ---------------------------------------------------------------------------
-# Task 5: renderer dispatch helpers
-# ---------------------------------------------------------------------------
-
-def resolve_renderer(cfg: dict):
-    """Return the render callable selected by cfg["RENDERER"].
-
-    "manga" (default) → manga_renderer.render_manga
-    "slideshow"       → render.render_narration (legacy path)
-    anything else     → manga (safe fallback, same as the default)
-    """
-    name = str(cfg.get("RENDERER") or "manga").strip().lower()
-    if name == "slideshow":
-        return render_narration
-    # Lazy import so the manga engine is not loaded when the slideshow path is active.
-    from manga_renderer import render_manga
-    return render_manga
+# Katakana keyword -> foley synth (applied when no explicit cue is set).
+_FOLEY_FOR_SFX = (("ドォ", "sub_hit"), ("バチ", "crackle"), ("キラ", "chime"),
+                 ("ドン", "thud"), ("シーン", None))
 
 
 def sfx_events_for(
@@ -68,28 +55,134 @@ def sfx_events_for(
 ) -> list[tuple[float, str]]:
     """Build the foley cue list from the timeline + shot layouts.
 
-    Rules (plan §Task 5):
-    - panel_slam  at the start of every non-quiet beat
-    - heartbeat   at the start of every quiet beat (layout == "quiet_ma")
-    - sub_hit     at the start of every climax_burst beat
-    - riser       1.5 s before the start of every climax_burst beat (clamped to 0.0)
+    Layout-driven table (dynamic choreography), read from the Beat snapshots
+    (``beat.layout``) with shot fallback for legacy timelines:
+
+    - ``intro_montage``      thud at each panel slam (cumulative hold_s)
+    - ``title_hero_split``   paper_swish at beat start
+    - ``pip_inset``          paper_swish at start + chime at the inset pop
+    - ``sequential_triptych`` paper_swish at each word-share panel reveal
+    - ``speedline_eye_strip`` crackle near the start
+    - ``impact_beam_cut``    sub_hit at start + riser ending at start
+    - ``silent_beat``        heartbeat (no other cues)
+    - ``book_spread_finale`` resolve_chord at start
+    - everything else        panel_slam at beat start
+
+    Explicit ``Shot.foley_cues`` / ``Panel.foley_cue`` override the table;
+    katakana keyword fallback applies when only SFX text is set. Deduplicated.
     """
+    try:
+        from scenes import _migrate_layout, group_panels
+    except Exception:  # pragma: no cover - import guard for unit contexts
+        def _migrate_layout(v):  # type: ignore
+            return v or "panel"
+
+        def group_panels(s):  # type: ignore
+            return [list(s.panels_list())] if hasattr(s, "panels_list") else [[s]]
+
     events: list[tuple[float, str]] = []
+
+    def add(t: float, name: str | None) -> None:
+        if name:
+            events.append((round(float(t), 6), name))
+
     for beat in timeline.beats:
         shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
-        layout = getattr(shot, "layout", "panel") if shot else "panel"
-        t = beat.start_s
+        layout = _migrate_layout(
+            getattr(beat, "layout", "") or (getattr(shot, "layout", "panel") if shot else "panel"))
+        t = float(beat.start_s)
+        span = max(float(beat.end_s) - float(beat.start_s), 0.1)
+        clip = float(getattr(beat, "clip_s", 0.0) or 0.0)
 
-        if beat.is_quiet:
-            events.append((t, "heartbeat"))
+        raw_cue = getattr(shot, "sfx_cue01", None) if shot is not None else None
+        cue01 = float(raw_cue) if raw_cue is not None else -1.0
+
+        # Explicit cues win outright (shot-level, then panel-level).
+        explicit = list(getattr(shot, "foley_cues", None) or []) if shot else []
+        panel_cues: list[tuple[float, str]] = []
+        if shot is not None:
+            try:
+                panels = shot.panels_list()
+            except Exception:
+                panels = []
+            for pi, panel in enumerate(panels):
+                cue = getattr(panel, "foley_cue", "") or ""
+                if cue:
+                    # Spread panel cues across the beat span by panel order.
+                    panel_cues.append((t + span * (pi / max(len(panels), 1)), cue))
+        if explicit or panel_cues:
+            if layout == "intro_montage" and explicit == ["thud"] and shot is not None:
+                acc = t
+                panels = shot.panels_list() if hasattr(shot, "panels_list") else []
+                for p in (panels or [None]):
+                    add(acc, "thud")
+                    acc += float(getattr(p, "hold_s", 0.0) or 0.45)
+            else:
+                for name in explicit:
+                    if name == "chime" and (layout == "pip_inset" or cue01 >= 0):
+                        add(t + (cue01 if cue01 >= 0 else 0.50) * span, name)
+                    else:
+                        add(t, name)
+            for tt, name in panel_cues:
+                add(tt, name)
+            continue
+
+        if layout == "silent_beat" or beat.is_quiet:
+            # Quiet beat: heartbeat only (vertical シーン is renderer lettering,
+            # not foley). No panel slam, no other cues.
+            add(t, "heartbeat")
+            continue
+
+        if layout == "intro_montage":
+            acc = t
+            panels = shot.panels_list() if shot is not None and hasattr(shot, "panels_list") else []
+            for p in (panels or [None]):
+                add(acc, "thud")
+                acc += float(getattr(p, "hold_s", 0.0) or 0.45)
+        elif layout == "pip_inset":
+            add(t, "paper_swish")
+            add(t + (cue01 if cue01 >= 0 else 0.50) * span, "chime")
+        elif layout == "sequential_triptych":
+            panels = shot.panels_list() if shot is not None and hasattr(shot, "panels_list") else []
+            frags = [getattr(p, "narration", "") or "" for p in panels]
+            words = [max(len(f.split()), 1) for f in frags] or [1]
+            total = sum(words) or 1
+            acc_w = 0
+            clip_end = t + (clip if clip > 0 else span)
+            start = t + 0.04 * span
+            for wd in words:
+                add(start + (acc_w / total) * max(clip_end - start, 0.0), "paper_swish")
+                acc_w += wd
+        elif layout == "speedline_eye_strip":
+            add(t + 0.05 * span, "crackle")
+            add(t, "panel_slam")
+        elif layout in ("impact_beam_cut", "climax_burst"):
+            add(t, "sub_hit")
+            add(max(0.0, t - 1.5), "riser")
+        elif layout == "book_spread_finale":
+            add(t, "resolve_chord")
+        elif layout == "title_hero_split":
+            add(t, "paper_swish")
         else:
-            events.append((t, "panel_slam"))
+            add(t, "panel_slam")
 
-        if layout == "climax_burst":
-            events.append((t, "sub_hit"))
-            events.append((max(0.0, t - 1.5), "riser"))
+        # Katakana keyword fallback when SFX text is set but no explicit cue.
+        sfx_text = (getattr(shot, "sfx_text", "") or "") if shot else ""
+        if sfx_text and not explicit and not panel_cues:
+            for key, name in _FOLEY_FOR_SFX:
+                if key in sfx_text and name:
+                    cue01 = float(getattr(shot, "sfx_cue01", -1.0) or -1.0) if shot else -1.0
+                    add(t + (cue01 * span if cue01 >= 0 else 0.0), name)
+                    break
 
-    return events
+    # Dedupe identical (t, name), preserving order.
+    seen: set[tuple[float, str]] = set()
+    out: list[tuple[float, str]] = []
+    for t, name in events:
+        if (t, name) not in seen:
+            seen.add((t, name))
+            out.append((t, name))
+    return out
 
 
 
@@ -212,20 +305,24 @@ def quota_spent_today(state: dict, *, part: int | None = None,
     return uploads_today(state) >= Limits.max_daily_uploads
 
 
-def resolve_voice(cfg: dict, series: dict, character: str) -> str:
-    """The narrator for this story, pinned the first time it is used.
+def resolve_voice(cfg: dict, series: dict, character: str) -> tuple[str, float]:
+    """(voice, native speed) for this story, matched to its genre, pinned on first use.
 
-    An arc that shipped before voices were pinned keeps the historical default: changing the
-    narrator between part 1 and part 2 sounds like a different channel finished the story.
+    Dark genres are told stoically (bm_george/am_michael/am_adam @0.92-0.96x); lighter
+    genres keep the gender-matched pool. An arc that shipped before voices were pinned
+    keeps its stored narrator at the genre's speed — changing the voice between parts
+    would sound like a different channel finished the story.
     """
+    genre_name = str(series.get("genre") or "")
     stored = str(series.get("voice") or "").strip()
-    if stored:
-        return stored
     configured = str(cfg.get("KOKORO_VOICE") or "auto")
-    if series.get("parts") and configured.strip().lower() == "auto":
-        return "af_heart"
-    return narrator_voice(character_gender(character), seed=str(series.get("id") or ""),
-                          configured=configured)
+    if stored:
+        # Speed still follows the genre register; only an explicit KOKORO_VOICE overrides it.
+        _, speed = voice_for_genre(genre_name, character_gender(character),
+                                   seed=str(series.get("id") or ""), configured="auto")
+        return stored, speed
+    return voice_for_genre(genre_name, character_gender(character),
+                           seed=str(series.get("id") or ""), configured=configured)
 
 
 def upload_privacy(cfg: dict) -> str:
@@ -353,6 +450,12 @@ def resolve_part(cfg: dict, state: dict, *, part: int | None = None,
     for problem in validate_story_position(shots, part_number, total_parts):
         logger.warning("Story position: %s", problem)
 
+    # Pin the narrator person beside the voice/character so the plan report and
+    # later parts agree on the one locked POV (inferred from the lines when the
+    # planner omitted the POV: header, which declared_pov already handles).
+    from scenes import declared_pov as _declared_pov
+    plan_pov = _declared_pov("", shots)
+
     logger.info("Plan: %d shots, roles=%s", len(shots), [s.narrative_role for s in shots])
     for i, shot in enumerate(shots):
         char = ", character" if shot.character else ", no character"
@@ -371,6 +474,8 @@ def resolve_part(cfg: dict, state: dict, *, part: int | None = None,
     if parts:  # next part of a running series: append, never overwrite the earlier parts
         series["parts"] = parts + [[s.as_dict() for s in shots]]
         series["total_parts"] = total_parts
+        if plan_pov and not series.get("pov"):
+            series["pov"] = plan_pov
         state["series"] = series
         logger.info("Series %s: part %d/%d planned (%d parts stored)",
                     series.get("id"), part_number, total_parts, len(series["parts"]))
@@ -381,6 +486,7 @@ def resolve_part(cfg: dict, state: dict, *, part: int | None = None,
         "theme": "",
         # The story's own name, used for the upload title and the thumbnail. Never the date.
         "title": plan_title,
+        "pov": plan_pov,  # the one locked narrator person for this arc
         "character": character,  # this arc's protagonist, so it is not shared across arcs
         "genre": genre.name if genre else "",  # the world this story is told in
         "parts": [[s.as_dict() for s in shots]],
@@ -396,54 +502,30 @@ def resolve_part(cfg: dict, state: dict, *, part: int | None = None,
     return shots, 1, total_parts, state
 
 
-def beat_track(shots: list[Shot], spoken_segments: list[np.ndarray], *,
-               gap: float = BEAT_GAP, tail: float = TAIL_HOLD,
-               min_cut: float = MIN_CUT) -> tuple[list[np.ndarray], np.ndarray, list[float]]:
-    """Lay the spoken lines back onto the full beat list and time the stills to them.
+def run_frames_dir(series_id: str, part: int, strategy: str) -> Path:
+    """This run's frame directory: `build/frames/<series>-p<part>-<strategy>/`.
 
-    A beat whose narration is `none` gets its planned `seconds` of silence instead of a spoken
-    line, and each still is held for its own line, so the cut cannot truncate the voice.
-    Returns (per-beat audio, full track, per-beat hold in seconds).
+    Per-run isolation means a stale frame from an earlier run or story can never
+    leak into this render — the flat `build/frames/` mixed Dec-10 leftovers with
+    fresh Dec-11 renders, and `load_frames` preferred the stale `.jpg`.
     """
-    spoken = [i for i, shot in enumerate(shots) if shot.speech]
-    beats = [np.zeros(int(round(shot.seconds * SAMPLE_RATE)), dtype=np.float32) for shot in shots]
-    for i, segment in zip(spoken, spoken_segments):
-        beats[i] = segment
-    track, _starts = join_with_gaps(beats, gap_seconds=gap)
-    track = np.concatenate([track, np.zeros(int(tail * SAMPLE_RATE), dtype=np.float32)])
-    holds = [max(len(beat) / SAMPLE_RATE + (tail if i == len(beats) - 1 else gap), min_cut)
-             for i, beat in enumerate(beats)]
-    return beats, track, holds
-
-
-def caption_preflight(cfg: dict) -> None:
-    """Say up front whether this interpreter can produce subtitles.
-
-    The caption stage degrades instead of aborting, which is right for an unattended run — but a
-    silent degrade is how a published short shipped with no subtitles at all. Checking before the
-    image quota is spent also names the interpreter that is missing the module, which is the
-    difference between "install it" and "the wrong python ran the pipeline".
-    """
-    if not cfg.get("WORD_CAPTIONS", True):
-        return
-    from captions import missing_caption_dependencies
-
-    missing = missing_caption_dependencies()
-    if not missing:
-        return
-    hint = "pip install -r requirements.txt, then re-run"
-    if "PIL" in missing:
-        logger.error("Captions are enabled but Pillow is missing in %s — this short would render "
-                     "WITHOUT subtitles. Fix: %s", sys.executable, hint)
-    if "faster_whisper" in missing:
-        logger.warning("Word-synced captions unavailable (faster_whisper missing in %s); "
-                       "subtitles fall back to one line per beat. Fix: %s",
-                       sys.executable, hint)
+    sid = re.sub(r"[^A-Za-z0-9_-]+", "-", str(series_id or "arc")).strip("-") or "arc"
+    strat = re.sub(r"[^A-Za-z0-9_-]+", "-", str(strategy or "fresh")).strip("-") or "fresh"
+    return Path("build/frames") / f"{sid}-p{part}-{strat}"
 
 
 def run_pipeline(*, render_only: bool = False,
                  reuse_frames: bool = False, plan_only: bool = False, part: int | None = None,
-                 bw_screentone: bool = False) -> None:
+                 from_plan: str | None = None) -> None:
+    if from_plan and plan_only:
+        raise ValueError("--from-plan renders an approved plan; it cannot be combined with "
+                         "--plan-only (nothing left to approve twice)")
+    pending = None
+    if from_plan:
+        from scenes import load_pending_plan
+        pending = load_pending_plan(from_plan)
+        logger.info("Approved plan loaded from %s: %d beat(s), title %r",
+                    from_plan, len(pending.get("shots", [])), pending.get("title", ""))
     cfg = load_config()
     antigravity_key = cfg.get("ANTIGRAVITY_API_KEY", "")
     agnes_key = cfg.get("AGNES_API_KEY", "")
@@ -454,7 +536,6 @@ def run_pipeline(*, render_only: bool = False,
                     "agnes-2k" if agnes_key else "",
                     "antigravity-oauth" if antigravity_key else "",
                     "workers-ai"])))
-    caption_preflight(cfg)
     state = load_state(Path("state.json"))
     if quota_spent_today(state, part=part, plan_only=plan_only, render_only=render_only):
         logger.info("Today's short is already published (%s: %d/%d upload(s)) — stopping before "
@@ -462,11 +543,43 @@ def run_pipeline(*, render_only: bool = False,
                     today_key(), uploads_today(state), Limits.max_daily_uploads)
         return
     fps = 24
-    shots, part_num, total_parts, state = resolve_part(cfg, state, part=part, plan_only=plan_only)
+    if pending is not None:
+        shots = [Shot.from_dict(d) for d in pending.get("shots", [])]
+        image_prompts = {int(k): v for k, v in (pending.get("image_prompts") or {}).items()}
+        from scenes import _plan_gaps
+        # The pending plan stores shots, not the raw planner reply, so the text-dependent
+        # hook check needs a synthetic text carrying shot 1's own narration (which IS the
+        # hook sentence by construction). Everything else validates against the shots.
+        hook_line = (shots[0].speech if shots else "") or ""
+        synthetic_text = f'POV: {pending.get("pov") or "third"}\nHook: "{hook_line}"\n'
+        gaps = _plan_gaps(synthetic_text, shots, image_prompts, want=len(shots))
+        if gaps:
+            raise RuntimeError("the approved plan no longer validates: " + "; ".join(gaps))
+        part_num, total_parts = 1, 1
+    else:
+        shots, part_num, total_parts, state = resolve_part(cfg, state, part=part, plan_only=plan_only)
     if plan_only:
-        Path("state.json").write_text(save_state(state), encoding="utf-8")
-        logger.info("Plan-only: wrote %d shot(s), part %d/%d — stopping before images/render/upload",
-                    len(shots), part_num, total_parts)
+        from scenes import format_plan_report, save_pending_plan
+        series_now = state.get("series") or {}
+        prompts_by_ref = dict(image_prompts) if pending else {}
+        if not prompts_by_ref:
+            prompts_by_ref = {s.image_prompt_ref: s.image_generation_prompt
+                              for s in shots if s.image_prompt_ref}
+        report = format_plan_report(
+            shots, prompts_by_ref,
+            title=str(series_now.get("title") or ""),
+            pov=str(series_now.get("pov") or ""),
+            genre=str(series_now.get("genre") or ""),
+            max_images=int(cfg.get("MAX_IMAGE_ATTEMPTS") or Limits.max_image_attempts_per_day))
+        print(report)
+        save_pending_plan(
+            Path("build/pending_plan.json"), shots, prompts_by_ref,
+            title=str(series_now.get("title") or ""),
+            pov=str(series_now.get("pov") or ""),
+            genre=str(series_now.get("genre") or ""),
+            character=str(series_now.get("character") or ""))
+        logger.info("Plan-only: printed %d beat(s) and wrote build/pending_plan.json; "
+                    "state.json untouched — approve, then render with --from-plan", len(shots))
         return
     # A part that is already on YouTube must never be uploaded a second time. This ledger lives in
     # state.json, so it cannot see an upload from an uncommitted run on another machine (that is
@@ -488,48 +601,112 @@ def run_pipeline(*, render_only: bool = False,
         _stored_series.get("character") or make_character(_stored_series.get("id", "arc")),
         _stored_series.get("genre", ""))
     series = state.get("series") or {}
-    voice = resolve_voice(cfg, series, character)
+    voice, voice_speed = resolve_voice(cfg, series, character)
     if series:
         series["voice"] = voice   # pinned, so part 2 is read by part 1's narrator
         state["series"] = series
-    logger.info("Narrator voice: %s (protagonist %s)",
-                voice, character_gender(character) or "gender unstated")
+    logger.info("Narrator voice: %s @%.2fx (protagonist %s, genre %s)",
+                voice, voice_speed,
+                character_gender(character) or "gender unstated",
+                series.get("genre") or "unstated")
 
-    img_dir = Path("build/frames")
+    # Spot colour: one random-but-stable accent per story (env > persisted > seeded
+    # pick from the series id). Pinned beside the voice so every part agrees.
+    try:
+        from scenes import resolve_spot_color
+        spot_hex, spot_name = resolve_spot_color(state, str(cfg.get("ACCENT_COLOR") or ""))
+    except Exception:
+        from manga_renderer import ACCENT_COLOR as _ACC
+        spot_hex, spot_name = str(cfg.get("ACCENT_COLOR") or _ACC), "vermilion"
+    if series:
+        series["spot_color"] = spot_hex
+        series["spot_name"] = spot_name
+        state["series"] = series
+    logger.info("Spot colour: %s (%s)", spot_hex, spot_name)
+
+    # Panels: expand every shot into its page panels. Every panel gets its own
+    # generated image — there is no tail truncation. When the expanded count
+    # exceeds the daily image allowance, multi-panel beats collapse by narrative
+    # priority (clue beats first, the climax never), and a plan that still does
+    # not fit is refused rather than rendered with blank tail panels.
     max_image_attempts = int(cfg.get("MAX_IMAGE_ATTEMPTS") or Limits.max_image_attempts_per_day)
+    expanded: list[tuple[Shot, object]] = []   # (shot, panel) in story order
+    for shot in shots:
+        for panel in shot.panels_list():
+            expanded.append((shot, panel))
+    n_panels = len(expanded)
+    if n_panels > max_image_attempts:
+        logger.info("Panel budget: %d panels over the %d-image allowance; collapsing by priority",
+                    n_panels, max_image_attempts)
+        shots = collapse_to_budget(shots, max_image_attempts)
+        expanded = []
+        for shot in shots:
+            for panel in shot.panels_list():
+                expanded.append((shot, panel))
+        n_panels = len(expanded)
+    n_generate = n_panels
+
+    # Per-run frame isolation: every part renders into its own directory, so a
+    # stale frame from an earlier run (or an earlier story) can never leak into
+    # this render, and `--reuse-frames` reads exactly this run's manifest.
+    series_id = (state.get("series") or {}).get("id", "arc")
+    img_dir = run_frames_dir(series_id, part_num, strategy)
+    frames: list[Path] = []
     if reuse_frames:
-        frames = load_frames(img_dir)
-        if len(frames) >= len(shots):
-            frames = frames[:len(shots)]
+        manifest = None
+        manifest_path = img_dir / "manifest.json"
+        if manifest_path.exists():
+            try:
+                import json as _json
+                manifest = _json.loads(manifest_path.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = None
+        loaded = load_frames(img_dir, manifest=manifest)
+        if len(loaded) >= n_generate:
+            frames = list(loaded[:n_generate])
             logger.info("Reused %d existing frames; skipping image generation", len(frames))
         else:
-            logger.warning("Only %d existing frames but need %d", len(frames), len(shots))
+            logger.warning("Only %d existing frames but need %d panels", len(loaded), n_generate)
             frames = []
     else:
         daily_cfg = state.setdefault("daily", {}).setdefault(today_key(), {})
         budget = {"attempts": daily_cfg.get("image_attempts", 0),
                   "max": max_image_attempts}
         try:
-            # Use detailed image prompts if available, otherwise fall back to prompt() builder.
-            # Duplicate prompts collapse to one render: the frame is held for every beat that
-            # references it, so the daily image allowance buys more shots.
             image_prompts_raw = (state.get("series") or {}).get("image_prompts", {})
-            shots = reuse_image_refs(shots, int(budget["max"]))
-            final_prompts, slots = unique_prompts(shots, image_prompts_raw, character)
-            logger.info("Rendering %d image(s) for %d shots", len(final_prompts), len(shots))
-
-            chars = [any(shot.character for shot, slot in zip(shots, slots) if slot == k)
-                     for k in range(len(final_prompts))]
+            # One prompt per generated panel: explicit panel prompt, else the shot's
+            # detailed prompt, else the built prompt() (sheet prepended downstream).
+            # Derived sibling panels share the shot prompt, so every panel after the
+            # first gets a distinct view/fragment variant — identical sibling prompts
+            # generate near-identical images (cloning through derivation).
+            from scenes import panel_prompt_variant
+            final_prompts: list[str] = []
+            chars: list[bool] = []
+            _seen_for_shot: dict[int, int] = {}
+            for shot, panel in expanded[:n_generate]:
+                prompt = (getattr(panel, "image_prompt", "") or "").strip() \
+                    or shot.image_generation_prompt or shot.prompt(character)
+                key = id(shot)
+                nth = _seen_for_shot.get(key, 0)
+                _seen_for_shot[key] = nth + 1
+                if nth > 0 and not (getattr(panel, "image_prompt", "") or "").strip():
+                    prompt = panel_prompt_variant(prompt, panel)
+                final_prompts.append(prompt)
+                chars.append(bool(shot.character))
+            logger.info("Rendering %d image(s) for %d panels across %d shots (1 character-sheet reference + %d panels + prop reference when accented)",
+                        len(final_prompts), n_panels, len(shots), n_generate)
             rendered, strategy = produce_images(
                 final_prompts, cfa_token=cfg["CFAI_TOKEN"],
                 account_id=cfg["CF_ACCOUNT_ID"], img_dir=img_dir,
                 strategy=strategy, character_flags=chars, character=character, budget=budget,
                 antigravity_key=antigravity_key, agnes_key=agnes_key,
             )
-            paired = [(shot, rendered[slot]) for shot, slot in zip(shots, slots)
-                      if slot < len(rendered)]
-            shots = [shot for shot, _ in paired]
-            frames = [frame for _, frame in paired]
+            # Frames align 1:1 with generated panels by index (produce_images returns
+            # one frame per prompt, holding neighbours on failure).
+            frames = list(rendered)
+            if len(frames) < n_generate:
+                logger.warning("Only %d/%d panel images rendered; overflow panels render dashed-empty",
+                               len(frames), n_generate)
         except Exception as exc:
             logger.error("Image production failed (%s); aborting", exc)
             raise
@@ -539,110 +716,130 @@ def run_pipeline(*, render_only: bool = False,
             logger.warning("Daily image budget exhausted (%d/%d)",
                            budget["attempts"], max_image_attempts)
 
-    if not frames:
+    if not frames and n_generate:
         logger.error("No images produced — aborting, upload counter untouched.")
         return
 
-    if len(frames) != len(shots):
-        logger.warning("Frame count %d doesn't match shot count %d; truncating to %d",
-                       len(frames), len(shots), min(len(frames), len(shots)))
-        shots = shots[:len(frames)]
+    # Align frames to the expanded panel list 1:1. There is no tail truncation any
+    # more: every panel inside the budget was generated, so a missing frame here is
+    # a production failure, not a layout choice — fail loudly instead of rendering
+    # a dashed-empty page.
+    if len(frames) < n_panels:
+        raise RuntimeError(
+            f"only {len(frames)} of {n_panels} panel images were produced; refusing to "
+            "render with blank panels — check the image provider and the daily budget")
+    panel_frames: list[Path | None] = []
+    for idx in range(n_panels):
+        panel_frames.append(frames[idx])
 
-    # End-of-short call to action: one spoken line over the held final frame. It is appended as a
-    # normal beat so it flows through the same timing and caption pipeline, but it is synthesised
-    # with a brighter, faster voice — delivered in the storyteller's measured tone it reads as one
-    # more story beat and the viewer stops listening. The last frame is reused, which is what
-    # makes the picture hold while the narrator speaks.
+    # End-of-short call to action: one spoken line over the held final frame, appended
+    # as its own final panel beat. Voice is genre-matched: dark stories keep the
+    # narrator's demoted register; lighter genres keep the brighter CTA treatment.
     cta_seconds = float(cfg.get("CTA_SECONDS") or 0)
-    cta_index: int | None = None
-    if cta_seconds > 0 and frames:
+    cta_panel_index: int | None = None
+    if cta_seconds > 0 and panel_frames:
         from cta import cta_shot
         cta = cta_shot(part_num, total_parts, seconds=cta_seconds)
         shots = shots + [cta]
-        frames = frames + [frames[-1]]
-        cta_index = len(shots) - 1
+        expanded.append((cta, cta.panels_list()[0]))
+        panel_frames.append([f for f in panel_frames if f][-1] if any(panel_frames) else None)
+        cta_panel_index = len(expanded) - 1
         logger.info("CTA beat: %r", cta.speech)
 
-    narration_tts = Narration(voice=voice)
-    speech = [shot.speech for shot in shots]
+    narration_tts = Narration(voice=voice, speed=voice_speed)
+    # Grouped TTS: grouped layouts speak ONE joined sentence per shot (one clean
+    # call at 1.0x / genre speed); expanded `panel` layouts speak per panel.
+    # The CTA shot (appended last, role call_to_action) maps to the final group.
+    from scenes import group_panels, is_grouped_layout
+    group_texts: list[str] = []
+    group_is_cta: list[bool] = []
+    for shot in shots:
+        is_cta_shot = getattr(shot, "narrative_role", "") == "call_to_action"
+        if is_grouped_layout(getattr(shot, "layout", "panel")):
+            group_texts.append((shot.speech or "").strip())
+            group_is_cta.append(is_cta_shot)
+        else:
+            for panel in shot.panels_list():
+                group_texts.append((getattr(panel, "speech", "") or "").strip())
+                group_is_cta.append(is_cta_shot)
 
-    # The CTA is synthesised first, in its own voice, so the story lines can be paced into
-    # whatever time is left. It is never time-scaled: squeezing the ask to fit is what made it
-    # sound like another narration line. A CTA that will not voice is dropped rather than
-    # failing the short — it is the one beat whose absence costs nothing.
+    # The CTA is synthesised first, in its genre-matched voice, so the story lines can be
+    # paced into whatever time is left. It is never time-scaled. A CTA that will not voice
+    # is dropped rather than failing the short — it is the one beat whose absence costs nothing.
     cta_audio = None
-    if cta_index is not None and speech[cta_index]:
-        from cta import CTA_SPEED
-        ask_voice = cta_voice(voice, configured=str(cfg.get("CTA_VOICE") or "auto"))
+    cta_group_index = group_is_cta.index(True) if any(group_is_cta) else None
+    if cta_group_index is not None and group_texts[cta_group_index]:
+        ask_voice, ask_speed = cta_voice_for_genre(
+            str(series.get("genre") or ""), voice, voice_speed,
+            configured=str(cfg.get("CTA_VOICE") or "auto"))
+        if str(cfg.get("CTA_VOICE") or "auto").strip().lower() != "auto":
+            ask_speed = float(cfg.get("CTA_SPEED") or ask_speed)
         try:
             cta_audio = narration_tts.line(
-                speech[cta_index], label="CTA",
-                voice=ask_voice,
-                speed=float(cfg.get("CTA_SPEED") or CTA_SPEED))
+                group_texts[cta_group_index], label="CTA",
+                voice=ask_voice, speed=ask_speed)
             logger.info("CTA voice=%s speed=%.2f, %.1fs",
-                        ask_voice,
-                        float(cfg.get("CTA_SPEED") or CTA_SPEED),
-                        len(cta_audio) / SAMPLE_RATE)
+                        ask_voice, ask_speed, len(cta_audio) / SAMPLE_RATE)
         except AudioLineError as exc:
             logger.warning("%s — dropping the call to action from this short", exc)
-            del shots[cta_index], frames[cta_index], speech[cta_index]
-            cta_index = None
+            # Drop the CTA shot/frame/group so the timeline never voices it.
+            if cta_panel_index is not None and cta_panel_index < len(panel_frames):
+                del panel_frames[cta_panel_index]
+            if shots and shots[-1].narrative_role == "call_to_action":
+                shots = shots[:-1]
+            del group_texts[cta_group_index], group_is_cta[cta_group_index]
+            cta_group_index = None
+            cta_panel_index = None
 
-    spoken = [i for i, text in enumerate(speech) if text]
-    silent_hold = sum(shot.seconds for shot in shots if not shot.speech)
-    if len(spoken) < len(shots):
-        logger.info("%d of %d beats are silent: held %.1fs without voice",
-                    len(shots) - len(spoken), len(shots), silent_hold)
-    if not spoken:
+    spoken_groups = [i for i, text in enumerate(group_texts) if text]
+    if len(spoken_groups) < len(group_texts):
+        logger.info("%d of %d beats are silent: held without voice",
+                    len(group_texts) - len(spoken_groups), len(group_texts))
+    if not spoken_groups:
         logger.warning("Every beat is silent; the short will render without narration")
 
-    # Only spoken beats are synthesised; the silent ones become their planned hold.
-    story_positions = [p for p, i in enumerate(spoken) if i != cta_index]
-    story_texts = [speech[spoken[p]] for p in story_positions]
+    # Only spoken groups are synthesised; the silent ones become their planned hold.
+    story_group_positions = [p for p in spoken_groups if p != cta_group_index]
+    story_group_texts = [group_texts[p] for p in story_group_positions]
     try:
-        # Natural pace, always, in every shot and every part. There is no time-scaling pass: a
-        # script that runs long makes the video longer (the stills are held for their own lines),
-        # because a sped-up read is not understandable to a viewer whose first language is not
-        # English — and that audience is most of a Shorts feed.
-        story_audio = [narration_tts.line(t, label=f"beat {spoken[p] + 1}")
-                       for p, t in zip(story_positions, story_texts)]
+        # One clean call per complete sentence at native pace, always. No
+        # time-scaling pass: a script that runs long makes the video longer.
+        story_audio = [narration_tts.line(t, label=f"beat {p + 1}")
+                       for p, t in zip(story_group_positions, story_group_texts)]
     except AudioLineError as exc:
         # A missing line cannot be patched downstream: abort before spending the render, leave
         # the queue untouched so tomorrow retries the same part.
         logger.error("%s — aborting before render; queue untouched", exc)
         return
 
-    # Rebuild the per-beat segment list in `spoken` order, splicing the CTA back in.
-    voiced: list[np.ndarray] = []
+    # Rebuild the per-beat segment list in spoken order, splicing the CTA back in.
+    panel_segments: list[np.ndarray] = []
     story_iter = iter(story_audio)
-    for i in spoken:
-        voiced.append(cta_audio if i == cta_index else next(story_iter))
-    if len(voiced) != len(spoken):
+    for i in spoken_groups:
+        panel_segments.append(cta_audio if i == cta_group_index else next(story_iter))
+    if len(panel_segments) != len(spoken_groups):
         logger.error("Narration produced %d segment(s) for %d spoken beat(s); aborting",
-                     len(voiced), len(spoken))
+                     len(panel_segments), len(spoken_groups))
         return
 
-    # Renderer engine selection (Task 5). The manga path derives beat timing from the
-    # audio directly via build_timeline; the slideshow path keeps the beat_track timing
-    # the captions path was built against.
-    is_manga = str(cfg.get("RENDERER") or "manga").strip().lower() != "slideshow"
-    manga_timeline = None
-    if is_manga:
-        from audio_mixer import build_timeline
-        manga_timeline = build_timeline(shots, voiced)
-        beats = manga_timeline.track  # placeholder; durations derived below
-        audio = manga_timeline.track
-        durations = [b.end_s - b.start_s for b in manga_timeline.beats]
-        # Pad to cover any shots build_timeline dropped (should not happen, but be safe).
-        if len(durations) < len(shots):
-            durations += [max(0.1, s.seconds) for s in shots[len(durations):]]
-    else:
-        beats, audio, durations = beat_track(shots, voiced)
+    # Grouped timeline: grouped layouts = one Beat per shot (frame_indices carries
+    # every panel), expanded `panel` = one Beat per panel. Each spoken beat spans
+    # its exact measured TTS clip + 0.30s pause inside the span — zero drift.
+    from audio_mixer import build_timeline, format_timing_report
+    timeline = build_timeline(shots, panel_segments=panel_segments)
+    print(format_timing_report(timeline, group_texts))
+    logger.info("A/V timing verified: %d beats, last voice ends %.3fs, total %.3fs",
+                len(timeline.beats),
+                timeline.beats[-1].end_s - timeline.beats[-1].pause_s
+                if timeline.beats else 0.0,
+                timeline.total_s)
+    audio = timeline.track
+    durations = [b.end_s - b.start_s for b in timeline.beats]
     if not len(audio):
         logger.error("Narration track is empty; aborting before render")
         return
-    total = sum(durations)
-    speech_duration = sum(len(b) for b in voiced) / SAMPLE_RATE
+    total = timeline.total_s
+    speech_duration = sum(len(b) for b in panel_segments) / SAMPLE_RATE
 
     # The runtime is the read, not a target. Warn when it drifts past the planned window (the
     # planner was asked for a smaller word budget and did not meet it), and refuse only when the
@@ -660,8 +857,20 @@ def run_pipeline(*, render_only: bool = False,
     logger.info("Narration %.1fs at natural pace (planned %.0fs), video %.1fs, %.1fs per cut",
                 speech_duration, target_seconds, total, total / max(1, len(shots)))
 
+    # Foley synced to panel cuts (panel slams on ink-ins, heartbeat on quiet beats,
+    # sub+riser into climaxes, chime/crackle/thud/resolve_chord per layout).
+    # mix_final expects ffmpeg input 1 (build/narration.wav) to carry voice + foley.
+    from audio_mixer import foley as render_foley
+    foley_track = render_foley(timeline, sfx_events=sfx_events_for(timeline, shots))
+    voice_plus_foley = np.array(audio, dtype=np.float32, copy=True)
+    n_mix = min(len(voice_plus_foley), len(foley_track))
+    if n_mix > 0:
+        voice_plus_foley[:n_mix] = np.clip(
+            voice_plus_foley[:n_mix] + foley_track[:n_mix], -1.0, 1.0
+        )
+
     audio_path = Path("build/narration.wav")
-    write_wav(audio_path, audio)
+    write_wav(audio_path, voice_plus_foley)
 
     # Background music, mixed at render time so --render-only produces the same audio that
     # ships. One track per part, rotated deterministically; when no licensed tracks are in
@@ -672,9 +881,11 @@ def run_pipeline(*, render_only: bool = False,
     if cfg.get("MUSIC_ENABLED", True):
         try:
             from music import credit_for, resolve_music
+            from music import mood_of_shots
             music_path, is_bed = resolve_music(
                 part_num, total, bed_path=Path("build/music_bed.wav"),
                 seed=int(cfg.get("MUSIC_SEED") or 0xC001),
+                mood=mood_of_shots(shots),
             )
             if is_bed:
                 logger.info("Music: synthesized ambient bed (no tracks in MUSIC_DIR)")
@@ -685,77 +896,36 @@ def run_pipeline(*, render_only: bool = False,
             logger.warning("Music stage failed (%s); rendering without a bed", exc)
             music_path = None
 
-    # Optional word-synced captions: faster-whisper aligns the joined narration -> per-word
-    # timestamps -> pack into 1/2/3-word groups -> render one PNG each -> ffmpeg overlay them.
-    # If word alignment is unavailable the caption builder falls back to line-level captions
-    # timed against the beat holds, so the short still ships with subtitles. Only a total
-    # failure of the stage itself (bad font, unwritable dir) drops the overlays.
-    overlays: list[tuple[Path, float, float]] | None = None
-    if cfg.get("WORD_CAPTIONS", True):
-        try:
-            from captions import build_caption_overlays, DEFAULT_ACCENT_PALETTE, HOOK_CARD_SECONDS
-            nar_text = " ".join(s.speech for s in shots if s.speech).strip()
-            cap_dir = Path("build/captions")
-            # The CTA is shown as one static centred block with a subscribe button, not as
-            # word-synced groups. Its window is the last beat's hold.
-            cta_block = None
-            if cta_index is not None and speech[cta_index]:
-                cta_start = sum(durations[:cta_index])
-                cta_block = (speech[cta_index], cta_start, cta_start + durations[cta_index])
-            # Per-beat (text, start, end) for the line-level caption fallback.
-            caption_segments: list[tuple[str, float, float]] = []
-            beat_start = 0.0
-            for i, shot in enumerate(shots):
-                beat_end = beat_start + durations[i]
-                if shot.speech:
-                    caption_segments.append((shot.speech, beat_start, beat_end))
-                beat_start = beat_end
-            # The opening sentence is on screen from the first frame: word-synced captions
-            # reach it one word at a time, which is too slow for the swipe decision.
-            hook = opening_line(shots)
-            overlays = build_caption_overlays(
-                audio_path,
-                nar_text,
-                audio_duration=len(audio) / SAMPLE_RATE,
-                out_dir=cap_dir,
-                accent_palette=tuple(cfg.get("ACCENT_PALETTE") or DEFAULT_ACCENT_PALETTE),
-                font_path=cfg.get("CAPTION_FONT") or None,
-                whisper_model=cfg.get("WHISPER_MODEL", "base.en"),
-                gap_tight_ms=int(cfg.get("WORD_GAP_MS", 350)),
-                cta_block=cta_block,
-                hook_card=(hook, 0.0, HOOK_CARD_SECONDS) if hook else None,
-                segments=caption_segments,
-            )
-            logger.info("Captions: %d overlay PNGs prepared", len(overlays))
-            if not overlays and nar_text:
-                # A narrated short with no captions is a visible defect. Say so loudly rather
-                # than shipping it silently.
-                logger.error("Captions enabled but no overlays were produced for %d chars of "
-                             "narration; the video will have NO subtitles", len(nar_text))
-        except Exception as exc:  # noqa: BLE001 — captions must not abort the upload
-            logger.warning("Caption generation failed (%s); rendering without subtitles", exc)
-            overlays = None
+    # Hard pre-render gate: every panel must have a real, distinct, portrait
+    # image on disk before a single frame is drawn. A missing or cloned frame
+    # refuses the render here instead of shipping a dashed-empty climax.
+    from frame_gate import assert_frames_valid
+    beat_positions = [(si, pi) for si, _s in enumerate(shots)
+                      for pi in range(len(_s.panels_list()))]
+    assert_frames_valid(list(panel_frames), beats=beat_positions)
 
-    logger.info("Render: %s engine, %d beats, %.1fs total, audio=narration.wav",
-                "manga" if is_manga else "slideshow", len(durations), total)
+    logger.info("Render: manga engine, %d panel beats, %.1fs total", len(durations), total)
     video_path = Path("output_short.mp4")
-    if is_manga:
-        from manga_renderer import render_manga
-        from scenes import next_accent
-        accent = next(
-            (s.accent_color for s in shots if getattr(s, "accent_color", "")),
-            next_accent(str(series.get("id") or today_key())),
-        )
-        ok = render_manga(
-            shots, frames, manga_timeline, audio_path, video_path,
-            fps=fps, accent=accent,
-            bw_screentone=bool(cfg.get("MANGA_BW", False)) or bw_screentone,
-            preview_dir=Path("build/preview"),
-        )
-    else:
-        ok = render_narration(frames, durations, audio_path, video_path, fps=fps, overlays=overlays,
-                                caption_animation=cfg.get("CAPTION_ANIMATION", "slide"),
-                                music_path=music_path)
+    from manga_renderer import render_manga
+    # ONE spot accent per story: env > persisted pick (never per-shot).
+    accent = spot_hex
+    jp_title = ""
+    for s in shots:
+        if getattr(s, "title_jp", ""):
+            jp_title = s.title_jp
+            break
+    series_tag = str(series.get("tagline") or "") if series else ""
+    # Renderer addresses frames by panel beat (grouped beats carry frame_indices);
+    # dashed-empty panels carry None and render as empty panels.
+    ok = render_manga(
+        shots, panel_frames, timeline, audio_path, video_path,
+        fps=fps, accent=accent,
+        preview_dir=Path("build/preview"),
+        music_path=music_path, foley_track=foley_track,
+        chapter_title=story_title(state), chapter_number=int(part_num),
+        series_tag=series_tag, jp_title=jp_title,
+        spot_name=spot_name, genre=str(series.get("genre") or "") if series else "",
+    )
     if not ok:
         logger.error("Rendering failed; aborting before upload")
         return
@@ -788,7 +958,7 @@ def run_pipeline(*, render_only: bool = False,
     if cfg.get("THUMBNAIL", True):
         try:
             from thumbnail import pick_key_frame, render_thumbnail
-            key_frame = pick_key_frame(shots, frames)
+            key_frame = pick_key_frame(shots, [f for f in panel_frames if f])
             thumb_path = Path("build/thumbnail.jpg")
             if key_frame and render_thumbnail(key_frame, story_title(state), thumb_path):
                 upload_thumbnail(video_id, access_token, thumb_path.read_bytes())
@@ -829,9 +999,10 @@ if __name__ == "__main__":
                         help="skip regeneration; reuse build/frames/frame_*.ext")
     parser.add_argument("--part", type=int, default=None, metavar="N",
                         help="plan/preview part N of the arc without touching the publish queue")
-    parser.add_argument("--bw-screentone", action="store_true",
-                        help="manga engine only: render in B&W with 45° halftone + spot colour")
+    parser.add_argument("--from-plan", type=str, default=None, metavar="PATH",
+                        help="render this approved pending plan verbatim (e.g. build/pending_plan.json) "
+                             "instead of planning a new story")
     args = parser.parse_args()
     run_pipeline(render_only=args.render_only,
                  reuse_frames=args.reuse_frames, plan_only=args.plan_only, part=args.part,
-                 bw_screentone=args.bw_screentone)
+                 from_plan=args.from_plan)

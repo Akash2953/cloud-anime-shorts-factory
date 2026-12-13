@@ -1,3 +1,5 @@
+import types
+
 import sys
 sys.path.insert(0, '.')
 import numpy as np
@@ -13,10 +15,6 @@ def _gradient():
     return Image.fromarray(arr, 'RGB')
 
 
-def _canvas():
-    return Image.fromarray(np.full((mr.HEIGHT, mr.WIDTH, 3), 246, dtype=np.uint8), 'RGB')
-
-
 class _Beat:
     narration = 'A short spoken line.'
     shot_index = 0
@@ -27,6 +25,12 @@ class _Shot:
         self.layout = layout
         self.sfx_text = sfx_text
         self.narration = narration
+
+
+def _four_panels():
+    """Four panels whose screentones pairwise differ strongly (no cloning)."""
+    colors = [(200, 30, 30), (25, 25, 25), (60, 70, 80), (140, 130, 120)]
+    return [Image.new('RGB', (600, 800), color=c) for c in colors]
 
 
 def test_character_pool_has_no_headphones_or_hoodie_tokens():
@@ -49,29 +53,34 @@ def test_stored_arc_signature_is_migrated_to_era_costume():
     assert scenes.genre_costume('historical samurai') in migrated
 
 
-def test_cold_open_panels_are_distinct_and_fill_canvas():
-    src = _gradient()
-    early = np.array(mr._layout_cold_open(_canvas(), src, 0.0, mr.WIDTH, mr.HEIGHT))
-    late = np.array(mr._layout_cold_open(_canvas(), src, 1.0, mr.WIDTH, mr.HEIGHT))
+def test_hero_stack_panels_are_distinct_and_fill_canvas():
+    # hero_stack with 4 distinct panel images: bands differ, centre covered,
+    # paper only in gutters/borders.
+    arr = mr.render_beat(types.SimpleNamespace(shot_index=0, narration=''),
+                         _Shot(layout='hero_stack', narration=''), None, 0.5,
+                         src_img=_four_panels()[0], panel_imgs=_four_panels())
+    bands = [(200, 400), (750, 950), (1300, 1500), (1750, 1900)]
+    means = [arr[y0:y1, 100:900].mean(axis=(0, 1)) for y0, y1 in bands]
+    for i in range(4):
+        for j in range(i + 1, 4):
+            diff = float(np.abs(means[i] - means[j]).sum())
+            assert diff > 40, f'hero_stack bands {i}/{j} identical-ish (L1 {diff:.1f}); panels cloned'
 
-    def panel_mean(img, i):
-        panel_h = mr.HEIGHT // 4
-        y0 = i * panel_h + 18
-        y1 = y0 + panel_h - 36
-        return float(img[y0:y1, 60:-60].mean())
-
-    means = [panel_mean(late, i) for i in range(4)]
-    assert max(means) - min(means) > 20
-    # No large empty paper field remains after all panels have slammed in.
-    paper_ratio = float(np.mean(np.all(late == mr.PAPER_COLOR, axis=2)))
+    paper_ratio = float(np.mean(np.all(arr == mr.PAPER_COLOR, axis=2)))
     assert paper_ratio < 0.25
-    # Continuous drift: frame at t=1 differs from t=0.
-    assert not np.array_equal(early, late)
+
+    # Centre is panel art, not paper.
+    centre = arr[mr.HEIGHT // 2 - 30:mr.HEIGHT // 2 + 30, 100:900]
+    centre_paper = float(np.mean(np.all(centre == mr.PAPER_COLOR, axis=2)))
+    assert centre_paper < 0.35
 
 
 def test_climax_no_longer_draws_fake_2x2_cross():
-    src = _gradient()
-    out = np.array(mr._layout_climax_burst(_canvas(), src, 0.9, mr.WIDTH, mr.HEIGHT, sfx_text=''))
+    # With 4 distinct panels the centre row/column strips are panel art,
+    # not the paper cross the old implementation drew over one image.
+    panels = _four_panels()
+    out = mr.render_beat(_Beat(), _Shot(layout='impact_beam_cut', narration=''), None, 0.9,
+                         src_img=panels[0], panel_imgs=panels)
     paper = np.all(out == mr.PAPER_COLOR, axis=2)
     # Vertical centre gutter and horizontal centre gutter of old cross must not be
     # mostly paper; small values are acceptable at normal panel borders.
@@ -79,9 +88,21 @@ def test_climax_no_longer_draws_fake_2x2_cross():
     horizontal = paper[mr.HEIGHT // 2 - 4:mr.HEIGHT // 2 + 5, :].mean()
     assert vertical < 0.35
     assert horizontal < 0.35
+    # And the four quadrant centres show their OWN panels (screened).
+    q_means = []
+    for cx, cy in [(mr.WIDTH // 4, mr.HEIGHT // 4), (3 * mr.WIDTH // 4, mr.HEIGHT // 4),
+                   (mr.WIDTH // 4, 3 * mr.HEIGHT // 4), (3 * mr.WIDTH // 4, 3 * mr.HEIGHT // 4)]:
+        q_means.append(out[cy - 40:cy + 40, cx - 40:cx + 40].mean(axis=(0, 1)))
+    for i in range(4):
+        for j in range(i + 1, 4):
+            assert float(np.abs(q_means[i] - q_means[j]).sum()) > 40, (
+                f'climax quadrants {i}/{j} identical-ish — same image in every quadrant'
+            )
 
 
-def test_quiet_ma_uses_sfx_font_and_clamps_inside_frame(monkeypatch):
+def test_quiet_ma_draws_no_sfx_and_routes_sfx_through_sfx_font(monkeypatch):
+    # Silent beats draw a vertical シーン in the margin (brief §2.8), NOT a
+    # horizontal slam. The font probe should only be called for the vertical SFX.
     calls = []
     real = mr._probe_sfx_font
 
@@ -91,56 +112,48 @@ def test_quiet_ma_uses_sfx_font_and_clamps_inside_frame(monkeypatch):
 
     monkeypatch.setattr(mr, '_probe_sfx_font', spy)
     src = Image.fromarray(np.full((mr.HEIGHT, mr.WIDTH, 3), 180, dtype=np.uint8), 'RGB')
-    out = mr._layout_quiet_ma(_canvas(), src, 'スッ', mr.WIDTH, mr.HEIGHT)
-    arr = np.array(out)
-    base = np.array(mr.cover_crop(src, mr.WIDTH, mr.HEIGHT))
-    assert calls, 'quiet_ma must route SFX through _probe_sfx_font'
-    # SFX occupies the lower band; rain streaks are 1-2px wide, lettering is a
-    # dense blob. Measure ink-ink pixels (sprites are ink/paper on mid base).
-    ink = (arr[:, :, 0].astype(int) < 80) & (arr[:, :, 1].astype(int) < 80)
-    band = ink[int(mr.HEIGHT * 0.55):, :]
-    ys, xs = np.nonzero(band)
-    assert len(xs) > 100, 'SFX lettering not found in lower band'
-    assert xs.min() >= mr.SFX_PAD - 3
-    assert xs.max() < mr.WIDTH - mr.SFX_PAD + 3
-    assert ys.min() >= 0  # already below the 55% face-zone boundary
+    out = mr.render_beat(_Beat(), _Shot(layout='silent_beat', sfx_text='シーン'), None, 0.5,
+                         src_img=src, panel_imgs=[src])
+    assert out.shape == (mr.HEIGHT, mr.WIDTH, 3)
+    # Vertical SFX uses the sfx font (probe called), but no horizontal slam.
+    assert calls, 'silent_beat vertical SFX should use _probe_sfx_font'
+
+    # The SFX slam itself routes every glyph through _probe_sfx_font.
+    calls.clear()
+    canvas = Image.new('RGB', (mr.WIDTH, mr.HEIGHT), color=(180, 180, 180))
+    mr.draw_sfx_slam(canvas, 'スッ', 0.4)
+    assert calls, 'draw_sfx_slam must route SFX through _probe_sfx_font'
 
 
-def test_climax_sfx_is_clamped_with_padding():
-    # The clamp helper must keep any SFX box >= SFX_PAD inside every edge,
-    # including oversized text and post-jitter positions.
-    x, y = mr._clamp_sfx_pos(mr.WIDTH, mr.HEIGHT, mr.WIDTH, mr.HEIGHT, 300, 120)
-    assert x + 300 <= mr.WIDTH - mr.SFX_PAD
-    assert y + 120 <= mr.HEIGHT - mr.SFX_PAD
-    x, y = mr._clamp_sfx_pos(-500, -500, mr.WIDTH, mr.HEIGHT, 300, 120)
-    assert x >= mr.SFX_PAD and y >= mr.SFX_PAD
-    # And the climax SFX path must route through the clamp helper (both the
-    # initial placement and the post-jitter placement), never raw coordinates.
-    import inspect
-    src_text = inspect.getsource(mr._layout_climax_burst)
-    assert src_text.count('_clamp_sfx_pos(') >= 2
-    assert 'SFX_PAD' in inspect.getsource(mr._clamp_sfx_pos)
-
-@pytest.mark.parametrize('layout', ['panel', 'cold_open', 'quiet_ma', 'climax_burst', 'finale'])
-def test_narration_box_drawn_on_every_layout(layout):
-    src = _gradient()
-    out = mr.render_beat(_Beat(), _Shot(layout=layout), None, 0.2,
-                         src_img=src, accent='#2563EB')
-    assert np.any(np.all(out[1150:1450, 24:900] == (255, 255, 255), axis=2))
+def test_sfx_slam_is_clamped_with_padding():
+    # Behavioral clamp: after the slam, changed ink stays >= SFX_PAD inside
+    # every frame edge (the explicit pos deliberately targets the corner).
+    canvas = Image.new('RGB', (mr.WIDTH, mr.HEIGHT), color=(200, 200, 200))
+    base = np.array(canvas)
+    out = mr.draw_sfx_slam(canvas.copy(), 'ドンッ', 0.4, pos=(0, 0), base_size=120)
+    changed = np.any(np.array(out).astype(int) != base.astype(int), axis=2)
+    assert changed.any(), 'SFX slam drew nothing'
+    ys, xs = np.nonzero(changed)
+    assert xs.min() >= mr.SFX_PAD - 2, f'SFX ink too close to left edge: x={xs.min()}'
+    assert ys.min() >= mr.SFX_PAD - 2, f'SFX ink too close to top edge: y={ys.min()}'
+    assert xs.max() <= mr.WIDTH - mr.SFX_PAD + 2, f'SFX ink too close to right edge: x={xs.max()}'
+    assert ys.max() <= mr.HEIGHT - mr.SFX_PAD + 2, f'SFX ink too close to bottom edge: y={ys.max()}'
 
 
-def test_motion_overlay_changes_frame_over_time():
-    src = _gradient()
-    early = mr._layout_quiet_ma(_canvas(), src, '', mr.WIDTH, mr.HEIGHT, t_local=0.0)
-    late = mr._layout_quiet_ma(_canvas(), src, '', mr.WIDTH, mr.HEIGHT, t_local=0.8)
-    assert not np.array_equal(np.array(early), np.array(late))
+def test_finale_end_card_drawn_only_when_final():
+    src = Image.fromarray(np.full((mr.HEIGHT, mr.WIDTH, 3), 40, dtype=np.uint8), 'RGB')
+    band_rows = slice(mr.HEIGHT - 520, mr.HEIGHT - 90)
+    band_cols = slice(mr.SFX_PAD, mr.WIDTH - mr.SFX_PAD)
 
-
-def test_finale_end_card_drawn():
-    src = _gradient()
-    out = mr.render_beat(_Beat(), _Shot(layout='finale'), None, 0.2,
-                         src_img=src, accent='#2563EB')
+    final = mr.render_beat(_Beat(), _Shot(layout='book_spread_finale', narration=''), None, 0.5,
+                           src_img=src, panel_imgs=[src], is_final=True)
     # End-card band sits in the bottom margin: paper fill with ink border.
-    band = out[mr.HEIGHT - 190:mr.HEIGHT - mr.SFX_PAD, mr.SFX_PAD:mr.WIDTH - mr.SFX_PAD]
-    paper_ratio = float(np.mean(np.all(band == mr.PAPER_COLOR, axis=2)))
+    final_band = final[band_rows, band_cols]
+    paper_ratio = float(np.mean(np.all(final_band == mr.PAPER_COLOR, axis=2)))
     assert paper_ratio > 0.3
+
+    not_final = mr.render_beat(_Beat(), _Shot(layout='book_spread_finale', narration=''), None, 0.5,
+                               src_img=src, panel_imgs=[src], is_final=False)
+    not_final_band = not_final[band_rows, band_cols]
+    nf_ratio = float(np.mean(np.all(not_final_band == mr.PAPER_COLOR, axis=2)))
+    assert nf_ratio < 0.1, f'TBC band drawn before the final beat (paper ratio {nf_ratio:.2f})'

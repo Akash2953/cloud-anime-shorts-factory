@@ -56,6 +56,10 @@ class TestRotation(unittest.TestCase):
 
 
 class TestMixGraph(unittest.TestCase):
+    def test_the_graph_defaults_to_a_quiet_bed(self):
+        import music
+        graph = music.mix_graph(10.0)
+        assert "volume=-26.0dB" in graph
     def test_the_graph_template_has_key_labels(self):
         g = mix_graph(55.0)
         self.assertIn("[1:a]", g)
@@ -75,7 +79,7 @@ class TestMixGraph(unittest.TestCase):
         self.assertIn("attack=200:release=300", g)
 
     def test_input_indices_are_configurable(self):
-        # render_narration puts images first, so the voice is rarely input 0.
+        # The manga pipe puts rawvideo first, so the voice is rarely input 0.
         g = mix_graph(55.0, voice_index=8, music_index=9)
         self.assertIn("[9:a]", g)
         self.assertIn("[8:a]", g)

@@ -15,11 +15,17 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-# The thumbnail burns text with the same face the captions use, so the feed image and the video
-# look like one product. One candidate list, shared with captions.py rather than copied.
-from captions import _resolve_font as _resolve_font_source
-
 logger = logging.getLogger(__name__)
+
+# Font candidates for the burned-in title (heavy sans; first hit wins). Inlined from the
+# deleted captions module so the thumbnail stage never depends on the caption stack.
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/Library/Fonts/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    r"C:\Windows\Fonts\arialbd.ttf",
+    r"C:\Windows\Fonts\DejaVuSans-Bold.ttf",
+)
 
 # Thumbnail canvas. YouTube's documented minimum is 1280x720; Shorts are shown vertically, so a
 # 9:16 canvas at 1080x1920 is both above that pixel count and the right shape for the feed.
@@ -41,9 +47,14 @@ def pick_key_frame(shots, frames: list[Path]) -> Path | None:
     return frames[0]
 
 
-def _resolve_font(font_path: str | None) -> str:
-    """Same probe order as the captions; only the path is needed here."""
-    return _resolve_font_source(font_path)[0]
+def _resolve_font(font_path: str | None = None) -> str:
+    """First existing heavy-sans font path (explicit path wins), or "" when none."""
+    if font_path and Path(font_path).exists():
+        return font_path
+    for cand in _FONT_CANDIDATES:
+        if Path(cand).exists():
+            return cand
+    return ""
 
 
 def _wrap(draw, text: str, font, max_width: int) -> list[str]:

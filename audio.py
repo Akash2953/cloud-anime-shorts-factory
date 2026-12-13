@@ -32,14 +32,19 @@ MODEL_URL = (
 VOICE_URL = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/{name}.bin"
 
 # English voices that suit narration. Style matrices are 510x1x256 float32.
-DEFAULT_VOICES: tuple[str, ...] = ("af_heart", "am_michael", "af_bella", "am_fenrir")
+# Every voice any pool can select MUST be packed: a clean install downloads exactly
+# this tuple, so a pool voice missing here would crash the first dark-genre short.
+DEFAULT_VOICES: tuple[str, ...] = (
+    "af_heart", "af_bella", "af_nicole", "af_sky",
+    "am_michael", "am_fenrir", "am_adam", "bm_george",
+)
 
 # The voices packed into voices-v1.0.bin, split by the gender they read as. A narrator has to
 # sound like the protagonist, so the story's voice is drawn from the matching pool instead of
 # every short being read by the same American woman.
 VOICES_BY_GENDER: dict[str, tuple[str, ...]] = {
     "female": ("af_heart", "af_bella", "af_nicole", "af_sky"),
-    "male": ("am_michael", "am_fenrir", "bm_george"),
+    "male": ("am_michael", "am_fenrir", "am_adam", "bm_george"),
 }
 
 
@@ -223,22 +228,6 @@ def write_wav(path: Path, audio: np.ndarray) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(path), audio, SAMPLE_RATE, subtype="PCM_16")
     return path
-
-
-def join_with_gaps(segments: list[np.ndarray], gap_seconds: float = 0.35) -> tuple[np.ndarray, list[float]]:
-    """Concatenate lines with a breath between them; return audio and each cue's start time."""
-    gap = np.zeros(int(SAMPLE_RATE * gap_seconds), dtype=np.float32)
-    parts: list[np.ndarray] = []
-    starts: list[float] = []
-    cursor = 0.0
-    for i, seg in enumerate(segments):
-        if i:
-            parts.append(gap)
-            cursor += gap_seconds
-        starts.append(cursor)
-        parts.append(seg)
-        cursor += len(seg) / SAMPLE_RATE
-    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32), starts
 
 
 if __name__ == "__main__":

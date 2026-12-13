@@ -123,25 +123,12 @@ def load_config() -> dict:
         "SERIES_PARTS": _series_parts(os.environ.get("SERIES_PARTS")),
         "PARTS_MIN": _parts_bound(os.environ.get("PARTS_MIN"), 1),
         "PARTS_MAX": _parts_bound(os.environ.get("PARTS_MAX"), MAX_PARTS),
-        # Shots per part. 0 = derive from PREFERRED_SECONDS (~6.8s per cut).
+        # Shots per part. 0 = derive from PREFERRED_SECONDS (~3s per panel cut).
         "SHOTS_PER_PART": int(os.environ.get("SHOTS_PER_PART") or 0),
         "PREFERRED_SECONDS": float(os.environ.get("PREFERRED_SECONDS") or 55),
-        # Word-synced captions. WORD_CAPTIONS off reverts to no captions (existing behaviour).
-        # ACCENT_PALETTE is a CSV of hex codes (twelve-hour cycle per accent word in a group).
-        # CAPTION_FONT empty -> captions.py probes the OS-default candidates.
-        "WORD_CAPTIONS": os.environ.get("WORD_CAPTIONS", "true").lower() == "true",
-        "ACCENT_PALETTE": tuple(
-            s.strip() for s in os.environ.get("ACCENT_PALETTE", "#FF2D55,#FFD60A,#00E5FF").split(",")
-            if s.strip()
-        ),
-        "CAPTION_FONT": os.environ.get("CAPTION_FONT", ""),
-        # base.en is the sweet spot for English narration: 150 MB cacheable, ~600 MB RAM peak,
-        # ~1-3 s per 60 s short on a 2-core CPU. Larger models drift less but cost disk/RAM/time.
-        "WHISPER_MODEL": os.environ.get("WHISPER_MODEL", "base.en"),
-        # 350 ms = the example case ('she ran towards' -> ['she ran','towards']).
-        "WORD_GAP_MS": int(os.environ.get("WORD_GAP_MS", "350")),
-        # Caption entrance/exit: none | fade | slide (default). See render.render_narration.
-        "CAPTION_ANIMATION": os.environ.get("CAPTION_ANIMATION", "slide").lower(),
+        # The ONE spot accent colour for the whole video (STYLE §3). Empty = the
+        # renderer's vermilion default #F03C1E. This is the only accent knob.
+        "ACCENT_COLOR": os.environ.get("ACCENT_COLOR", ""),
         # End-of-short call to action. 0 disables it entirely.
         "CTA_SECONDS": float(os.environ.get("CTA_SECONDS", 4.0)),
         # The CTA is spoken by a brighter, faster voice than the narration so it does not read
@@ -158,11 +145,4 @@ def load_config() -> dict:
         # Delete frames/captions/audio/MP4 once the upload succeeds. Off keeps them for a manual
         # re-render (`--reuse-frames`); on, a run leaves nothing behind but the video on YouTube.
         "CLEANUP_AFTER_UPLOAD": os.environ.get("CLEANUP_AFTER_UPLOAD", "true").lower() == "true",
-        # Render engine (Task 5): "manga" (default) runs the PIL/NumPy manga-panels compositor;
-        # "slideshow" restores the legacy FFmpeg Ken Burns path. The manga path derives beat
-        # timing from build_timeline; the slideshow path keeps beat_track so captions align.
-        "RENDERER": os.environ.get("RENDERER", "manga").lower(),
-        # Manga B&W screentone mode (Task 5): true converts every frame to 45° AM halftone
-        # with a single flat spot colour. Equivalent to --bw-screentone on the CLI.
-        "MANGA_BW": os.environ.get("MANGA_BW", "false").lower() == "true",
     }

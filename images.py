@@ -207,17 +207,29 @@ def frame_index(path: Path) -> int:
     return int(match.group(1)) if match else 10 ** 6
 
 
-def load_frames(img_dir: Path) -> list[Path]:
-    """Frames in shot order.
+def load_frames(img_dir: Path, manifest: dict | None = None) -> list[Path]:
+    """Frames in shot order, one per index.
 
     Sorted numerically, not lexicographically: `sorted()` puts `frame_10` before `frame_2`, which
-    silently reorders every short long enough to reach double digits.
+    silently reorders every short long enough to reach double digits. When several files share
+    an index the NEWEST mtime wins — there is no `.jpg` preference, because a stale `.jpg` from
+    an earlier run must never beat the frame this run actually generated. When a manifest is
+    given, only the files it lists are considered.
     """
-    extension_rank = {".jpg": 0, ".jpeg": 0, ".png": 1, ".webp": 2}
+    if manifest:
+        best: dict[int, Path] = {}
+        for entry in manifest.get("frames", []):
+            path = img_dir / entry.get("file", "")
+            index = int(entry.get("index", frame_index(path)))
+            if path.exists():
+                best[index] = path
+        return [best[index] for index in sorted(best)]
     best: dict[int, Path] = {}
-    for path in sorted(img_dir.glob("frame_*.*"),
-                       key=lambda p: (frame_index(p), extension_rank.get(p.suffix.lower(), 3))):
-        best.setdefault(frame_index(path), path)
+    for path in img_dir.glob("frame_*.*"):
+        index = frame_index(path)
+        current = best.get(index)
+        if current is None or path.stat().st_mtime >= current.stat().st_mtime:
+            best[index] = path
     return [best[index] for index in sorted(best)]
 
 
@@ -249,6 +261,28 @@ def _save(data: bytes, img_dir: Path, index: int) -> Path:
     path = img_dir / f"frame_{index}{image_ext(data)}"
     path.write_bytes(data)
     return path
+
+
+def _write_manifest(img_dir: Path, prompts: list[str], frames: list[Path]) -> None:
+    """Record exactly which files this run produced, with a hash of each prompt.
+
+    The manifest is what lets a later `--reuse-frames` run tell this run's frames
+    apart from whatever stale files share the directory: `load_frames` reads only
+    the listed files, and a prompt-hash mismatch means the frame belongs to a
+    different plan.
+    """
+    import hashlib, json
+    entries = []
+    for index, path in enumerate(frames):
+        prompt = prompts[index] if index < len(prompts) else ""
+        entries.append({
+            "index": index,
+            "file": path.name,
+            "prompt_sha": hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16],
+            "bytes": path.stat().st_size if path.exists() else 0,
+        })
+    (img_dir / "manifest.json").write_text(
+        json.dumps({"frames": entries}, indent=2), encoding="utf-8")
 
 
 def _fill_holds(slots: list[Path | None]) -> list[Path]:
@@ -586,6 +620,7 @@ def produce_images(
 
         filled = _fill_holds(frames)
         if filled:
+            _write_manifest(img_dir, prompts, filled)
             used = "edit" if edits else "fresh"
             logger.info("Strategy '%s': %d shot(s) conditioned on the canonical frame", used, edits)
             return filled, used
@@ -609,4 +644,6 @@ def produce_images(
         if reason == "fatal":
             break
         slots.append(None)
-    return _fill_holds(slots), "fresh"
+    filled = _fill_holds(slots)
+    _write_manifest(img_dir, prompts, filled)
+    return filled, "fresh"

@@ -1,7 +1,7 @@
 """audio_mixer: tight-gap timeline, exact-timestamp foley, final mix graph.
 
 The contract under test:
-- beats sit 0.10-0.15 s apart (tight, not the old 0.35 s breath)
+- beats sit 0.25-0.45 s apart (STYLE window; default 0.35 s)
 - a quiet_ma beat holds 0.8-1.2 s of intentional silence
 - every beat (spoken or silent) is timed sample-accurately at 24 kHz
 - foley events land at their exact timestamps, unknown names are ignored
@@ -50,7 +50,7 @@ def window_rms(x: np.ndarray, start_s: float, end_s: float) -> float:
 
 
 class TestBuildTimeline(unittest.TestCase):
-    def test_three_voiced_beats_with_tight_gaps(self):
+    def test_three_voiced_beats_with_style_gaps(self):
         shots = [spoken_shot(f"Beat {i} line of narration here.") for i in range(3)]
         voiced = [sine(1.0), sine(0.8), sine(1.2)]
         tl = build_timeline(shots, voiced)
@@ -60,32 +60,35 @@ class TestBuildTimeline(unittest.TestCase):
         for beat, seg in zip(tl.beats, voiced):
             self.assertIsInstance(beat, Beat)
             self.assertFalse(beat.is_quiet)
-            # sample-accurate: the track slice IS the spoken segment
+            # Span contract (bug fix 3): beat span = exact clip + 0.30s pause inside it.
             a = int(round(beat.start_s * SAMPLE_RATE))
-            b = int(round(beat.end_s * SAMPLE_RATE))
-            self.assertEqual(b - a, seg.size)
-            self.assertTrue(np.allclose(tl.track[a:b], seg, atol=1e-6))
+            self.assertAlmostEqual(beat.clip_s, seg.size / SAMPLE_RATE, places=6)
+            self.assertAlmostEqual(beat.end_s - beat.start_s,
+                                   seg.size / SAMPLE_RATE + 0.30, places=6)
+            self.assertTrue(np.allclose(tl.track[a:a + seg.size], seg, atol=1e-6))
 
         b0, b1, b2 = tl.beats
-        gap1 = b1.start_s - b0.end_s
-        gap2 = b2.start_s - b1.end_s
-        self.assertGreaterEqual(gap1, 0.10)
-        self.assertLessEqual(gap1, 0.15)
-        self.assertGreaterEqual(gap2, 0.10)
-        self.assertLessEqual(gap2, 0.15)
+        # Beats tile back-to-back (pause lives inside each span, not between spans).
+        self.assertAlmostEqual(b1.start_s, b0.end_s, places=6)
+        self.assertAlmostEqual(b2.start_s, b1.end_s, places=6)
+        for beat in tl.beats:
+            self.assertGreaterEqual(beat.pause_s, 0.25)
+            self.assertLessEqual(beat.pause_s, 0.45)
 
     def test_total_is_beats_plus_gaps_plus_tail(self):
         shots = [spoken_shot(f"Beat {i} narration.") for i in range(3)]
         voiced = [sine(1.0), sine(1.0), sine(1.0)]
-        tl = build_timeline(shots, voiced, gap_s=0.12, tail_s=0.6)
-        expected = 3 * 1.0 + 2 * 0.12 + 0.6
+        tl = build_timeline(shots, voiced, gap_s=0.35, tail_s=0.6)
+        # Every spoken beat carries its pause inside its span: 3*(1.0+0.35) + tail.
+        expected = 3 * (1.0 + 0.35) + 0.6
         self.assertAlmostEqual(tl.total_s, expected, places=6)
         self.assertEqual(tl.track.size, int(round(expected * SAMPLE_RATE)))
 
     def test_track_ends_with_the_tail_pad_of_silence(self):
         shots = [spoken_shot("One beat only, spoken.")]
         tl = build_timeline(shots, [sine(1.0)], tail_s=0.6)
-        tail = tl.track[int(1.0 * SAMPLE_RATE):]
+        beat = tl.beats[0]
+        tail = tl.track[int(round(beat.end_s * SAMPLE_RATE)):]
         self.assertEqual(tail.size, int(0.6 * SAMPLE_RATE))
         self.assertAlmostEqual(float(np.abs(tail).max()), 0.0, places=6)
 
@@ -193,6 +196,9 @@ class TestFoley(unittest.TestCase):
 
 
 class TestMixFinal(unittest.TestCase):
+    def test_the_ambient_bed_sits_at_minus_26_db(self):
+        import audio_mixer
+        self.assertEqual(audio_mixer.MUSIC_DB, -26.0)
     def _args(self, total: float = 10.0):
         voice = sine(total)
         fol = np.zeros_like(voice)

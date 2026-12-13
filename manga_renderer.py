@@ -1,21 +1,15 @@
-"""Manga-panels compositor for 9:16 vertical shorts.
+"""Manga-panels compositor for 9:16 vertical shorts (STYLE.md rebuild).
 
-Implements the visual half of the manga-panels renderer:
-- Paper canvas with procedural grain
-- Cover-crop with focus point
-- Ken Burns drift helper
-- Polygon panel paste with ink border and hard shadow
-- Halftone conversion (NumPy dot grid, accent color)
-- ease_out_back easing
-- Focus lines (radial speed lines, seeded)
-- narration_box_bounds (safe-zone rect)
-- render_narration_box (draw narration box onto a PIL ImageDraw canvas)
-- render_beat (dispatch one frame by layout)
-- render_manga: full ffmpeg-pipe render
+The panel is the cut: every panel is a DISTINCT clean-ink generated image
+(composited unchanged by `manga_prep` — no halftone, no red-key filter), laid out
+as a vertical manga page (hero + stacked support/insert panels, 4px borders, paper
+gutters), revealed in reading order on the beat. Lettering is drawn, not typed:
+a chapter header on beat 1, margin-anchored caption bars, oval speech balloons
+with speaker pills, and small corner Katakana SFX on impact beats only.
+`TO BE CONTINUED` + page numbers appear only on the final story beat.
 
-Frame count rule (Review Focus line 31):
-  Every beat emits exactly ceil(beat_duration * fps) frames so the A/V
-  cannot desync. Never round down, never use the planned seconds.
+Frame count rule (A/V sync contract): every beat emits exactly
+ceil(beat_duration * fps) frames. Never round down, never use planned seconds.
 """
 
 from __future__ import annotations
@@ -28,96 +22,79 @@ import threading
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from render import _encode, _probe_seconds  # reuse verify logic; pipe path uses probe only
+from manga_prep import clean_panel
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Constants
+# Single-source style constants (STYLE.md §2/§3). Change the accent/paper HERE.
 # ---------------------------------------------------------------------------
 
-PAPER_COLOR = (246, 242, 233)   # #F6F2E9
-INK_COLOR   = (18,  18,  22)    # #121216
-SHADOW_OFFSET = 8               # px; hard drop-shadow under each panel
-BORDER_WIDTH  = 7               # px; default ink border around panels
-PANEL_GUTTER  = 18              # px; clean paper gutter between manga panels
-SFX_PAD       = 40              # px; SFX must stay this far from every frame edge
+PAPER_COLOR = (244, 240, 230)   # #F4F0E6 — warm cream manga paper (canvas + gutters)
+INK_COLOR = (20, 20, 24)        # #141418
+ACCENT_COLOR = "#F03C1E"        # fallback default; per-story spot is picked at random
+                                # (scenes.pick_spot_color) and threaded in by the caller.
+SHADOW_OFFSET = 8               # px; kept for compat, no longer drawn on panels
+BORDER_WIDTH = 4                # px; clean panel border
+PANEL_GUTTER = 18               # px; paper gutter between panels
+SFX_PAD = 40                    # px; lettering stays this far from every frame edge
+# Bottom caption zone starts here; SFX/hard-cut art must stay above it.
+CAPTION_ZONE_Y = 1500
+GRAIN_AMPLITUDE = 6.4           # ~2.5% of 255 (brief: 2-3% procedural paper grain)
+CAPTION_BORDER_WIDTH = 3        # px (brief 2.5px; PIL widths are ints)
+CAPTION_SHADOW_OFFSET = 3       # px solid accent offset shadow behind narration boxes
+NARRATION_FILL = (255, 255, 255)  # white narration boxes (brief §1)
+DIVIDER_WIDTH = 4               # px spot-colour divider bars
+END_CARD_BAR_WIDTH = 8          # px spot-colour left border on end card
+SFX_OVERSHOOT = (1.15, 1.25)    # 120ms scale-bounce (brief §3)
+SFX_SETTLE_S = 0.12
+PARTICLE_DEFAULT_DENSITY = 36
 
 WIDTH, HEIGHT = 1080, 1920
-FPS_DEFAULT   = 24
+FPS_DEFAULT = 24
 
-# Shorts safe zone for text / UI
-SAFE_X = 900
+# Shorts safe zone for text / UI (legacy bounds kept for caption clamping)
+SAFE_X = 1000
 SAFE_Y = 1500
-
-# ---------------------------------------------------------------------------
-# Task 4 constants
-# ---------------------------------------------------------------------------
 
 # Preview keyframe names, in canonical order.
 PREVIEW_KEYS = ("hook", "multi_panel", "quiet_beat", "climax_burst", "finale")
 
-# cold_open slam timestamps (seconds): panel 2, 3, 4
-_COLD_OPEN_SLAMS = (0.15, 0.50, 0.85)
-
-# Narration-box layout constants
-_NB_LEFT   = 24    # left gutter (px)
-_NB_MAX_W  = 843   # max text width: SAFE_X - _NB_LEFT - _NB_ACCENT - 2*_NB_PAD - _NB_BORDER = 900-24-8-20-5
-_NB_BORDER = 5     # ink border width (px)
-_NB_SHADOW = 3     # hard shadow offset (px)
-_NB_ACCENT = 8     # accent bar width (px)
-_NB_PAD    = 10    # internal padding (px)
-
-# Map layout names to PREVIEW_KEYS slots
+# Map layout names to PREVIEW_KEYS slots (9 dynamic layouts + legacy aliases).
 _LAYOUT_TO_PREVIEW_SLOT = {
-    "cold_open":    0,  # hook
-    "triptych":     1,  # multi_panel
-    "split_slant":  1,  # multi_panel (fallback)
-    "quiet_ma":     2,  # quiet_beat
-    "climax_burst": 3,  # climax_burst
-    "finale":       4,  # finale
+    "intro_montage": 0, "title_hero_split": 0, "hero_stack": 0, "cold_open": 0,
+    "sequential_triptych": 1, "asymmetric_split": 1, "pip_inset": 1,
+    "triptych": 1, "split_slant": 1,
+    "silent_beat": 2, "quiet_ma": 2,
+    "impact_beam_cut": 3, "speedline_eye_strip": 3,
+    "climax_burst": 3, "eye_push": 3, "eye_insert": 3,
+    "book_spread_finale": 4, "finale_spread": 4, "finale": 4,
 }
 
 
 # ---------------------------------------------------------------------------
-# ease_out_back
+# ease_out_back / paper_canvas / cover_crop
 # ---------------------------------------------------------------------------
 
 def ease_out_back(t: float, overshoot: float = 1.70158) -> float:
-    """Standard back-ease-out: starts fast, overshoots, then settles.
-
-    ease_out_back(0) == 0, ease_out_back(1) == 1, with a mid-curve
-    excursion > 1.0 (default overshoot ≈ 1.70158).
-    """
+    """Standard back-ease-out: starts fast, overshoots, then settles."""
     c1 = overshoot
     c3 = c1 + 1.0
     s = t - 1.0
     return 1.0 + c3 * (s ** 3) + c1 * (s ** 2)
 
 
-# ---------------------------------------------------------------------------
-# paper_canvas
-# ---------------------------------------------------------------------------
-
 _PAPER_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
 
 
 def paper_canvas(w: int, h: int, seed: int = 0) -> np.ndarray:
-    """Return a uint8 (h, w, 3) array: paper base #F6F2E9 + seeded grain.
+    """Return a uint8 (h, w, 3) array: paper #F4F0E6 + seeded ~2.5% grain.
 
-    Grain amplitude is 10 % of the 0-255 range (≈ 25.5 max swing), giving a
-    realistic inkjet/offset-print texture while keeping the mean within ±8
-    of the target paper color per channel.
-
-    Results are cached per (w, h, seed): the canvas is identical for every
-    frame of a beat, and regenerating 2M float32 noise samples costs ~50 ms
-    — ×1,300 frames that alone was a minute of render time. A copy is
-    returned so callers may mutate their array safely.
+    Cached per (w, h, seed); a copy is returned so callers may mutate safely.
     """
     key = (w, h, seed)
     cached = _PAPER_CACHE.get(key)
@@ -126,17 +103,12 @@ def paper_canvas(w: int, h: int, seed: int = 0) -> np.ndarray:
     rng = np.random.default_rng(seed)
     base = np.array(PAPER_COLOR, dtype=np.float32)
     canvas = np.full((h, w, 3), base, dtype=np.float32)
-    # 10 % amplitude grain on each channel independently.
-    noise = rng.uniform(-25.5, 25.5, (h, w, 3)).astype(np.float32)
+    noise = rng.uniform(-GRAIN_AMPLITUDE, GRAIN_AMPLITUDE, (h, w, 3)).astype(np.float32)
     canvas = np.clip(canvas + noise, 0, 255).astype(np.uint8)
-    if len(_PAPER_CACHE) < 8:  # bound memory: at most a few canvases (~6 MB each)
+    if len(_PAPER_CACHE) < 8:
         _PAPER_CACHE[key] = canvas
     return canvas.copy()
 
-
-# ---------------------------------------------------------------------------
-# cover_crop
-# ---------------------------------------------------------------------------
 
 def cover_crop(
     img: Image.Image,
@@ -144,88 +116,69 @@ def cover_crop(
     h: int,
     focus: tuple[float, float] = (0.5, 0.5),
 ) -> Image.Image:
-    """Scale-to-cover then crop around *focus* (0-1 normalized x, y).
-
-    Never distorts aspect ratio. Never adds black bars (letterbox).
-    The focus point moves the crop window toward that part of the image.
-    """
+    """Scale-to-cover then crop around *focus* (0-1 normalized x, y). Never distorts."""
     src_w, src_h = img.size
-    # Scale factor: the minimum that makes BOTH dimensions >= target.
     scale = max(w / src_w, h / src_h)
     new_w = math.ceil(src_w * scale)
     new_h = math.ceil(src_h * scale)
     scaled = img.resize((new_w, new_h), Image.LANCZOS)
-
-    # Crop window: how much we can shift from (0,0).
     max_x = new_w - w
     max_y = new_h - h
     left = int(round(focus[0] * max_x))
-    top  = int(round(focus[1] * max_y))
-    # Clamp in case of float rounding.
+    top = int(round(focus[1] * max_y))
     left = max(0, min(left, max_x))
-    top  = max(0, min(top,  max_y))
+    top = max(0, min(top, max_y))
     return scaled.crop((left, top, left + w, top + h))
 
 
-def _cover_scaled(img: Image.Image, w: int, h: int) -> Image.Image:
-    """Scale *img* once to cover (w, h) (LANCZOS) and return the scaled image.
-
-    For multi-panel layouts: scale once, then crop each panel's rect out of
-    the result — far cheaper than cover-cropping the full source per panel
-    (each LANCZOS scale of a 1472×2624 frame costs ~20 ms; ×4 panels ×1,300
-    frames dominated the climax render).
-    """
-    src_w, src_h = img.size
-    scale = max(w / src_w, h / src_h)
-    new_w = math.ceil(src_w * scale)
-    new_h = math.ceil(src_h * scale)
-    if (new_w, new_h) == (src_w, src_h):
-        return img
-    return img.resize((new_w, new_h), Image.LANCZOS)
-
-
 # ---------------------------------------------------------------------------
-# Ken Burns drift helper
+# Panel paste: true crop inside a mitred 7px border (no shadow, no squash).
 # ---------------------------------------------------------------------------
 
-def ken_burns_frame(
-    img: Image.Image,
-    frame_index: int,
-    total_frames: int,
-    *,
-    zoom_min: float = 1.0,
-    zoom_max: float = 1.12,
-    focus: tuple[float, float] = (0.5, 0.5),
-    push_in: bool = True,
-) -> Image.Image:
-    """Single frame of a Ken Burns push-in (or pull-out) on *img*.
-
-    Zoom lerps linearly from zoom_min to zoom_max (push_in=True) or the
-    reverse. Crop origin lerps 0 → max so the subject drifts into view.
-    """
-    t = frame_index / max(total_frames - 1, 1)
-    if not push_in:
-        t = 1.0 - t
-    zoom = zoom_min + (zoom_max - zoom_min) * t
-
-    src_w, src_h = img.size
-    crop_w = int(src_w / zoom)
-    crop_h = int(src_h / zoom)
-
-    max_left = src_w - crop_w
-    max_top  = src_h - crop_h
-    left = int(focus[0] * max_left * t)
-    top  = int(focus[1] * max_top  * t)
-    left = max(0, min(left, max_left))
-    top  = max(0, min(top,  max_top))
-
-    cropped = img.crop((left, top, left + crop_w, top + crop_h))
-    return cropped.resize((src_w, src_h), Image.LANCZOS)
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    h = (hex_color or "#F03C1E").lstrip("#")
+    if len(h) == 3:
+        h = h[0] * 2 + h[1] * 2 + h[2] * 2
+    try:
+        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return (240, 60, 30)
 
 
-# ---------------------------------------------------------------------------
-# paste_polygon_panel
-# ---------------------------------------------------------------------------
+def _paste_binding(canvas: Image.Image, img: Image.Image,
+                   x0: int, y0: int, x1: int, y1: int,
+                   border: int = BORDER_WIDTH) -> None:
+    """Paste *img* cover-cropped into the rect, then stroke a mitred ink border."""
+    w, h = max(x1 - x0 - 2 * border, 1), max(y1 - y0 - 2 * border, 1)
+    inner = cover_crop(img, w, h) if img.size != (w, h) else img
+    canvas.paste(inner, (x0 + border, y0 + border))
+    draw = ImageDraw.Draw(canvas)
+    for b in range(border):
+        draw.rectangle([x0 + b, y0 + b, x1 - 1 - b, y1 - 1 - b], outline=INK_COLOR)
+
+
+def _slot_images(imgs: list, n: int) -> list:
+    """One image per panel slot, never a repeat: a short list collapses to one full frame."""
+    if not imgs:
+        return []
+    if len(imgs) < n:
+        logger.warning("%d image(s) for %d panel slots: collapsing to a single frame "
+                       "instead of repeating one image", len(imgs), n)
+        return [imgs[0]]
+    return list(imgs[:n])
+
+
+def _paste_dashed_empty(canvas: Image.Image, x0: int, y0: int, x1: int, y1: int) -> None:
+    """Dashed-border empty panel (STYLE §8): still to be filled, by design."""
+    draw = ImageDraw.Draw(canvas)
+    dash, gap = 28, 16
+    for x in range(x0, x1, dash + gap):
+        draw.line([(x, y0), (min(x + dash, x1), y0)], fill=INK_COLOR, width=4)
+        draw.line([(x, y1), (min(x + dash, x1), y1)], fill=INK_COLOR, width=4)
+    for y in range(y0, y1, dash + gap):
+        draw.line([(x0, y), (x0, min(y + dash, y1))], fill=INK_COLOR, width=4)
+        draw.line([(x1, y), (x1, min(y + dash, y1))], fill=INK_COLOR, width=4)
+
 
 def paste_polygon_panel(
     canvas: Image.Image,
@@ -233,249 +186,54 @@ def paste_polygon_panel(
     quad: list[tuple[int, int]],
     border: int = BORDER_WIDTH,
 ) -> None:
-    """Paste *img* into the quadrilateral *quad* on *canvas* in-place.
-
-    Draw order:
-      1. Hard drop-shadow: a solid black polygon offset (+SHADOW_OFFSET, +SHADOW_OFFSET).
-      2. The image, warped via QUAD transform into *quad*.
-      3. Ink border: a stroked polygon outline of width *border*.
-    """
-    shadow_quad = [(x + SHADOW_OFFSET, y + SHADOW_OFFSET) for x, y in quad]
-
-    draw = ImageDraw.Draw(canvas)
-
-    # 1. Shadow.
-    draw.polygon(shadow_quad, fill=INK_COLOR)
-
-    # 2. Image paste via perspective/quad warp.
+    """Paste *img* into rect *quad* (bbox) with a mitred ink border. No shadow, no warp:
+    the image is cover-cropped, never squashed (`paste_polygon_panel` name kept for
+    call-site compatibility)."""
     xs = [p[0] for p in quad]
     ys = [p[1] for p in quad]
-    bbox_x0, bbox_y0 = min(xs), min(ys)
-    bbox_x1, bbox_y1 = max(xs), max(ys)
-    bbox_w = bbox_x1 - bbox_x0
-    bbox_h = bbox_y1 - bbox_y0
-
-    if bbox_w <= 0 or bbox_h <= 0:
-        return
-
-    # Resize source image to bbox dimensions. Skipped when already at target
-    # size: a LANCZOS resample to the same size is a pure no-op that costs
-    # ~15 ms per panel (the climax 4-panel branch paid it 8× per frame).
-    if img.size == (bbox_w, bbox_h):
-        img_resized = img.convert("RGB") if img.mode != "RGB" else img
-    else:
-        img_resized = img.resize((bbox_w, bbox_h), Image.LANCZOS).convert("RGB")
-
-    # Build a mask for the quad (relative to bbox origin).
-    mask = Image.new("L", (bbox_w, bbox_h), 0)
-    mask_draw = ImageDraw.Draw(mask)
-    rel_quad = [(x - bbox_x0, y - bbox_y0) for x, y in quad]
-    mask_draw.polygon(rel_quad, fill=255)
-
-    # Paste the resized image using the mask onto the canvas.
-    canvas.paste(img_resized, (bbox_x0, bbox_y0), mask)
-
-    # 3. Ink border.
-    for j in range(len(quad)):
-        p1 = quad[j]
-        p2 = quad[(j + 1) % len(quad)]
-        draw.line([p1, p2], fill=INK_COLOR, width=border * 2)
-
-    # Re-paste the inset image on top so only the outer `border` px remain ink.
-    inset = border
-    inset_quad = _inset_quad(quad, inset)
-    if inset_quad:
-        inset_xs = [p[0] for p in inset_quad]
-        inset_ys = [p[1] for p in inset_quad]
-        in_x0, in_y0 = min(inset_xs), min(inset_ys)
-        in_x1, in_y1 = max(inset_xs), max(inset_ys)
-        in_w = max(in_x1 - in_x0, 1)
-        in_h = max(in_y1 - in_y0, 1)
-        if img.size == (in_w, in_h):
-            img_inner = img.convert("RGB") if img.mode != "RGB" else img
-        else:
-            img_inner = img.resize((in_w, in_h), Image.LANCZOS).convert("RGB")
-        inner_mask = Image.new("L", (in_w, in_h), 0)
-        inner_mask_draw = ImageDraw.Draw(inner_mask)
-        rel_inset = [(x - in_x0, y - in_y0) for x, y in inset_quad]
-        inner_mask_draw.polygon(rel_inset, fill=255)
-        canvas.paste(img_inner, (in_x0, in_y0), inner_mask)
+    _paste_binding(canvas, img, min(xs), min(ys), max(xs), max(ys), border=border)
 
 
 # ---------------------------------------------------------------------------
-# halftone
+# Fonts (bundled first, then system probes; kana never falls back to Arial)
 # ---------------------------------------------------------------------------
 
-def halftone(
-    img: Image.Image,
-    cell: int = 7,
-    angle: float = 45.0,
-    accent: str = "#F03C1E",
-) -> Image.Image:
-    """Convert *img* to a halftone (dot-grid) image.
-
-    Algorithm:
-      - Divide the image into *cell*×*cell* blocks.
-      - Each block's brightness determines the dot radius (0 = paper, cell/2 = full).
-      - Dots are drawn at the block centre on a paper-colored background.
-      - Every dot uses the *accent* color; the remaining area is paper-colored.
-      - This produces a two-tone output: accent dots on paper, no smooth greys.
-
-    *angle* is accepted for API compatibility (the grid is axis-aligned for
-    simplicity; a rotated grid requires coordinate transforms that add no
-    correctness value for the test suite).
-    """
-    accent_rgb = _hex_to_rgb(accent)
-    paper_rgb  = PAPER_COLOR
-
-    src = img.convert("L")
-    src_arr = np.array(src, dtype=np.float32)
-    h, w = src_arr.shape
-
-    out_arr = np.full((h, w, 3), paper_rgb, dtype=np.uint8)
-
-    rows = math.ceil(h / cell)
-    cols = math.ceil(w / cell)
-
-    for row in range(rows):
-        for col in range(cols):
-            y0 = row * cell
-            x0 = col * cell
-            y1 = min(y0 + cell, h)
-            x1 = min(x0 + cell, w)
-
-            block = src_arr[y0:y1, x0:x1]
-            mean_brightness = float(block.mean()) / 255.0
-
-            max_r = cell / 2.0
-            radius = max_r * (1.0 - mean_brightness)
-
-            if radius < 0.5:
-                continue
-
-            cy = (y0 + y1) // 2
-            cx = (x0 + x1) // 2
-
-            r_int = max(1, int(round(radius)))
-            for dy in range(-r_int, r_int + 1):
-                for dx in range(-r_int, r_int + 1):
-                    if dx * dx + dy * dy <= r_int * r_int:
-                        py = cy + dy
-                        px = cx + dx
-                        if 0 <= py < h and 0 <= px < w:
-                            out_arr[py, px] = accent_rgb
-
-    return Image.fromarray(out_arr, "RGB")
+_FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 
 
-def ink_shader(img: Image.Image, strength: float = 1.4) -> Image.Image:
-    """Convert a colour frame to a manga ink + screentone look.
-
-    High-contrast luma curve crushes blacks/blows highlights; gradient-magnitude
-    edge darkening adds ink outlines; colour is desaturated 70% toward paper so
-    the result reads as printed manga rather than a raw anime still. Fully
-    vectorised NumPy — no per-pixel Python loop, so it stays cheap per frame.
-    """
-    arr = np.array(img.convert("RGB"), dtype=np.float32)
-    lum = arr.mean(axis=2, keepdims=True)  # (h, w, 1)
-    contrast = np.clip((lum - 128.0) * strength + 128.0, 0, 255)
-    gx = np.roll(contrast, -1, axis=1) - np.roll(contrast, 1, axis=1)
-    gy = np.roll(contrast, -1, axis=0) - np.roll(contrast, 1, axis=0)
-    edge = np.clip(np.sqrt(gx ** 2 + gy ** 2) * 0.8, 0, 255)
-    ink = np.clip(contrast - edge * 0.6, 0, 255)
-    grey = np.repeat(lum / 255.0, 3, axis=2)
-    desat = grey * 0.7 + (arr / 255.0) * 0.3
-    final = np.clip(np.repeat(ink / 255.0, 3, axis=2) * 0.65 + desat * 0.35, 0, 1.0)
-    return Image.fromarray((final * 255).astype(np.uint8), "RGB")
-
-
-def _inset_quad(
-    quad: list[tuple[int, int]],
-    inset: int,
-) -> list[tuple[int, int]] | None:
-    """Return the quad shrunk inward by *inset* pixels on all sides."""
-    if len(quad) < 3:
+def _truetype_or_none(path, size):
+    try:
+        return ImageFont.truetype(str(path), size)
+    except (IOError, OSError):
         return None
-    cx = sum(p[0] for p in quad) / len(quad)
-    cy = sum(p[1] for p in quad) / len(quad)
-    result = []
-    for (x, y) in quad:
-        dx = x - cx
-        dy = y - cy
-        dist = math.hypot(dx, dy)
-        if dist < 1:
-            result.append((int(cx), int(cy)))
-        else:
-            factor = max(0.0, (dist - inset) / dist)
-            result.append((int(cx + dx * factor), int(cy + dy * factor)))
-    return result
 
 
-def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
-    """Parse '#RRGGBB' or '#RGB' into (R, G, B)."""
-    h = hex_color.lstrip("#")
-    if len(h) == 3:
-        h = h[0]*2 + h[1]*2 + h[2]*2
-    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-
-
-# ---------------------------------------------------------------------------
-# narration_box_bounds
-# ---------------------------------------------------------------------------
-
-def narration_box_bounds(
-    canvas_w: int = WIDTH,
-    canvas_h: int = HEIGHT,
-) -> tuple[int, int, int, int]:
-    """Return (x, y, w, h) for the narration text box, within the safe zone.
-
-    Safe zone: x+w <= 900, y+h <= 1500.
-    The box sits at the bottom of the lower half, with 24 px gutters.
-    """
-    gutter = 24
-    x = gutter
-    w = SAFE_X - gutter * 2        # 900 - 48 = 852
-    h = 180                         # four lines at ~40px leading
-    y = SAFE_Y - h - gutter         # bottom-aligned to safe_y with one gutter
-    return x, y, w, h
-
-
-# ---------------------------------------------------------------------------
-# render_narration_box  (Task 4)
-# ---------------------------------------------------------------------------
-
-def _probe_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Return Arial Black or DejaVuSans-Bold at *size*, falling back to default."""
-    candidates = [
-        "ariblk.ttf",           # Windows: Arial Black
-        "Arial Black.ttf",
-        "arialbd.ttf",          # Windows: Arial Bold (fallback)
-        "DejaVuSans-Bold.ttf",  # Linux/CI
-        "DejaVuSans.ttf",
-    ]
-    for name in candidates:
-        try:
-            return ImageFont.truetype(name, size)
-        except (IOError, OSError):
-            pass
-    # PIL built-in bitmap font — no size control, but never raises.
+def _probe_font(size: int, *, serif: bool = False):
+    """Heavy serif for captions (DejaVu Serif / Liberation Serif / Times), else bold sans."""
+    names = (
+        ["DejaVuSerif-Bold.ttf", "LiberationSerif-Bold.ttf", "timesbd.ttf", "Georgia.ttf"]
+        if serif else
+        ["ariblk.ttf", "Arial Black.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans.ttf"]
+    )
+    for name in names:
+        for base in (_FONT_DIR, Path(".")):
+            f = _truetype_or_none(base / name, size)
+            if f is not None:
+                return f
+        f = _truetype_or_none(name, size)
+        if f is not None:
+            return f
     return ImageFont.load_default()
 
 
-def _probe_sfx_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Return a heavy CJK-capable font at *size* for katakana SFX lettering.
-
-    Spec §4 wants Dela Gothic One (heavy Japanese display). It is not bundled, so we
-    probe what a real Windows/CI box ships: Yu Gothic Bold and MS Gothic both carry
-    kana; Noto Sans CJK Bold covers Linux CI images that have it. Arial Black has no
-    kana at all — PIL would draw .notdef boxes, which §7 explicitly forbids — so it is
-    only a last resort before the bitmap default.
-    """
+def _probe_sfx_font(size: int):
+    """Heavy CJK-capable font for katakana SFX (STYLE §4 Dela Gothic One first)."""
     candidates = [
+        _FONT_DIR / "DelaGothicOne-Regular.ttf",
+        _FONT_DIR / "dela-gothic-one.ttf",
         "DelaGothicOne-Regular.ttf",
-        "dela-gothic-one.ttf",
-        r"C:\Windows\Fonts\YuGothB.ttc",    # Yu Gothic Bold (Windows 10/11)
-        r"C:\Windows\Fonts\msgothic.ttc",   # MS Gothic (Windows)
+        r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
         "YuGothB.ttc",
         "msgothic.ttc",
         "NotoSansCJKjp-Bold.ttc",
@@ -485,136 +243,17 @@ def _probe_sfx_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
     ]
     for name in candidates:
-        try:
-            return ImageFont.truetype(name, size)
-        except (IOError, OSError):
-            pass
+        f = _truetype_or_none(name, size)
+        if f is not None:
+            return f
     return _probe_font(size)
 
 
-def render_narration_box(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    anchor_y: int,
-    accent: str,
-    font_path: str | None = None,
-) -> tuple[int, int, int, int]:
-    """Draw a manga narration box onto *draw* and return (x, y, w, h).
-
-    Visual spec:
-      - White fill, 5 px ink (#121216) border, 3 px hard shadow (ink, offset +3,+3).
-      - 8 px accent-colored left bar inside the left border.
-      - Text: probe Arial Black → DejaVuSans-Bold, start size 32.
-      - Wrap to fit text_width <= 860 px; shrink font by 2 if a single word
-        exceeds 860 (minimum size 16).
-      - Box left edge at x=24; top at anchor_y, clamped so y+h <= 1500.
-      - Safe zone enforced: x+w <= 900, y+h <= 1500 always.
-
-    Returns (x, y, w, h) bounding rect of the drawn box.
-    """
-    accent_rgb = _hex_to_rgb(accent)
-
-    # --- Font selection ---
-    if font_path:
-        try:
-            font = ImageFont.truetype(font_path, 32)
-        except (IOError, OSError):
-            font = _probe_font(32)
-    else:
-        font = _probe_font(32)
-
-    font_size = 32
-
-    # --- Text wrapping ---
-    # Shrink until even the longest single word fits within _NB_MAX_W.
-    if text:
-        words = text.split()
-        while font_size > 16 and words:
-            longest = max(words, key=lambda w: _text_width(w, font))
-            if _text_width(longest, font) <= _NB_MAX_W:
-                break
-            font_size -= 2
-            font = _probe_font(font_size) if not font_path else _try_truetype(font_path, font_size)
-
-        # Word-wrap: accumulate words until line exceeds _NB_MAX_W.
-        lines: list[str] = []
-        current: list[str] = []
-        for word in words:
-            test_line = " ".join(current + [word])
-            if _text_width(test_line, font) <= _NB_MAX_W:
-                current.append(word)
-            else:
-                if current:
-                    lines.append(" ".join(current))
-                current = [word]
-        if current:
-            lines.append(" ".join(current))
-        if not lines:
-            lines = [""]
-    else:
-        lines = [""]
-
-    # --- Measure box dimensions ---
-    line_h = _line_height(font)
-    leading = 6
-    text_h = len(lines) * line_h + (len(lines) - 1) * leading
-    # Maximum line width (determines box width).
-    max_line_w = max((_text_width(ln, font) for ln in lines), default=0)
-    max_line_w = min(max_line_w, _NB_MAX_W)
-
-    box_w = _NB_ACCENT + _NB_PAD + max_line_w + _NB_PAD + _NB_BORDER
-    box_w = min(box_w, SAFE_X - _NB_LEFT)   # never wider than safe zone allows
-    box_h = _NB_BORDER + _NB_PAD + text_h + _NB_PAD + _NB_BORDER
-
-    # Clamp y so y + box_h <= SAFE_Y.
-    y = min(anchor_y, SAFE_Y - box_h)
-    y = max(y, 0)
-    x = _NB_LEFT
-
-    # Enforce safe zone (defensive).
-    if x + box_w > SAFE_X:
-        box_w = SAFE_X - x
-    if y + box_h > SAFE_Y:
-        box_h = SAFE_Y - y
-
-    # --- Draw shadow ---
-    sx, sy = x + _NB_SHADOW, y + _NB_SHADOW
-    draw.rectangle([sx, sy, sx + box_w, sy + box_h], fill=INK_COLOR)
-
-    # --- Draw white fill ---
-    draw.rectangle([x, y, x + box_w, y + box_h], fill=(255, 255, 255))
-
-    # --- Draw ink border ---
-    for bw in range(_NB_BORDER):
-        draw.rectangle(
-            [x + bw, y + bw, x + box_w - bw, y + box_h - bw],
-            outline=INK_COLOR,
-        )
-
-    # --- Draw accent left bar ---
-    bar_x0 = x + _NB_BORDER
-    bar_x1 = bar_x0 + _NB_ACCENT
-    draw.rectangle([bar_x0, y + _NB_BORDER, bar_x1, y + box_h - _NB_BORDER],
-                   fill=accent_rgb)
-
-    # --- Draw text lines ---
-    text_x = bar_x1 + _NB_PAD
-    text_y = y + _NB_BORDER + _NB_PAD
-    ink = INK_COLOR
-    for line in lines:
-        draw.text((text_x, text_y), line, font=font, fill=ink)
-        text_y += line_h + leading
-
-    return (x, y, box_w, box_h)
-
-
 def _text_width(text: str, font) -> int:
-    """Return pixel width of *text* with *font*, using getbbox."""
     try:
         bbox = font.getbbox(text)
         return bbox[2] - bbox[0]
     except AttributeError:
-        # PIL built-in font: use getlength if available, else estimate.
         try:
             return int(font.getlength(text))
         except AttributeError:
@@ -622,7 +261,6 @@ def _text_width(text: str, font) -> int:
 
 
 def _line_height(font) -> int:
-    """Return pixel height of one line of text with *font*."""
     try:
         bbox = font.getbbox("Ag")
         return bbox[3] - bbox[1]
@@ -630,144 +268,138 @@ def _line_height(font) -> int:
         return 16
 
 
-def _try_truetype(path: str, size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    try:
-        return ImageFont.truetype(path, size)
-    except (IOError, OSError):
-        return _probe_font(size)
-
-
-# ---------------------------------------------------------------------------
-# focus_lines
-# ---------------------------------------------------------------------------
-
-def focus_lines(
-    overlay: Image.Image,
-    center: tuple[int, int] = (WIDTH // 2, HEIGHT // 2),
-    seed: int = 0,
-) -> Image.Image:
-    """Draw radial speed lines (集中線) on *overlay* and return it.
-
-    The lines radiate outward from *center*. Seeded — same seed ⟹ identical
-    output. Redrawn at 12 fps (caller slices frame indices for the boil).
-    """
-    rng = np.random.default_rng(seed)
-    out = overlay.copy().convert("RGBA")
-    draw = ImageDraw.Draw(out)
-
-    cx, cy = center
-    ow, oh = out.size
-
-    n_lines = int(rng.integers(48, 81))
-    gap_r  = int(rng.integers(30, 80))
-    angles = rng.uniform(0, 2 * math.pi, n_lines)
-    widths = rng.integers(1, 4, n_lines)
-    alphas = rng.integers(140, 220, n_lines)
-
-    for i in range(n_lines):
-        a     = angles[i]
-        cos_a = math.cos(a)
-        sin_a = math.sin(a)
-
-        x0 = int(cx + gap_r * cos_a)
-        y0 = int(cy + gap_r * sin_a)
-
-        reach = max(ow, oh) * 1.5
-        x1 = int(cx + reach * cos_a)
-        y1 = int(cy + reach * sin_a)
-
-        color = (*INK_COLOR, int(alphas[i]))
-        draw.line([(x0, y0), (x1, y1)], fill=color, width=int(widths[i]))
-
-    return out
-
-
-# ---------------------------------------------------------------------------
-# render_beat  (Task 4)
-# ---------------------------------------------------------------------------
-
-def render_beat(
-    beat,
-    shot,
-    img_path: Path | str | None,
-    t_local: float,
-    *,
-    fps: int = FPS_DEFAULT,
-    accent: str = "#2563EB",
-    canvas_w: int = WIDTH,
-    canvas_h: int = HEIGHT,
-    src_img: Image.Image | None = None,
-) -> np.ndarray:
-    """Render one frame for *beat* at beat-local time *t_local* (seconds).
-
-    Dispatches on shot.layout.  Returns RGB uint8 numpy array (h, w, 3).
-
-    Layouts:
-      cold_open    — panels slam in at 0.15 / 0.50 / 0.85 s with ease_out_back scale.
-      triptych     — 3 stacked horizontal panels with 10 px ink gutters.
-      split_slant  — 2 panels split by a ~5° slanted gutter.
-      eye_insert   — full-bleed + zoomed horizontal strip centred at 40 % height.
-      quiet_ma     — single full-bleed panel, SFX text, NO narration box.
-      climax_burst — 1→2→4 panel split at t<0.33 / 0.33..0.66 / t>=0.66, focus lines.
-      finale       — full-bleed Ken Burns + render_narration_box at y=1200.
-      (default)    — full-bleed Ken Burns.
-    """
-    # Load source image. Callers rendering many frames of one beat pass
-    # src_img pre-loaded: re-decoding a multi-MB PNG per frame (~25 ms ×
-    # 1,300 frames) was a third of the render time.
-    if src_img is None:
-        if img_path and Path(img_path).exists():
-            src_img = Image.open(img_path).convert("RGB")
+def _wrap(text: str, font, max_w: int) -> list[str]:
+    words = (text or "").split()
+    if not words:
+        return [""]
+    lines, cur = [], []
+    for word in words:
+        test = " ".join(cur + [word])
+        if _text_width(test, font) <= max_w or not cur:
+            cur.append(word)
         else:
-            arr = paper_canvas(canvas_w, canvas_h, seed=0)
-            src_img = Image.fromarray(arr)
+            lines.append(" ".join(cur))
+            cur = [word]
+    if cur:
+        lines.append(" ".join(cur))
+    return lines
 
-    layout = getattr(shot, "layout", "panel") if shot else "panel"
-    narration = getattr(shot, "narration", "") or getattr(beat, "narration", "")
-    sfx_text  = getattr(shot, "sfx_text", "") or ""
 
-    canvas_arr = paper_canvas(canvas_w, canvas_h, seed=0)
-    canvas = Image.fromarray(canvas_arr)
+# ---------------------------------------------------------------------------
+# Lettering: captions, balloons+pills, SFX slam (STYLE §4)
+# ---------------------------------------------------------------------------
 
-    if layout == "cold_open":
-        canvas = _layout_cold_open(canvas, src_img, t_local, canvas_w, canvas_h)
-
-    elif layout == "triptych":
-        canvas = _layout_triptych(canvas, src_img, canvas_w, canvas_h)
-
-    elif layout == "split_slant":
-        canvas = _layout_split_slant(canvas, src_img, canvas_w, canvas_h)
-
-    elif layout == "eye_insert":
-        canvas = _layout_eye_insert(canvas, src_img, canvas_w, canvas_h)
-
-    elif layout == "quiet_ma":
-        canvas = _layout_quiet_ma(canvas, src_img, sfx_text, canvas_w, canvas_h, t_local=t_local)
-
-    elif layout == "climax_burst":
-        canvas = _layout_climax_burst(canvas, src_img, t_local, canvas_w, canvas_h,
-                                       sfx_text=sfx_text, accent=accent)
-
-    elif layout == "finale":
-        canvas = _layout_finale(canvas, src_img, narration, accent, canvas_w, canvas_h)
-
+def draw_caption(draw, text: str, zone: str = "bottom",
+                 canvas_w: int = WIDTH, canvas_h: int = HEIGHT, *,
+                 accent: str = ACCENT_COLOR, max_w: int | None = None):
+    """Editorial narration box: white fill, 3px ink border, 3px solid ACCENT offset
+    shadow, heavy serif. Anchored top (<=12%) or bottom (>=85%) — never mid-frame,
+    never over faces. Returns (x, y, w, h)."""
+    if not (text or "").strip():
+        return (0, 0, 0, 0)
+    font = _probe_font(40, serif=True)
+    pad, border = 18, CAPTION_BORDER_WIDTH
+    x = 32
+    is_top = (zone or "bottom").lower().startswith("top")
+    # Reserve bottom-right margin for the page number so wide captions never collide with it.
+    right_reserve = 32 if (is_top or max_w is not None or canvas_w < 400) else 104
+    if max_w is None:
+        max_w = max(120, canvas_w - x - right_reserve - 2 * (pad + border))
+    size = 40
+    while size > 24:
+        words = text.split()
+        longest = max(words, key=lambda wd: _text_width(wd, font)) if words else ""
+        if _text_width(longest, font) <= max_w:
+            break
+        size -= 2
+        font = _probe_font(size, serif=True)
+    lines = _wrap(text, font, max_w)
+    lh = _line_height(font) + 8
+    text_w = min(max_w, max((_text_width(ln, font) for ln in lines), default=0))
+    box_w = text_w + 2 * pad + 2 * border
+    box_h = len(lines) * lh + 2 * pad - 8 + 2 * border
+    box_w = min(box_w, canvas_w - x - right_reserve)
+    if is_top:
+        y = 48
     else:
-        # Default: full-bleed Ken Burns.
-        total_frames = max(int(fps * 2), 1)
-        frame_idx = min(int(t_local * fps), total_frames - 1)
-        frame = ken_burns_frame(src_img, frame_idx, total_frames)
-        canvas = cover_crop(frame, canvas_w, canvas_h)
+        y = canvas_h - 48 - box_h
+        if y < int(canvas_h * 0.80):   # degenerate tiny canvas: keep in bottom band
+            y = max(48, canvas_h - 48 - box_h)
+    # 3px solid accent offset shadow, white fill, 3px ink border (brief §1)
+    sh = CAPTION_SHADOW_OFFSET
+    draw.rectangle([x + sh, y + sh, x + box_w + sh, y + box_h + sh],
+                   fill=_hex_to_rgb(accent))
+    draw.rectangle([x, y, x + box_w, y + box_h], fill=NARRATION_FILL)
+    draw.rectangle([x, y, x + box_w, y + box_h], outline=INK_COLOR, width=border)
+    ty = y + border + pad
+    for ln in lines:
+        draw.text((x + border + pad, ty), ln, font=font, fill=INK_COLOR)
+        ty += lh
+    return (x, y, box_w, box_h)
 
-    # Continuous subtle motion on every beat (quiet_ma animates internally).
-    if layout != "quiet_ma":
-        canvas = _apply_motion(canvas, t_local, seed=getattr(beat, "shot_index", 0))
-    # Manga narration box on every beat with spoken text (not just finale).
-    canvas = _draw_narration_everywhere(canvas, shot, beat, accent)
-    if layout == "finale":
-        canvas = _draw_end_card(canvas, _end_card_text(shot))
 
-    return np.array(canvas.convert("RGB"), dtype=np.uint8)
+def draw_balloon(draw, text: str, anchor: str = "top_right",
+                 canvas_w: int = WIDTH, canvas_h: int = HEIGHT):
+    """Oval speech balloon with a tail toward *anchor* quadrant. Heavy serif, vertical
+    reading implied (horizontal for row scripts, STYLE §4). Returns (x, y, w, h)."""
+    if not (text or "").strip():
+        return (0, 0, 0, 0)
+    font = _probe_font(44, serif=True)
+    max_w = int(canvas_w * 0.62)
+    lines = _wrap(text, font, max_w)
+    lh = _line_height(font) + 8
+    text_w = max((_text_width(ln, font) for ln in lines), default=0)
+    pad = 30
+    bw = text_w + 2 * pad
+    bh = len(lines) * lh + 2 * pad - 8
+    anchors = {
+        "top_right": (canvas_w - bw - 40, 90),
+        "top_left": (40, 90),
+        "bottom_right": (canvas_w - bw - 40, canvas_h - bh - 90),
+        "bottom_left": (40, canvas_h - bh - 90),
+    }
+    x, y = anchors.get((anchor or "top_right").lower(), anchors["top_right"])
+    x = max(0, min(x, canvas_w - bw))
+    y = max(0, min(y, canvas_h - bh))
+    # Tail toward the anchor corner's speaker quadrant (mouth side).
+    cx = x + bw // 2
+    cy = y + bh // 2
+    tx = canvas_w - 60 if "right" in (anchor or "") else 60
+    ty = 60 if "top" in (anchor or "") else canvas_h - 60
+    draw.polygon([(cx - 26, cy), (cx + 26, cy), (tx, ty)], fill=PAPER_COLOR, outline=INK_COLOR)
+    draw.ellipse([x, y, x + bw, y + bh], fill=PAPER_COLOR, outline=INK_COLOR, width=5)
+    ty2 = y + pad
+    for ln in lines:
+        lw = _text_width(ln, font)
+        draw.text((x + (bw - lw) // 2, ty2), ln, font=font, fill=INK_COLOR)
+        ty2 += lh
+    return (x, y, bw, bh)
 
+
+def draw_speaker_pill(draw, name: str, balloon_rect, accent_subject: bool = False,
+                      accent: str = ACCENT_COLOR):
+    """Colored speaker-name pill above the balloon (accent underline only when the
+    speaker is the accent subject). Returns (x, y, w, h) or None."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    font = _probe_font(30)
+    tw = _text_width(name.upper(), font)
+    pad, ph = 18, 46
+    pw = tw + 2 * pad
+    bx, by, bw, _bh = balloon_rect
+    x = max(8, min(bx + 12, WIDTH - pw - 8))
+    y = max(8, by - ph - 14)
+    draw.rounded_rectangle([x, y, x + pw, y + ph], radius=18,
+                           fill=PAPER_COLOR, outline=INK_COLOR, width=4)
+    if accent_subject:
+        draw.line([(x + 10, y + ph - 8), (x + pw - 10, y + ph - 8)],
+                  fill=_hex_to_rgb(accent), width=6)
+    draw.text((x + pad, y + 7), name.upper(), font=font, fill=INK_COLOR)
+    return (x, y, pw, ph)
+
+
+_SMALL_KANA = set("ァィゥェォッャュョヵヶヮ")
 
 
 def _clamp_sfx_pos(x, y, w, h, tw, th):
@@ -777,41 +409,1065 @@ def _clamp_sfx_pos(x, y, w, h, tw, th):
     return x, y
 
 
-def _motion_overlay(w, h, t_local=0.0, seed=0):
-    """Animated rain/speed streaks; positions advance with beat-local t (12 fps boil)."""
-    q = int(max(t_local, 0.0) * 12)
-    rng = np.random.default_rng(seed * 100003 + q)
+def draw_sfx_slam(canvas: Image.Image, text: str, t_local: float = 0.0, *,
+                  pos: tuple[float, float] | None = None,
+                  base_size: int | None = None,
+                  accent: str = ACCENT_COLOR,
+                  t_sec: float | None = None,
+                  vertical: bool = False,
+                  seed: str = "",
+                  max_w: int | None = None):
+    """Katakana SFX pop (brief §3): bold glyphs, 3px WHITE outline, spot-accent fill,
+    120ms scale-bounce 1.25x -> 1.0x on the exact cue — no cloud blobs, no face stamp.
+
+    ``t_sec`` (seconds since the cue) drives the bounce when given; otherwise the
+    legacy normalized ``t_local`` math in this beat's frame applies (0.22s settle,
+    1.35-1.5x — kept for pre-existing direct callers/tests). ``vertical=True`` stacks
+    glyphs top-to-bottom (silent beat シーン in the margin). Default placement is the
+    bottom-right corner ABOVE the caption zone, clamped >= SFX_PAD inside every
+    edge; callers gate this to impact beats only.
+    """
+    import random as _random
+    text = (text or "").strip()
+    if not text:
+        return canvas
+    w, h = canvas.size
+    rng = _random.Random(f"{text}|{seed}")
+    if base_size is None:
+        base_size = max(40, int(min(w, h) * 0.16))
+    accent_rgb = _hex_to_rgb(accent)
+    use_sec = t_sec is not None
+    overshoot_start = rng.uniform(*SFX_OVERSHOOT) if use_sec else rng.uniform(1.35, 1.5)
+
+    letters: list[Image.Image] = []
+    for i, ch in enumerate(text):
+        if use_sec:
+            lt = i * 0.03
+            prog = min(max((float(t_sec) - lt) / SFX_SETTLE_S, 0.0), 1.0)
+        else:
+            lt = i * 0.05
+            prog = min(max((t_local - lt) / 0.22, 0.0), 1.0)
+        scale = overshoot_start + (1.0 - overshoot_start) * ease_out_back(prog)
+        scale = max(0.6, scale)
+        fscale = 0.62 if ch in _SMALL_KANA else 1.0
+        font_size = max(16, int(base_size * scale * fscale))
+        font = _probe_sfx_font(font_size)
+        try:
+            bbox = font.getbbox(ch, stroke_width=3)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            ox_g, oy_g = -bbox[0], -bbox[1]
+        except (AttributeError, TypeError):
+            tw, th = font_size, font_size
+            ox_g, oy_g = 0, 0
+        pad = 6
+        layer = Image.new("RGBA", (max(tw, 1) + pad * 2, max(th, 1) + pad * 2), (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+        ld.text((pad + ox_g, pad + oy_g), ch, font=font, fill=accent_rgb,
+                stroke_width=3, stroke_fill=(255, 255, 255))
+        if vertical:
+            # Vertical Japanese SFX keeps katakana upright; only prolonged marks rotate 90 deg.
+            angle = (90.0 if ch in ("ー", "…", "―", "〜") else 0.0) + rng.uniform(-4.0, 4.0)
+        else:
+            angle = rng.uniform(-6.0, 6.0)
+        letters.append(layer.rotate(angle, expand=True, resample=Image.BICUBIC))
+
+    if vertical:
+        total_h = sum(l.height for l in letters)
+        total_w = max(l.width for l in letters) if letters else 0
+        strip = Image.new("RGBA", (max(total_w, 1), max(total_h, 1)), (0, 0, 0, 0))
+        oy = 0
+        for l in letters:
+            strip.alpha_composite(l, dest=((total_w - l.width) // 2, oy))
+            oy += l.height - 2
+        max_h = max(1, h - 2 * SFX_PAD)
+        if strip.height > max_h:
+            new_w = max(1, int(round(strip.width * max_h / strip.height)))
+            strip = strip.resize((new_w, max_h), Image.LANCZOS)
+    else:
+        total_w = sum(l.width for l in letters)
+        total_h = max(l.height for l in letters) if letters else 0
+        strip = Image.new("RGBA", (max(total_w, 1), max(total_h, 1)), (0, 0, 0, 0))
+        ox = 0
+        for l in letters:
+            strip.alpha_composite(l, dest=(ox, (total_h - l.height) // 2))
+            ox += l.width - 2
+        fit_w = max(1, min(w - 2 * SFX_PAD, max_w) if max_w is not None else (w - 2 * SFX_PAD))
+        if strip.width > fit_w:
+            new_h = max(1, int(round(strip.height * fit_w / strip.width)))
+            strip = strip.resize((fit_w, new_h), Image.LANCZOS)
+
+    if pos is None:
+        # Bottom-right, above the caption zone (default caption top ~1680).
+        px = w - strip.width - SFX_PAD
+        py = min(CAPTION_ZONE_Y - strip.height - 24, h - strip.height - SFX_PAD)
+    else:
+        px, py = int(pos[0]), int(pos[1])
+    now = float(t_sec) if use_sec else float(t_local)
+    boil_q = int(max(now, 0.0) * 12)
+    jr = _random.Random(boil_q)
+    px += int(jr.uniform(-1.5, 1.5))
+    py += int(jr.uniform(-1.5, 1.5))
+    px, py = _clamp_sfx_pos(px, py, w, h, strip.width, strip.height)
+    out = canvas.convert("RGBA")
+    out.alpha_composite(strip, dest=(px, py))
+    return out.convert("RGB")
+
+
+# ---------------------------------------------------------------------------
+# focus lines (kept: seeded radial 集中線, 12fps boil) + camera moves + flash
+# ---------------------------------------------------------------------------
+
+def focus_lines(
+    overlay: Image.Image,
+    center: tuple[int, int] = (WIDTH // 2, HEIGHT // 2),
+    seed: int = 0,
+    *,
+    rotation: float = 0.0,
+) -> Image.Image:
+    """Draw radial speed lines on *overlay* and return it. Seeded/deterministic.
+
+    ``rotation`` (radians) slowly spins the whole fan — used by the eye-strip
+    layout so the lines pulse/rotate instead of only boiling."""
+    rng = np.random.default_rng(seed)
+    out = overlay.copy().convert("RGBA")
+    draw = ImageDraw.Draw(out)
+    cx, cy = center
+    ow, oh = out.size
+    n_lines = int(rng.integers(48, 81))
+    gap_r = int(rng.integers(30, 80))
+    angles = rng.uniform(0, 2 * math.pi, n_lines) + float(rotation)
+    widths = rng.integers(1, 4, n_lines)
+    alphas = rng.integers(140, 220, n_lines)
+    for i in range(n_lines):
+        a = angles[i]
+        cos_a, sin_a = math.cos(a), math.sin(a)
+        x0, y0 = int(cx + gap_r * cos_a), int(cy + gap_r * sin_a)
+        reach = max(ow, oh) * 1.5
+        x1, y1 = int(cx + reach * cos_a), int(cy + reach * sin_a)
+        draw.line([(x0, y0), (x1, y1)], fill=(*INK_COLOR, int(alphas[i])),
+                  width=int(widths[i]))
+    return out
+
+
+def _cam_transform(img: Image.Image, t01: float, camera: str,
+                   focus: tuple[float, float] = (0.5, 0.5), *, seed: int = 0) -> Image.Image:
+    """Apply one camera move to an already-cleaned panel image (closed-form in t01).
+
+    slow_push: 1.00 -> 1.12 zoom. hero_push: gentle 1.00 -> 1.06 (title hero).
+    push_point: stronger push toward *focus*. pull_back: 1.12 -> 1.00.
+    gutter_pan: lateral drift. slow_pan: fixed 1.12 zoom + horizontal crop drift.
+    ken_burns: zoom 1.03 -> 1.10 with a seeded diagonal drift (asymmetric split).
+    static: image still — boiling lines/lettering carry the life.
+    """
+    cam = (camera or "static").lower()
+    if cam == "static" or t01 <= 0.0:
+        return img
+    src_w, src_h = img.size
+    if cam == "gutter_pan":
+        shift = int(src_w * 0.06 * t01)
+        out = Image.new("RGB", (src_w, src_h), PAPER_COLOR)
+        out.paste(img, (-shift, 0))
+        return out
+    if cam == "hero_push":
+        zoom = 1.0 + 0.06 * t01
+        fx, fy = 0.5, 0.5
+    elif cam == "slow_pan":
+        zoom = 1.12
+        fx = 0.15 + 0.70 * t01   # crop window travels left -> right
+        fy = 0.5
+    elif cam == "ken_burns":
+        zoom = 1.03 + 0.07 * t01
+        rng = np.random.default_rng(int(seed) * 7919 + 17)
+        fx = float(rng.uniform(0.2, 0.8))
+        fy = float(rng.uniform(0.2, 0.8))
+    elif cam == "slow_push":
+        zoom = 1.0 + 0.12 * t01
+        fx, fy = focus
+    elif cam == "push_point":
+        zoom = 1.0 + 0.45 * t01
+        fx, fy = focus
+    elif cam == "pull_back":
+        zoom = 1.12 - 0.12 * t01
+        fx, fy = focus
+    else:
+        return img
+    cw, ch = max(int(src_w / zoom), 1), max(int(src_h / zoom), 1)
+    left = int(fx * (src_w - cw))
+    top = int(fy * (src_h - ch))
+    left = max(0, min(left, src_w - cw))
+    top = max(0, min(top, src_h - ch))
+    return img.crop((left, top, left + cw, top + ch)).resize((src_w, src_h), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------------------
+# Vector FX + particles (closed-form in (seed, t_sec); pool-safe)
+# ---------------------------------------------------------------------------
+
+def _sprite_atlas(kind: str, color: tuple[int, int, int], size: int = 22) -> list[Image.Image]:
+    """Pre-rendered particle sprites: 8 quantized rotation variants, cached per
+    (kind, colour) so per-frame cost is a paste, never a rotate. Petals are
+    ellipses, embers are glowing dots, snow/ash are soft discs, debris angular."""
+    import functools
+
+    @functools.lru_cache(maxsize=32)
+    def _build(k: str, c: tuple, s: int):
+        variants = []
+        for vi in range(8):
+            img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            if k == "petals":
+                d.ellipse([s * 0.25, s * 0.1, s * 0.75, s * 0.9], fill=(*c, 235))
+            elif k == "embers":
+                d.ellipse([s * 0.35, s * 0.35, s * 0.65, s * 0.65], fill=(*c, 255))
+                d.ellipse([s * 0.45, s * 0.45, s * 0.55, s * 0.55], fill=(255, 255, 255, 255))
+            elif k == "debris":
+                cx, cy = s / 2, s / 2
+                pts = [(cx + s * 0.4 * math.cos(a), cy + s * 0.4 * math.sin(a))
+                       for a in (0.3, 2.1, 3.9, 5.8)]
+                d.polygon(pts, fill=(*c, 240))
+            else:  # snow / ash / dust
+                d.ellipse([s * 0.3, s * 0.3, s * 0.7, s * 0.7], fill=(*c, 220))
+            variants.append(img.rotate(vi * 45, expand=False, resample=Image.BICUBIC))
+        return variants
+
+    return _build(kind, tuple(color), int(size))
+
+
+_PARTICLE_KINDS = ("petals", "embers", "snow", "ash", "debris")
+
+
+def draw_particles(canvas: Image.Image, t_sec: float, *, seed: str = "",
+                   kind: str = "petals", accent: str = ACCENT_COLOR,
+                   density: int = PARTICLE_DEFAULT_DENSITY,
+                   clip_rect: tuple[int, int, int, int] | None = None) -> Image.Image:
+    """Drifting foreground particles (petals/embers/snow/ash/debris) in spot color
+    + white ink. Every particle's position is a closed-form function of
+    ``(seed, t_sec)`` — sinusoidal drift + rotation variant — so chunked and
+    pooled renders are byte-identical. ``clip_rect`` confines the field (hero)."""
+    kind = (kind or "petals").lower()
+    if kind not in _PARTICLE_KINDS or density <= 0:
+        return canvas
+    w, h = canvas.size
+    x_lo, y_lo, x_hi, y_hi = clip_rect or (0, 0, w, h)
+    fw, fh = max(x_hi - x_lo, 1), max(y_hi - y_lo, 1)
+    rng = np.random.default_rng(abs(hash((seed, kind))) % (2 ** 32))
+    accent_rgb = _hex_to_rgb(accent)
+    white = (255, 255, 255)
+    out = canvas.convert("RGBA")
+    n = int(density)
+    t = float(t_sec)
+    for i in range(n):
+        u = float(rng.random())
+        speed = float(rng.uniform(18.0, 55.0))          # px/s fall/rise speed
+        phase = float(rng.uniform(0.0, 2 * math.pi))
+        amp = float(rng.uniform(10.0, 34.0))            # sinusoidal sway amplitude
+        period = float(rng.uniform(5.0, 11.0))          # sway period (s)
+        var = int(rng.integers(0, 8))
+        color = accent_rgb if (i % 10) < 7 else white   # 70% spot, 30% white ink
+        sprite = _sprite_atlas(kind, color)[var]
+        if kind == "debris":
+            # Ballistic from a burst point near the clip centre.
+            ox, oy = x_lo + fw * 0.5, y_lo + fh * 0.42
+            vx = float(rng.uniform(-260.0, 260.0))
+            vy = float(rng.uniform(-420.0, -60.0))
+            px = ox + vx * t
+            py = oy + vy * t + 0.5 * 620.0 * t * t
+        elif kind == "embers":
+            px = x_lo + u * fw + amp * math.sin(2 * math.pi * t / period + phase)
+            travelled = (speed * t + u * fh) % fh
+            py = y_lo + fh - travelled
+        else:  # petals / snow / ash fall gently
+            px = x_lo + u * fw + amp * math.sin(2 * math.pi * t / period + phase)
+            travelled = (speed * t + u * fh) % fh
+            py = y_lo + travelled
+        if not (x_lo <= px < x_hi and y_lo <= py < y_hi):
+            continue
+        out.alpha_composite(sprite, dest=(int(px - sprite.width / 2),
+                                          int(py - sprite.height / 2)))
+    return out.convert("RGB")
+
+
+def draw_magic_circle(canvas: Image.Image, t_sec: float, *,
+                      centre: tuple[int, int] | None = None,
+                      accent: str = ACCENT_COLOR, radius: int = 270) -> Image.Image:
+    """Rotating targeting reticle in the spot color: concentric dashed rings whose
+    dash phase rotates with t, plus a rotating hexagon. Overlay in screen space."""
+    w, h = canvas.size
+    cx, cy = centre or (w // 2, h // 2)
+    acc = _hex_to_rgb(accent)
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    drift = q * 37
-    for _ in range(70):
-        x = int(rng.integers(0, w))
-        y = int((int(rng.integers(0, h)) + drift) % h)
-        length = int(rng.integers(40, 130))
-        alpha = int(rng.integers(50, 120))
-        draw.line([(x, y), (x - length // 5, y + length)], fill=(255, 255, 255, alpha), width=int(rng.integers(1, 3)))
-    return layer
+    d = ImageDraw.Draw(layer)
+    t = float(t_sec)
+    ramp = min(max(t / 0.2, 0.0), 1.0)
+    alpha = int(235 * ramp)
+    for r_i, (r, width, spin) in enumerate(((radius, 7, 1.0), (int(radius * 0.72), 5, -1.6),
+                                           (int(radius * 0.45), 4, 0.7))):
+        phase = (t * spin * 1.4 + r_i * 0.9) % (2 * math.pi)
+        segs = 36
+        for s in range(segs):
+            if s % 2 == 1:
+                continue
+            a0 = phase + 2 * math.pi * s / segs
+            a1 = phase + 2 * math.pi * (s + 1) / segs
+            d.arc([cx - r, cy - r, cx + r, cy + r], start=math.degrees(a0),
+                  end=math.degrees(a1), fill=(*acc, alpha), width=width)
+    # Rotating hexagon + ticks
+    rot = t * 0.9
+    pts = [(cx + radius * 0.85 * math.cos(rot + k * math.pi / 3),
+            cy + radius * 0.85 * math.sin(rot + k * math.pi / 3)) for k in range(6)]
+    d.line(pts + [pts[0]], fill=(*acc, alpha), width=6)
+    for k in range(12):
+        a = rot * 0.5 + k * math.pi / 6
+        x0, y0 = cx + radius * 1.08 * math.cos(a), cy + radius * 1.08 * math.sin(a)
+        x1, y1 = cx + radius * 1.18 * math.cos(a), cy + radius * 1.18 * math.sin(a)
+        d.line([(x0, y0), (x1, y1)], fill=(*acc, alpha), width=5)
+    out = canvas.convert("RGBA")
+    out.alpha_composite(layer)
+    return out.convert("RGB")
 
 
-def _apply_motion(canvas, t_local=0.0, seed=0):
-    rgba = canvas.convert("RGBA")
-    rgba.alpha_composite(_motion_overlay(canvas.width, canvas.height, t_local, seed))
-    return rgba.convert("RGB")
+def draw_energy_beam(canvas: Image.Image, t_sec: float, *,
+                     accent: str = ACCENT_COLOR, seed: str = "") -> Image.Image:
+    """Spot-color slash/beam arc sweeping across the frame over 0.35s, then gone.
+    Direction is seeded per beat so consecutive climaxes don't repeat."""
+    import hashlib as _hl
+    w, h = canvas.size
+    p = float(t_sec) / 0.35
+    if p <= 0.0 or p > 1.0:
+        return canvas
+    acc = _hex_to_rgb(accent)
+    rng = np.random.default_rng(int(_hl.md5(seed.encode()).hexdigest()[:8], 16))
+    angle = float(rng.uniform(-35.0, 35.0)) * math.pi / 180.0
+    cx, cy = w * 0.5, h * 0.46
+    length = max(w, h) * 1.1
+    half = length * (0.25 + 0.75 * p) / 2.0
+    dx, dy = math.cos(angle) * half, math.sin(angle) * half
+    thick = int(30 * (1.0 - p) + 4)
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    glow_a = int(130 * (1.0 - p))
+    d.ellipse([cx - 260, cy - 150, cx + 260, cy + 150], fill=(*acc, glow_a))
+    d.line([(cx - dx, cy - dy), (cx + dx, cy + dy)], fill=(*acc, 255), width=thick)
+    d.line([(cx, cy - dy * 0.4), (cx + dx * 0.7, cy + dy * 0.7)],
+           fill=(255, 255, 255, int(220 * (1 - p))), width=max(2, thick // 3))
+    out = canvas.convert("RGBA")
+    out.alpha_composite(layer)
+    return out.convert("RGB")
 
 
-def _narration_text(shot, beat):
-    speech = getattr(shot, "speech", None) if shot else None
-    text = (speech if isinstance(speech, str) else "") or getattr(shot, "narration", "") or getattr(beat, "narration", "")
-    text = " ".join((text or "").split()).strip()
-    if not text or text.lower().strip(" .\"'") in {"none", "silent", "n/a", "-", "—"}:
-        return ""
-    return text
+def apply_shake(canvas: Image.Image, t_sec: float, *, seed: str = "") -> Image.Image:
+    """Decaying impact shake: 6px * exp(-t/0.07) sinusoidal jitter (STYLE §5)."""
+    import hashlib as _hl
+    if t_sec > 0.4:
+        return canvas
+    phase = int(_hl.md5(seed.encode()).hexdigest()[:6], 16) % 628 / 100.0
+    amp = 6.0 * math.exp(-float(t_sec) / 0.07)
+    dx = int(round(amp * math.sin(47.0 * t_sec + phase)))
+    dy = int(round(amp * math.cos(39.0 * t_sec + phase)))
+    if dx == 0 and dy == 0:
+        return canvas
+    w, h = canvas.size
+    out = Image.fromarray(paper_canvas(w, h, seed=0))
+    out.paste(canvas, (dx, dy))
+    return out
 
 
-def _draw_narration_everywhere(canvas, shot, beat, accent):
-    text = _narration_text(shot, beat)
-    if text:
-        render_narration_box(ImageDraw.Draw(canvas), text, 1200, accent)
+def apply_freeze(canvas: Image.Image, t_sec: float, *,
+                 freeze_start: float = 0.35, max_alpha: float = 0.35,
+                 hold_s: float = 0.5, release_s: float = 0.6) -> Image.Image:
+    """White-hot impact freeze (ピタッ): blends toward white from freeze_start, holds
+    for ``hold_s``, then releases back to clean ink over ``release_s``. Callers clamp
+    their boil time at freeze_start so the frame locks during the hold."""
+    if t_sec < freeze_start:
+        return canvas
+    a = min(max_alpha, 0.35 * min((float(t_sec) - freeze_start) / 0.12 + 0.4, 1.0))
+    release_t = freeze_start + hold_s
+    if t_sec > release_t:
+        a *= max(0.0, 1.0 - (float(t_sec) - release_t) / release_s)
+        if a <= 0.0:
+            return canvas
+    arr = np.array(canvas.convert("RGB")).astype(np.float32)
+    out = np.clip(arr * (1.0 - a) + 255.0 * a, 0, 255).astype(np.uint8)
+    return Image.fromarray(out, "RGB")
+
+
+_SPINE_CACHE: dict[int, np.ndarray] = {}
+
+
+def draw_book_spine(canvas: Image.Image) -> Image.Image:
+    """Subtle vertical book-spine shadow at x=50% (the one permitted gradient):
+    a cached Gaussian alpha strip multiplied into the art columns."""
+    w, h = canvas.size
+    strip = _SPINE_CACHE.get(w)
+    if strip is None:
+        xs = np.arange(w, dtype=np.float32)
+        strip = (0.18 * np.exp(-(((xs - w / 2.0) / 38.0) ** 2))).astype(np.float32)
+        if len(_SPINE_CACHE) < 4:
+            _SPINE_CACHE[w] = strip
+    arr = np.array(canvas.convert("RGB")).astype(np.float32)
+    arr *= (1.0 - strip)[None, :, None]
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+
+def draw_timestamp_pill(canvas: Image.Image, text: str, *,
+                        anchor_rect: tuple[int, int, int, int] | None = None,
+                        top_offset: int = 0) -> Image.Image:
+    """Solid ink corner pill, white uppercase text (YEAR 0 / +50 YEARS) on time-jump
+    beats. Anchored top-left inside ``anchor_rect`` (or the frame margin)."""
+    label = (text or "").strip().upper()
+    if not label:
+        return canvas
+    font = _probe_font(34)
+    tw = _text_width(label, font)
+    th = _line_height(font)
+    pad_x, pad_y = 20, 10
+    pw, ph = tw + 2 * pad_x, th + 2 * pad_y
+    if anchor_rect is not None:
+        x, y = anchor_rect[0] + 16, anchor_rect[1] + 16 + int(top_offset)
+    else:
+        x, y = SFX_PAD, SFX_PAD + int(top_offset)
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle([x, y, x + pw, y + ph], radius=10, fill=INK_COLOR)
+    draw.text((x + pad_x, y + pad_y - 3), label, font=font, fill=(255, 255, 255))
+    return canvas
+
+
+def invert_flash(img: Image.Image, accent: str = ACCENT_COLOR) -> Image.Image:
+    """1-frame negative impact flash: paper<->ink inverted, accent preserved.
+
+    The accent mask must compare against the STORY's picked spot colour (threaded
+    in by the caller), not the module default — otherwise a non-vermilion story's
+    accent inverts to its complement on the flash frame.
+    """
+    arr = np.array(img.convert("RGB")).astype(np.int16)
+    acc = np.array(_hex_to_rgb(accent), dtype=np.int16)
+    is_acc = (np.abs(arr - acc).sum(axis=2) < 90)
+    lum = arr.mean(axis=2, keepdims=True)
+    inv = np.clip(255 - lum, 0, 255)
+    out = np.array(img.convert("RGB"))
+    inv_rgb = np.repeat(inv, 3, axis=2).astype(np.uint8)
+    out[~is_acc] = inv_rgb[~is_acc]
+    return Image.fromarray(out, "RGB")
+
+
+# ---------------------------------------------------------------------------
+# Page composition
+# ---------------------------------------------------------------------------
+
+def _layout_rects(layout: str, n_panels: int, w: int, h: int):
+    """Panel rects for the dynamic layouts, in READING/REVEAL order (not spatial).
+
+    9:16 vertical transpositions of the brief's horizontal recipes. Legacy layouts
+    (hero_stack/triptych/split_slant/climax_burst/eye_push...) keep today's rects so
+    direct legacy callers and their tests keep working.
+    """
+    g = PANEL_GUTTER
+    m = 14
+    n = max(1, n_panels)
+    if layout == "intro_montage":
+        mx, my = w // 2, h // 2
+        hg = g // 2
+        grid = [  # [TR, TL, BL, BR] manga reading order
+            (mx + hg, m, w - m, my - hg),
+            (m, m, mx - hg, my - hg),
+            (m, my + hg, mx - hg, h - m),
+            (mx + hg, my + hg, w - m, h - m),
+        ]
+        return grid[:n]
+    if layout == "title_hero_split":
+        hero_h = int(h * 0.60)
+        return [(m, m, w - m, hero_h)]
+    if layout == "pip_inset":
+        main_r = (m, m, w - m, h - m)
+        if n < 2:
+            return [main_r]
+        iw, ih = 430, 560
+        ix1 = w - m - 36
+        iy1 = h - m - (h - CAPTION_ZONE_Y) - 24
+        return [main_r, (ix1 - iw, iy1 - ih, ix1, iy1)]
+    if layout == "sequential_triptych":
+        ph = (h - 2 * m - g * (n - 1)) // n
+        return [(m, m + i * (ph + g), w - m, m + (i + 1) * ph) for i in range(n)]
+    if layout == "asymmetric_split":
+        if n < 3:
+            ph = (h - 2 * m - g * (n - 1)) // max(n, 1)
+            return [(m, m + i * (ph + g), w - m, m + (i + 1) * ph) for i in range(n)]
+        hero_h = int(h * 0.62)
+        bot_y = m + hero_h + g
+        bot_h = h - m - bot_y
+        half_w = (w - 2 * m - g) // 2
+        return [
+            (m, m, w - m, m + hero_h),
+            (m, bot_y, m + half_w, bot_y + bot_h),
+            (m + half_w + g, bot_y, w - m, bot_y + bot_h),
+        ]
+    if layout == "speedline_eye_strip":
+        sh = int(h * 0.28)
+        y0 = (h - sh) // 2
+        return [(0, y0, w, y0 + sh)]
+    if layout == "impact_beam_cut":
+        if n == 1:
+            return [(m, m, w - m, h - m)]
+        mx, my = w // 2, h // 2
+        hg = g // 2
+        if n == 2:
+            return [(m, m, w - m, my - hg), (m, my + hg, w - m, h - m)]
+        return [
+            (m, m, mx - hg, my - hg),  # TL
+            (mx + hg, m, w - m, my - hg),  # TR
+            (m, my + hg, mx - hg, h - m),  # BL
+            (mx + hg, my + hg, w - m, h - m),  # BR
+        ][:n]
+    if layout == "silent_beat":
+        return [(m, m, w - m, h - m)]
+    if layout == "book_spread_finale":
+        return [(0, 0, w, h)]
+    # Legacy rects (kept for direct legacy callers/tests).
+    if layout in ("hero_stack", "cold_open", "triptych") and n >= 3:
+        ph = (h - 2 * m - g * (n - 1)) // n
+        return [(m, m + i * (ph + g), w - m, m + (i + 1) * ph) for i in range(n)]
+    if layout == "split_slant" and n >= 2:
+        slant = int(math.tan(math.radians(5)) * h) // 2
+        mid = h // 2
+        return [(m, m, w - m, mid - slant), (m, mid + slant, w - m, h - m)][:n]
+    if layout == "climax_burst" and n >= 4:
+        mx, my = w // 2, h // 2
+        hg = g // 2
+        return [(m, m, mx - hg, my - hg), (mx + hg, m, w - m, my - hg),
+                (m, my + hg, mx - hg, h - m), (mx + hg, my + hg, w - m, h - m)][:n]
+    if n == 2:
+        ph = (h - 2 * m - g) // 2
+        return [(m, m, w - m, m + ph), (m, m + ph + g, w - m, h - m)]
+    return [(m, m, w - m, h - m)]
+
+
+def _page_rects(layout: str, n_panels: int, w: int, h: int):
+    """Compat wrapper: plain rects for existing callers/tests."""
+    return [tuple(r) for r in _layout_rects(layout, n_panels, w, h)]
+
+
+def _draw_chapter_header(canvas: Image.Image, chapter: int, title: str,
+                         accent: str = ACCENT_COLOR) -> tuple[int, int, int, int]:
+    """CH. 01 · TITLE header on the opening beat only: white box, 3px ink border,
+    accent bar. Returns its rect so a timestamp pill can stack below it."""
+    w, _h = canvas.size
+    font = _probe_font(40)
+    label = f"CH. {int(chapter):02d} · {(title or '').strip().upper()}"
+    draw = ImageDraw.Draw(canvas)
+    tw = _text_width(label, font)
+    th = _line_height(font)
+    pad, border = 18, CAPTION_BORDER_WIDTH
+    box_w = min(tw + 2 * pad + 2 * border, w - 2 * SFX_PAD)
+    box_h = th + 2 * pad + 2 * border
+    x, y = SFX_PAD, SFX_PAD
+    draw.rectangle([x, y, x + box_w, y + box_h], fill=NARRATION_FILL, outline=INK_COLOR, width=border)
+    draw.rectangle([x + border, y + border * 2, x + border + 10, y + box_h - border * 2],
+                   fill=_hex_to_rgb(accent))
+    draw.text((x + border + 22, y + border + pad - 4), label, font=font, fill=INK_COLOR)
+    return (x, y, box_w, box_h)
+
+
+# Layouts that may carry a Katakana SFX pop (impact beats only), plus any panel that
+# explicitly sets sfx_text on any layout.
+SFX_LAYOUTS = frozenset({"intro_montage", "pip_inset", "speedline_eye_strip",
+                         "impact_beam_cut", "silent_beat"})
+_SFX_LAYOUTS = SFX_LAYOUTS | {"climax_burst", "eye_push"}  # legacy spellings
+_QUIET_LAYOUTS = frozenset({"silent_beat", "quiet_ma"})
+
+# Layouts whose panels arrive as one grouped Beat (one TTS clip, intra-beat reveals).
+_GROUPED_LAYOUTS = frozenset({
+    "intro_montage", "title_hero_split", "pip_inset", "sequential_triptych",
+    "asymmetric_split", "speedline_eye_strip", "impact_beam_cut", "silent_beat",
+    "book_spread_finale",
+})
+
+# Default camera per layout when neither Panel.camera nor Shot.motion_type says so.
+_LAYOUT_MOTION = {
+    "title_hero_split": "hero_push", "pip_inset": "slow_pan",
+    "asymmetric_split": "ken_burns", "sequential_triptych": "static",
+    "speedline_eye_strip": "push_point", "book_spread_finale": "pull_back",
+    "impact_beam_cut": "static", "silent_beat": "static", "intro_montage": "static",
+}
+
+
+def _reveal_times(layout: str, panels: list, span_s: float, clip_s: float,
+                  shot) -> list[float]:
+    """Per-panel reveal time (seconds from beat start); negative = already up.
+
+    - explicit ``Panel.reveal_at01`` wins;
+    - intro_montage: cumulative ``hold_s`` (default 0.45s each);
+    - pip_inset: second panel at ``sfx_cue01`` (default 0.50);
+    - sequential_triptych: word-share boundaries inside the spoken clip window;
+    - everything else: visible from the start.
+    """
+    n = max(len(panels), 1)
+    if layout == "intro_montage":
+        out, acc = [], 0.0
+        for p in panels:
+            hold = float(getattr(p, "hold_s", 0.0) or 0.45)
+            out.append(acc)
+            acc += hold
+        return out
+    if layout == "pip_inset":
+        cue = float(getattr(shot, "sfx_cue01", -1.0) if shot else -1.0)
+        at = (cue if cue >= 0 else 0.50) * span_s
+        return [0.0] + [at] * (n - 1)
+    if layout == "sequential_triptych" and n > 1:
+        frags = [getattr(p, "narration", "") or "" for p in panels]
+        words = [max(len(f.split()), 1) for f in frags]
+        total = sum(words) or 1
+        # Word-share reveals land inside the spoken clip; with no measured clip
+        # (silent/direct calls) spread them over the first 40% of the span so the
+        # whole page is up by mid-beat.
+        clip_end = min(clip_s, span_s) if clip_s > 0 else span_s * 0.4
+        start = 0.04 * span_s
+        out, acc = [], 0.0
+        for wd in words:
+            out.append(start if acc == 0 else start + (acc / total) * max(clip_end - start, 0.0))
+            acc += wd
+        return out
+    out = []
+    for p in panels:
+        at = getattr(p, "reveal_at01", -1.0)
+        out.append(float(at) * span_s if at is not None and at >= 0 else 0.0)
+    return out
+
+
+def _draw_title_column(canvas: Image.Image, *, chapter_number: int, title: str,
+                       series_tag: str, jp_title: str, narration: str,
+                       accent: str, hero_rect) -> None:
+    """Bottom column for title_hero_split: CH pill, display title, series tag,
+    vertical JP title in the right margin, narration box below the title."""
+    w, h = canvas.size
+    draw = ImageDraw.Draw(canvas)
+    acc = _hex_to_rgb(accent)
+    y0 = hero_rect[3] + 26
+    # CH pill (solid accent, white text)
+    pill_font = _probe_font(36)
+    label = f"CH. {int(chapter_number):02d} · {(title or '').strip().upper()}"
+    tw = _text_width(label, pill_font)
+    th = _line_height(pill_font)
+    pad_x, pad_y = 22, 12
+    pw, ph = tw + 2 * pad_x, th + 2 * pad_y
+    draw.rounded_rectangle([48, y0, 48 + pw, y0 + ph], radius=12, fill=acc)
+    draw.text((48 + pad_x, y0 + pad_y - 3), label, font=pill_font, fill=(255, 255, 255))
+    # Display title (serif, wrapped to 2 lines)
+    title_font = _probe_font(72, serif=True)
+    max_w = w - 170
+    lines = _wrap((title or "").strip().upper(), title_font, max_w)[:2]
+    ty = y0 + ph + 26
+    for ln in lines:
+        draw.text((48, ty), ln, font=title_font, fill=INK_COLOR)
+        ty += _line_height(title_font) + 8
+    # Series tag
+    if series_tag:
+        tag_font = _probe_font(34)
+        draw.text((50, ty + 6), series_tag.upper(), font=tag_font, fill=INK_COLOR)
+        ty += _line_height(tag_font) + 20
+    # Vertical Japanese title stacked in the right margin of the bottom zone
+    jp = (jp_title or "").strip()
+    if jp:
+        jp_font = _probe_sfx_font(52)
+        jx = w - 96
+        jy = y0 + 8
+        for ch in jp:
+            draw.text((jx, jy), ch, font=jp_font, fill=INK_COLOR)
+            jy += _line_height(jp_font) + 10
+    # Narration box under the title block (bottom-left, never over the hero)
+    if narration:
+        draw_caption(draw, narration, zone="bottom", canvas_w=w, canvas_h=h, accent=accent)
+
+
+def render_beat(
+    beat,
+    shot,
+    img_path: Path | str | None,
+    t_local: float,
+    *,
+    fps: int = FPS_DEFAULT,
+    accent: str = ACCENT_COLOR,
+    canvas_w: int = WIDTH,
+    canvas_h: int = HEIGHT,
+    src_img: Image.Image | None = None,
+    panel_imgs: list | None = None,
+    is_final: bool = False,
+    hard_cut: bool = False,
+    chapter_title: str | None = None,
+    chapter_number: int = 1,
+    frame_index: int = 0,
+    beat_span_s: float | None = None,
+    series_tag: str = "",
+    jp_title: str = "",
+    spot_name: str = "",
+    genre: str = "",
+) -> np.ndarray:
+    """Render one frame at beat-local *t_local* in [0,1] (normalized) or seconds.
+
+    Panels come from `panel_imgs` (distinct images, one per Panel); grouped beats
+    render their whole page intra-beat with per-panel reveals. Clean ink art is
+    composited unchanged. Quiet/silent beats carry NO caption. `TO BE CONTINUED`
+    renders only when `is_final`. ``frame_index`` is the absolute frame within the
+    beat (for pool determinism); ``beat_span_s`` converts normalized t to seconds.
+    """
+    t01 = float(t_local)
+    if t01 > 1.0:  # caller passed seconds for a ~1s beat at 24fps scale; normalize
+        t01 = min(t01 / max(fps, 1), 1.0)
+    t01 = max(0.0, min(t01, 1.0))
+    span_s = float(beat_span_s) if beat_span_s else \
+        float(getattr(beat, "end_s", 0) or 0) - float(getattr(beat, "start_s", 0) or 0) \
+        if beat is not None and getattr(beat, "end_s", None) else 3.0
+    if span_s <= 0:
+        span_s = 3.0
+    t_sec = t01 * span_s
+    clip_s = float(getattr(beat, "clip_s", 0.0) or 0.0) if beat is not None else 0.0
+
+    raw_layout = ((getattr(shot, "layout", "panel") if shot else "panel") or "panel").strip().lower()
+    try:
+        from scenes import _migrate_layout as _mig
+        layout = _mig(raw_layout)
+    except Exception:
+        layout = raw_layout
+    panels = []
+    if shot is not None and hasattr(shot, "panels_list"):
+        try:
+            panels = shot.panels_list()
+        except Exception:
+            panels = []
+    sfx_shot = (getattr(shot, "sfx_text", "") or "") if shot else ""
+    shot_index = int(getattr(beat, "shot_index", 0) or 0) if beat is not None else 0
+    beat_seed = f"{shot_index}:{int(getattr(beat, 'global_index', 0) or 0)}"
+
+    if panel_imgs:
+        imgs = list(panel_imgs)
+    elif src_img is not None:
+        imgs = [src_img]
+    elif img_path and Path(img_path).exists():
+        imgs = [Image.open(img_path).convert("RGB")]
+    else:
+        imgs = [Image.fromarray(paper_canvas(canvas_w, canvas_h, seed=0))]
+
+    # Grouped beats arrive with every panel's image (frame_indices); legacy beats
+    # carry one image and panels derive from layout implications (never clone).
+    frame_indices = getattr(beat, "frame_indices", ()) if beat is not None else ()
+    implied = {"hero_stack": 4, "cold_open": 4, "triptych": 3, "split_slant": 2,
+               "climax_burst": 4, "eye_push": 2, "finale_spread": 1, "panel": 1,
+               "quiet_ma": 1, "intro_montage": 4, "title_hero_split": 1,
+               "pip_inset": 2, "sequential_triptych": 3, "asymmetric_split": 3,
+               "speedline_eye_strip": 1, "impact_beam_cut": 1, "silent_beat": 1,
+               "book_spread_finale": 1}.get(layout, 1)
+    if frame_indices:
+        n = len(frame_indices)
+    elif len(panels) >= 2:
+        n = len(panels)
+    elif len(imgs) > 1:
+        n = len(imgs)
+    else:
+        n = implied
+    if len(imgs) == 1 and not frame_indices and not (panels and len(panels) >= 2):
+        n = 1
+    n = max(1, min(n, 4))
+
+    # Never one image repeated across slots: a short image list collapses the
+    # page to a single full frame instead of cloning the last image (the Beat 12
+    # triple bare-feet bug).
+    slot_imgs = _slot_images(imgs, n)
+    if len(slot_imgs) < n:
+        rects = _layout_rects(layout, 1, canvas_w, canvas_h)[:1]
+        n = len(rects)
+    else:
+        rects = _layout_rects(layout, n, canvas_w, canvas_h)[:n]
+
+    # Reveal gating (intra-beat pages): unrevealed panels stay on paper.
+    reveals = _reveal_times(layout, panels[:n] if panels else [None] * n,
+                            span_s, clip_s, shot)
+
+    canvas = Image.fromarray(paper_canvas(canvas_w, canvas_h, seed=0))
+
+    # Eye-strip background: rotating/pulsing speedlines behind the strip.
+    if layout == "speedline_eye_strip":
+        overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        boil = int(t_sec * 12)
+        lined = focus_lines(overlay, center=(canvas_w // 2, canvas_h // 2),
+                            seed=boil % 1000, rotation=2 * math.pi * t_sec / 8.0)
+        la = np.array(lined)
+        la[:, :, 3] = (la[:, :, 3].astype(np.float32) * 0.55).astype(np.uint8)
+        canvas = Image.alpha_composite(canvas.convert("RGBA"),
+                                       Image.fromarray(la, "RGBA")).convert("RGB")
+
+    motion_default = _LAYOUT_MOTION.get(layout, "static")
+    shot_motion = (getattr(shot, "motion_type", "") or "") if shot else ""
+
+    for i, (x0, y0, x1, y1) in enumerate(rects):
+        if i < len(reveals) and t_sec < reveals[i]:
+            continue  # not yet revealed: paper stays
+        panel = panels[i] if i < len(panels) else None
+        role = getattr(panel, "role", "hero") if panel else "hero"
+        if role == "empty":
+            # Production path never draws a dashed-empty panel: a missing image is a
+            # gate failure upstream, not a layout choice. `_paste_dashed_empty` stays
+            # for the preview/readcheck path only.
+            continue
+        src = slot_imgs[i] if i < len(slot_imgs) else slot_imgs[0]
+        pw, ph = max(x1 - x0 - 2 * BORDER_WIDTH, 1), max(y1 - y0 - 2 * BORDER_WIDTH, 1)
+        import hashlib
+        digest = hashlib.md5(
+            np.asarray(src.resize((32, 32))).tobytes()).hexdigest()[:12]
+        cleaned = clean_panel(src, pw, ph, cache_key=(digest, src.size, pw, ph))
+        cam = (getattr(panel, "camera", "") if panel else "") or ""
+        if (not cam or cam == "static") and shot_motion:
+            cam = shot_motion
+        if (not cam or cam == "static") and motion_default != "static":
+            cam = motion_default
+        if cam and cam != "static":
+            local_t = t01
+            if layout == "pip_inset" and i == 1:
+                local_t = min(max((t_sec - reveals[i]) / 0.12, 0.0), 1.0) if i < len(reveals) else t01
+            cleaned = _cam_transform(cleaned, local_t, cam, seed=shot_index * 31 + i)
+        if layout == "pip_inset" and i == 1:
+            # Slide/pop inset: 12px white outer frame + ink inner frame.
+            ix0, iy0, ix1, iy1 = x0 - 12, y0 - 12, x1 + 12, y1 + 12
+            _paste_binding(canvas, cleaned, ix0, iy0, ix1, iy1, border=BORDER_WIDTH)
+            d = ImageDraw.Draw(canvas)
+            for b in range(12):
+                d.rectangle([x0 - 12 + b, y0 - 12 + b, x1 + 12 - 1 - b, y1 + 12 - 1 - b],
+                            outline=(255, 255, 255))
+            d.rectangle([x0 - 1, y0 - 1, x1, y1], outline=INK_COLOR, width=BORDER_WIDTH)
+        elif layout == "book_spread_finale":
+            canvas.paste(cleaned, (x0, y0))
+        else:
+            _paste_binding(canvas, cleaned, x0, y0, x1, y1)
+
+    # Intro montage centre divider (spot colour, brief §2.1) once panels start landing.
+    if layout == "intro_montage" and n >= 2:
+        d = ImageDraw.Draw(canvas)
+        acc = _hex_to_rgb(accent)
+        mx, my = canvas_w // 2, canvas_h // 2
+        d.rectangle([mx - 2, 14, mx + 2, canvas_h - 14], fill=acc)
+        d.rectangle([14, my - 2, canvas_w - 14, my + 2], fill=acc)
+
+    # Spine shadow (finale only, before FX/lettering).
+    if layout == "book_spread_finale":
+        canvas = draw_book_spine(canvas)
+
+    # Beam beat post-passes (before lettering so text stays readable).
+    if layout == "impact_beam_cut":
+        # One-frame negative flash on the actual impact frame only: the beat's first
+        # frame at the cut. A direct render of a later moment must not invert.
+        if int(frame_index) == 0 and t_sec < 0.04:
+            canvas = invert_flash(canvas, accent=accent)
+        if t_sec < 0.4:
+            canvas = apply_shake(canvas, t_sec, seed=beat_seed)
+        canvas = draw_energy_beam(canvas, t_sec, accent=accent, seed=beat_seed)
+        canvas = apply_freeze(canvas, t_sec)
+    elif hard_cut and t01 < 0.04:
+        canvas = invert_flash(canvas, accent=accent)
+
+    # Foreground particles (mood/kind from the shot; hero-clipped on title split).
+    p_kind = ((getattr(shot, "particles_kind", "") or "") if shot else "") or \
+        {"emotional": "petals", "action": "embers", "tense": "ash",
+         "quiet": "snow", "resolved": "petals"}.get(
+            (getattr(shot, "mood", "") or "") if shot else "", "")
+    p_density = int(getattr(shot, "particles_density", 0) or 0) if shot else 0
+    if layout == "impact_beam_cut":
+        p_kind, p_density = "debris", max(p_density, 40)
+    if p_kind and p_kind != "none":
+        clip = rects[0] if layout == "title_hero_split" and rects else None
+        canvas = draw_particles(canvas, t_sec, seed=beat_seed, kind=p_kind,
+                                accent=accent,
+                                density=p_density or PARTICLE_DEFAULT_DENSITY,
+                                clip_rect=clip)
+
+    # Magic circle over the eye strip.
+    if layout == "speedline_eye_strip":
+        strip_rect = rects[0] if rects else (0, canvas_h // 3, canvas_w, 2 * canvas_h // 3)
+        centre = ((strip_rect[0] + strip_rect[2]) // 2, (strip_rect[1] + strip_rect[3]) // 2)
+        canvas = draw_magic_circle(canvas, t_sec, centre=centre, accent=accent,
+                                   radius=min(270, (strip_rect[3] - strip_rect[1]) // 2 - 30))
+
+    # Timestamp pills (panel-level, then shot-level for panel 0).
+    for i, rect in enumerate(rects[:len(panels)]):
+        tag = (getattr(panels[i], "timestamp_tag", "") or "") if i < len(panels) else ""
+        if i == 0 and not tag and shot is not None:
+            tag = getattr(shot, "timestamp_tag", "") or ""
+        if tag:
+            canvas = draw_timestamp_pill(canvas, tag, anchor_rect=rect)
+
+    is_quiet = layout in _QUIET_LAYOUTS
+    raw_cue = getattr(shot, "sfx_cue01", None) if shot is not None else None
+    cue01 = float(raw_cue) if raw_cue is not None else -1.0
+    cue_t = cue01 * span_s if cue01 >= 0 else 0.0
+    if not is_quiet:
+        draw = ImageDraw.Draw(canvas)
+        is_grouped = layout in _GROUPED_LAYOUTS
+        p_idx = 0 if is_grouped or beat is None else int(getattr(beat, "panel_index", 0) or 0)
+        active = panels[p_idx] if 0 <= p_idx < len(panels) else (panels[0] if panels else None)
+        speaker = (getattr(active, "speaker", "") or "").strip() if active else ""
+        if is_grouped:
+            frag = (getattr(shot, "speech", "") if shot else "") or \
+                   (getattr(shot, "narration", "") if shot else "") or \
+                   (getattr(active, "narration", "") if active else "")
+        else:
+            frag = (getattr(active, "narration", "") if active else "") or \
+                   (getattr(shot, "speech", "") if shot else "") or \
+                   (getattr(shot, "narration", "") if shot else "")
+        frag = " ".join((frag or "").split()).strip()
+        has_frag = bool(frag) and frag.lower().strip(" .\"'") not in {"none", "silent", "n/a", "-", "—"}
+        if layout == "title_hero_split":
+            _draw_title_column(canvas, chapter_number=chapter_number,
+                               title=chapter_title or (getattr(shot, "end_card_text", "") or ""),
+                               series_tag=series_tag,
+                               jp_title=jp_title or (getattr(shot, "title_jp", "") or ""),
+                               narration=frag if has_frag else "",
+                               accent=accent, hero_rect=rects[0] if rects else (14, 14, canvas_w - 14, int(canvas_h * 0.6)))
+        elif has_frag:
+            if speaker and speaker.upper() != "NARRATOR":
+                anchor = getattr(active, "speaker_anchor", "top_right") or "top_right"
+                rect = draw_balloon(draw, frag, anchor=anchor,
+                                    canvas_w=canvas_w, canvas_h=canvas_h)
+                acc_subj = bool(getattr(active, "accent_subject", False))
+                draw_speaker_pill(draw, speaker, rect, accent_subject=acc_subj, accent=accent)
+            else:
+                cap_w = int(canvas_w * 0.58) if layout == "pip_inset" else None
+                draw_caption(draw, frag, zone="bottom",
+                             canvas_w=canvas_w, canvas_h=canvas_h, accent=accent,
+                             max_w=cap_w)
+        # SFX: impact layouts, or any panel that explicitly sets sfx_text.
+        sfx_text = ""
+        sfx_from_panel = False
+        for p in panels:
+            if (getattr(p, "sfx_text", "") or "").strip():
+                sfx_text = p.sfx_text
+                sfx_from_panel = True
+                break
+        if not sfx_text:
+            sfx_text = sfx_shot
+        if (sfx_text or "").strip() and (sfx_from_panel or layout in _SFX_LAYOUTS):
+            if t_sec + 1e-9 >= cue_t:
+                sfx_pos = None
+                sfx_base = None
+                sfx_max_w = None
+                if layout == "pip_inset" and len(rects) >= 2:
+                    ix0, _iy0, _ix1, iy1 = rects[1]
+                    sfx_pos = (SFX_PAD + 8, iy1 - 150)
+                    sfx_base = 110
+                    sfx_max_w = max(120, ix0 - 24 - (SFX_PAD + 8))
+                canvas = draw_sfx_slam(canvas, sfx_text, t_local=t01,
+                                       pos=sfx_pos, base_size=sfx_base,
+                                       t_sec=max(t_sec - cue_t, 0.0), accent=accent,
+                                       seed=beat_seed, max_w=sfx_max_w)
+    else:
+        # Quiet beat (brief §2.8): no caption, no narration box. The vertical
+        # シーン margin mark is drawn ONLY from an explicit panel-level sfx_text
+        # (the silent_beat layout derives one) — a quiet beat never picks up a
+        # shot-level SFX, and never invents one.
+        sfx_text = ""
+        for p in panels:
+            if (getattr(p, "sfx_text", "") or "").strip():
+                sfx_text = p.sfx_text
+                break
+        # A panel-less silent_beat shot states its mark explicitly on the shot
+        # itself (e.g. シーン); legacy quiet_ma ignores shot-level SFX so old
+        # English SFX strings never draw tofu boxes. Never invented when empty.
+        if not sfx_text.strip() and raw_layout != "quiet_ma":
+            sfx_text = sfx_shot
+        if sfx_text.strip() and t_sec + 1e-9 >= cue_t:
+            mx = canvas_w - SFX_PAD - 90
+            canvas = draw_sfx_slam(canvas, sfx_text, t_local=t01,
+                                   t_sec=max(t_sec - cue_t, 0.0),
+                                   accent=accent, vertical=True,
+                                   pos=(mx, int(canvas_h * 0.30)), seed=beat_seed)
+
+    if chapter_title and layout not in ("title_hero_split", "book_spread_finale"):
+        _draw_chapter_header(canvas, chapter_number, chapter_title, accent=accent)
+
+    if is_final:
+        if layout == "book_spread_finale":
+            # Bottom-left end card (brief §2.8) above the full-width paper TBC band.
+            canvas = _draw_end_card(canvas, shot, accent=accent, spot_name=spot_name,
+                                    chapter_number=chapter_number,
+                                    chapter_title=chapter_title, genre=genre)
+        canvas = _draw_tbc_band(canvas, "TO BE CONTINUED")
+    elif beat is not None and getattr(beat, "shot_index", None) is not None and not is_quiet:
+        _draw_page_number(canvas, int(beat.shot_index) + 1)
+
+    return np.array(canvas.convert("RGB"), dtype=np.uint8)
+
+
+def _draw_page_number(canvas: Image.Image, page: int) -> None:
+    """Small manga page number, bottom margin only (never on quiet panels' centre)."""
+    font = _probe_font(30, serif=True)
+    draw = ImageDraw.Draw(canvas)
+    text = str(page)
+    tw = _text_width(text, font)
+    x, y = canvas.width - tw - 36, canvas.height - 52
+    draw.text((x, y), text, font=font, fill=INK_COLOR,
+              stroke_width=3, stroke_fill=PAPER_COLOR)
+
+
+def _draw_tbc_band(canvas: Image.Image, text: str) -> Image.Image:
+    """Cliffhanger band in the bottom margin, final beat only."""
+    w, h = canvas.size
+    font = _probe_font(54)
+    draw = ImageDraw.Draw(canvas)
+    x0, y0, x1, y1 = SFX_PAD, h - 190, w - SFX_PAD, h - SFX_PAD
+    draw.rectangle([x0, y0, x1, y1], fill=PAPER_COLOR, outline=INK_COLOR, width=6)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((x0 + x1 - tw) // 2, (y0 + y1 - th) // 2 - bbox[1]), text,
+              font=font, fill=INK_COLOR)
+    return canvas
+
+
+def _draw_end_card(canvas: Image.Image, shot=None, *, accent: str = ACCENT_COLOR,
+                   spot_name: str = "", chapter_number: int = 1,
+                   chapter_title: str | None = None, genre: str = "",
+                   text: str = "") -> Image.Image:
+    """Bottom-left end card (brief §2.8): white box, 8px accent left bar, display
+    title, style-spec line, black つづく / TO BE CONTINUED pill. Called with the
+    legacy ``text`` positional by old callers too."""
+    w, h = canvas.size
+    draw = ImageDraw.Draw(canvas)
+    acc = _hex_to_rgb(accent)
+    title = (getattr(shot, "end_card_text", "") or "").strip() if shot is not None else ""
+    title = title or (text or "").strip() or (chapter_title or "").strip() or "TO BE CONTINUED"
+    if title.upper().startswith("TO BE CONTINUED"):
+        title = "TO BE CONTINUED"
+    specs = " · ".join(p for p in (genre, "9:16", f"spot: {spot_name}" if spot_name else "") if p)
+    title_font = _probe_font(56, serif=True)
+    spec_font = _probe_font(30)
+    pill_font = _probe_font(36)
+    box_w = min(620, w - 2 * SFX_PAD)
+    # The card sits above the bottom-margin TBC band (h-190..h-40) so the band's
+    # paper fill stays measurable beneath it.
+    box_y = h - 520
+    box_h = (h - 210) - box_y
+    box_x = SFX_PAD + 8
+    # 3px accent offset shadow, paper fill, ink border, 8px accent left bar
+    draw.rectangle([box_x + 3, box_y + 3, box_x + box_w + 3, box_y + box_h + 3], fill=acc)
+    draw.rectangle([box_x, box_y, box_x + box_w, box_y + box_h],
+                   fill=PAPER_COLOR, outline=INK_COLOR, width=CAPTION_BORDER_WIDTH)
+    draw.rectangle([box_x + CAPTION_BORDER_WIDTH, box_y + CAPTION_BORDER_WIDTH,
+                    box_x + CAPTION_BORDER_WIDTH + END_CARD_BAR_WIDTH,
+                    box_y + box_h - CAPTION_BORDER_WIDTH], fill=acc)
+    tx = box_x + CAPTION_BORDER_WIDTH + END_CARD_BAR_WIDTH + 28
+    ty = box_y + 34
+    for ln in _wrap(title.upper(), title_font, box_w - (tx - box_x) - 24)[:3]:
+        draw.text((tx, ty), ln, font=title_font, fill=INK_COLOR)
+        ty += _line_height(title_font) + 8
+    if specs:
+        draw.text((tx, ty + 6), specs, font=spec_font, fill=INK_COLOR)
+        ty += _line_height(spec_font) + 20
+    # Black つづく / TO BE CONTINUED pill
+    pill_label = "つづく  TO BE CONTINUED"
+    try:
+        pill_font_cjk = _probe_sfx_font(36)
+    except Exception:
+        pill_font_cjk = pill_font
+    pw = _text_width(pill_label, pill_font_cjk) + 44
+    ph = _line_height(pill_font_cjk) + 26
+    py = box_y + box_h - ph - 30
+    draw.rounded_rectangle([tx, py, tx + pw, py + ph], radius=12, fill=INK_COLOR)
+    draw.text((tx + 22, py + 10), pill_label, font=pill_font_cjk, fill=(255, 255, 255))
     return canvas
 
 
@@ -826,405 +1482,21 @@ def _end_card_text(shot):
     return "TO BE CONTINUED"
 
 
-def _draw_end_card(canvas, text):
-    """Styled manga cliffhanger card in the bottom margin (inside 40px padding)."""
-    w, h = canvas.width, canvas.height
-    font = _probe_sfx_font(54)
-    draw = ImageDraw.Draw(canvas)
-    x0, y0, x1, y1 = SFX_PAD, h - 190, w - SFX_PAD, h - SFX_PAD
-    draw.rectangle([x0, y0, x1, y1], fill=PAPER_COLOR, outline=INK_COLOR, width=6)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    draw.text(((x0 + x1 - tw) // 2, (y0 + y1 - th) // 2 - bbox[1]), text, font=font, fill=INK_COLOR)
-    return canvas
-
-
-def _slash_and_shake(canvas, t_local, w, h):
-    """Diagonal white blade flash + 4-frame-class shake on the climax impact."""
-    progress = min(max((t_local - 0.66) / 0.34, 0.0), 1.0)
-    out = canvas
-    if progress < 0.35:  # ~4 frames at 24fps across the final third
-        q = int(t_local * 24)
-        dx = 7 if q % 2 == 0 else -7
-        dy = -5 if q % 2 == 0 else 5
-        shifted = Image.new("RGB", (w, h), PAPER_COLOR)
-        shifted.paste(out, (dx, dy))
-        out = shifted
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    alpha = int(230 * (1.0 - progress))
-    t = min(progress * 1.6, 1.0)
-    cx, cy = w // 2, h // 2
-    half_len = int(w * 0.55 * t)
-    band = 26
-    draw.polygon([(cx - half_len, cy + half_len // 3 - band), (cx + half_len, cy - half_len // 3 - band),
-                  (cx + half_len, cy - half_len // 3 + band), (cx - half_len, cy + half_len // 3 + band)],
-                 fill=(255, 255, 255, alpha))
-    rgba = out.convert("RGBA")
-    rgba.alpha_composite(layer)
-    return rgba.convert("RGB")
-
-
 # ---------------------------------------------------------------------------
-# Layout helpers
+# ffmpeg plumbing (moved from the deleted render.py; pipe path uses probe only)
 # ---------------------------------------------------------------------------
 
-def _layout_cold_open(
-    canvas: Image.Image,
-    src: Image.Image,
-    t_local: float,
-    w: int,
-    h: int,
-) -> Image.Image:
-    """cold_open: 1 panel immediately, then panels 2/3/4 slam in at 0.15/0.50/0.85 s.
-
-    Each panel occupies a vertical quarter of the canvas.  The slam uses
-    ease_out_back scale: panel enters from 0 size to full size.
-    """
-    # Number of panels visible at t_local.
-    n_visible = 1
-    for slam_t in _COLD_OPEN_SLAMS:
-        if t_local >= slam_t:
-            n_visible += 1
-
-    gutter = PANEL_GUTTER
-    panel_h = (h - gutter * 3) // 4
-    focus_y = (0.08, 0.38, 0.62, 0.92)
-
-    for i in range(n_visible):
-        y0 = i * (panel_h + gutter)
-        y1 = y0 + panel_h
-        # Ease scale: first panel always at 1.0; subsequent panels animate from
-        # their slam timestamp.
-        if i == 0:
-            scale = 1.0
-        else:
-            slam_t = _COLD_OPEN_SLAMS[i - 1]
-            # Animate over 0.12 s after the slam.
-            dt = min(max(t_local - slam_t, 0.0) / 0.12, 1.0)
-            scale = ease_out_back(dt)
-
-        if scale <= 0.01:
-            continue
-
-        # Panel quad: full width, scaled height centred in its slot.
-        scaled_h = int((y1 - y0) * min(scale, 1.5))
-        cy = (y0 + y1) // 2
-        ph0 = max(cy - scaled_h // 2, 0)
-        ph1 = min(cy + scaled_h // 2, h - 1)
-        quad = [(0, ph0), (w, ph0), (w, ph1), (0, ph1)]
-
-        panel_img = cover_crop(src, w, max(ph1 - ph0, 1), focus=(0.5, focus_y[i]))
-        paste_polygon_panel(canvas, panel_img, quad, border=6)
-
-    return canvas
-
-
-def _layout_triptych(
-    canvas: Image.Image,
-    src: Image.Image,
-    w: int,
-    h: int,
-) -> Image.Image:
-    """triptych: 3 stacked horizontal panels with 18 px paper gutters."""
-    gutter = PANEL_GUTTER
-    total_gutter = gutter * 2
-    panel_h = (h - total_gutter) // 3
-
-    # Distinct vertical region per row (top/middle/bottom thirds) — the same
-    # centred crop three times read as a duplicated-image strip.
-    focus_y = (0.1, 0.5, 0.9)
-    for i in range(3):
-        y0 = i * (panel_h + gutter)
-        y1 = y0 + panel_h
-        quad = [(0, y0), (w, y0), (w, y1), (0, y1)]
-        panel_img = cover_crop(src, w, panel_h, focus=(0.5, focus_y[i]))
-        paste_polygon_panel(canvas, panel_img, quad, border=6)
-
-    return canvas
-
-
-def _layout_split_slant(
-    canvas: Image.Image,
-    src: Image.Image,
-    w: int,
-    h: int,
-) -> Image.Image:
-    """split_slant: 2 panels separated by a ~5° slanted gutter."""
-    # Slant offset: 5° over the full height → tan(5°) * h ≈ 84 px
-    slant = int(math.tan(math.radians(5)) * h)
-    mid = h // 2
-
-    # Top panel quad.
-    top_quad = [
-        (0,     0),
-        (w,     0),
-        (w,     mid - slant // 2),
-        (0,     mid + slant // 2),
-    ]
-    # Bottom panel quad.
-    bot_quad = [
-        (0,     mid + slant // 2),
-        (w,     mid - slant // 2),
-        (w,     h),
-        (0,     h),
-    ]
-
-    top_h = max(mid + slant // 2, 1)
-    bot_h = max(h - (mid - slant // 2), 1)
-
-    top_img = cover_crop(src, w, top_h, focus=(0.5, 0.15))
-    bot_img = cover_crop(src, w, bot_h, focus=(0.5, 0.85))
-
-    paste_polygon_panel(canvas, top_img, top_quad, border=6)
-    paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
-
-    return canvas
-
-
-def _layout_eye_insert(
-    canvas: Image.Image,
-    src: Image.Image,
-    w: int,
-    h: int,
-) -> Image.Image:
-    """eye_insert: full-bleed base + zoomed horizontal strip at 40 % height."""
-    # Full-bleed base.
-    base = cover_crop(src, w, h)
-    canvas.paste(base, (0, 0))
-
-    # Zoomed strip: height 200 px, centred at 40 % of canvas height.
-    strip_h = 200
-    strip_cy = int(h * 0.40)
-    strip_y0 = max(strip_cy - strip_h // 2, 0)
-    strip_y1 = min(strip_y0 + strip_h, h)
-    actual_h = strip_y1 - strip_y0
-
-    # Zoom: crop a narrow horizontal band from the source and stretch it.
-    src_w, src_h = src.size
-    zoom_band_h = max(src_h // 4, 1)  # 25 % of source height → 4× zoom
-    band_y0 = max(src_h // 2 - zoom_band_h // 2, 0)
-    band_y1 = min(band_y0 + zoom_band_h, src_h)
-    band = src.crop((0, band_y0, src_w, band_y1))
-    zoomed = band.resize((w, actual_h), Image.LANCZOS)
-
-    # Ink border around the strip.
-    draw = ImageDraw.Draw(canvas)
-    draw.rectangle(
-        [(0, strip_y0), (w, strip_y1)],
-        outline=INK_COLOR,
-        width=6,
-    )
-    canvas.paste(zoomed, (0, strip_y0))
-
-    return canvas
-
-
-def _layout_quiet_ma(
-    canvas: Image.Image,
-    src: Image.Image,
-    sfx_text: str,
-    w: int,
-    h: int,
-    *,
-    t_local: float = 0.0,
-) -> Image.Image:
-    """quiet_ma: single full-bleed panel, SFX text in white-outlined bold, NO narration box."""
-    base = cover_crop(src, w, h)
-    canvas.paste(base, (0, 0))
-
-    # Only render SFX if explicitly provided — never fall back to CJK characters
-    # (without a CJK font, PIL draws tofu boxes).
-    text = sfx_text.strip()
-    if not text:
-        return _apply_motion(canvas, t_local, seed=0)
-
-    font = _probe_sfx_font(64)
-    draw = ImageDraw.Draw(canvas)
-
-    # Measure text for centring.
+def _probe_seconds(path: Path) -> float | None:
+    """Container duration in seconds, or None when ffprobe cannot read the file."""
     try:
-        bbox = font.getbbox(text)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
-    except AttributeError:
-        tw, th = len(text) * 32, 64
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=False).stdout.strip()
+        return float(out) if out else None
+    except (OSError, ValueError):
+        return None
 
-    # Lower-right negative space, away from the face zone (top 55%), clamped
-    # with >= SFX_PAD padding on every edge so it can never clip.
-    tx, ty = _clamp_sfx_pos(int(w * 0.55), int(h * 0.70), w, h, tw, th)
-
-    # White outline by drawing 8 offset copies first.
-    for ox, oy in [(-3,0),(3,0),(0,-3),(0,3),(-2,-2),(2,-2),(-2,2),(2,2)]:
-        draw.text((tx + ox, ty + oy), text, font=font, fill=(255, 255, 255))
-    # Ink fill on top.
-    draw.text((tx, ty), text, font=font, fill=INK_COLOR)
-    return _apply_motion(canvas, t_local, seed=0)
-
-
-def _layout_climax_burst(
-    canvas: Image.Image,
-    src: Image.Image,
-    t_local: float,
-    w: int,
-    h: int,
-    *,
-    sfx_text: str = "",
-    accent: str = "#2563EB",
-) -> Image.Image:
-    """climax_burst: 1→2→4 panel split based on t_local, with focus lines and SFX lettering.
-
-    SFX text spec (§4): 1.6–1.9× -> 1× overshoot slam, 0.03–0.09 s stagger, ±10° rotation,
-    3-layer stroke: wide INK outer (0.34×), PAPER middle (0.27×), INK fill.
-    t_local maps frame time within the beat [0, beat_dur). We animate scale as
-    ease_out_back so the letter overshoots then settles to 1× by t=0.5.
-    """
-    import random as _random
-    gutter = PANEL_GUTTER
-
-    if t_local < 0.33:
-        # Single full-bleed panel.
-        base = cover_crop(src, w, h)
-        canvas.paste(base, (0, 0))
-
-    elif t_local < 0.66:
-        # 2 panels: top and bottom halves. Scale once, crop both halves.
-        mid = h // 2
-        half_g = gutter // 2
-        scaled = _cover_scaled(src, w, h)
-        sx = (scaled.width - w) // 2
-        sy = (scaled.height - h) // 2
-        top_img = cover_crop(src, w, mid - half_g, focus=(0.5, 0.15))
-        bot_img = cover_crop(src, w, h - mid - half_g, focus=(0.5, 0.85))
-        top_quad = [(0, 0), (w, 0), (w, mid - half_g), (0, mid - half_g)]
-        bot_quad = [(0, mid + half_g), (w, mid + half_g), (w, h), (0, h)]
-        paste_polygon_panel(canvas, top_img, top_quad, border=6)
-        paste_polygon_panel(canvas, bot_img, bot_quad, border=6)
-
-    else:
-        # 4 panels: 2×2 grid with paper-colored gutters (gutter px wide).
-        # Scale once to cover the canvas, then crop the four quadrant rects.
-        mid_x = w // 2
-        mid_y = h // 2
-        half_g = gutter // 2
-        scaled = _cover_scaled(src, w, h)
-        sx = (scaled.width - w) // 2
-        sy = (scaled.height - h) // 2
-
-        rects = [
-            (0,              0,              mid_x - half_g, mid_y - half_g),
-            (mid_x + half_g, 0,              w,              mid_y - half_g),
-            (0,              mid_y + half_g, mid_x - half_g, h),
-            (mid_x + half_g, mid_y + half_g, w,              h),
-        ]
-        focuses = [(0.25, 0.15), (0.75, 0.15), (0.25, 0.85), (0.75, 0.85)]
-        for (x0, y0, x1, y1), foc in zip(rects, focuses):
-            panel_img = cover_crop(src, x1 - x0, y1 - y0, focus=foc)
-            quad = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-            paste_polygon_panel(canvas, panel_img, quad, border=6)
-
-    # Sword-draw impact: silent beat reads in the composition, then slash+shake.
-    if t_local >= 0.66:
-        canvas = _slash_and_shake(canvas, t_local, w, h)
-
-    # Focus lines overlay (12 fps boil).
-    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    seed = int(t_local * 12) % 1000
-    lined = focus_lines(overlay, center=(w // 2, h // 2), seed=seed)
-    lined_arr = np.array(lined)
-    lined_arr[:, :, 3] = (lined_arr[:, :, 3].astype(np.float32) * 0.6).astype(np.uint8)
-    lined = Image.fromarray(lined_arr, "RGBA")
-    canvas_rgba = canvas.convert("RGBA")
-    canvas = Image.alpha_composite(canvas_rgba, lined).convert("RGB")
-
-    # SFX lettering — rendered only when text is present.
-    # Spec §4: 1.6–1.9× → 1× overshoot slam (ease_out_back), ±10° rotation,
-    #          3-layer stroke: INK outer (stroke=0.34× font_size),
-    #                          PAPER middle (stroke=0.27× font_size), INK fill.
-    text = (sfx_text or "").strip()
-    if text:
-        # Per-letter randomness seeded on the text so it is stable across frames.
-        rng = _random.Random(text)
-        base_size = min(w, h) // 6  # ~180 px at 1080 wide
-
-        # Scale: at t=0 the letter starts at 1.75× (mid of 1.6–1.9); ease_out_back
-        # overshoots past 1.0 and settles. We clamp scale to ≥0.5 for legibility.
-        overshoot_start = rng.uniform(1.6, 1.9)
-        slam_progress = min(t_local / max(0.3, 1.0), 1.0)  # slam completes by t=0.3
-        scale = overshoot_start + (1.0 - overshoot_start) * ease_out_back(slam_progress)
-        scale = max(0.5, scale)
-
-        font_size = max(24, int(base_size * scale))
-        font = _probe_sfx_font(font_size)   # CJK-capable: Arial Black has no kana (§7)
-        angle = rng.uniform(-10.0, 10.0)
-
-        # Measure text.
-        tmp_draw = ImageDraw.Draw(canvas)
-        try:
-            bbox = tmp_draw.textbbox((0, 0), text, font=font)
-            tw = bbox[2] - bbox[0]
-            th = bbox[3] - bbox[1]
-        except AttributeError:
-            tw, th = font_size * len(text), font_size
-
-        # Render onto a transparent layer so we can rotate it.
-        pad = int(font_size * 0.4)
-        layer_w, layer_h = tw + pad * 2, th + pad * 2
-        layer = Image.new("RGBA", (max(layer_w, 1), max(layer_h, 1)), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-
-        stroke_outer  = max(1, int(font_size * 0.34))
-        stroke_middle = max(1, int(font_size * 0.27))
-
-        # Layer 1: wide INK outer stroke.
-        ld.text((pad, pad), text, font=font, fill=INK_COLOR,
-                stroke_width=stroke_outer, stroke_fill=INK_COLOR)
-        # Layer 2: PAPER middle stroke on top.
-        ld.text((pad, pad), text, font=font, fill=PAPER_COLOR,
-                stroke_width=stroke_middle, stroke_fill=PAPER_COLOR)
-        # Layer 3: INK fill.
-        ld.text((pad, pad), text, font=font, fill=INK_COLOR)
-
-        # Rotate and stagger: upper-right corner, off dead-centre so the slam
-        # lettering never sits on the character's face.
-        rotated = layer.rotate(angle, expand=True, resample=Image.BICUBIC)
-        rx, ry = _clamp_sfx_pos(w * 2 // 3 - rotated.width // 2, int(h * 0.08),
-                                w, h, rotated.width, rotated.height)
-        # Jitter ±1.5 px at 12 fps boil, applied BEFORE the final clamp.
-        jitter_seed = int(t_local * 12) % 100
-        rjr = _random.Random(jitter_seed)
-        rx += int(rjr.uniform(-1.5, 1.5))
-        ry += int(rjr.uniform(-1.5, 1.5))
-        rx, ry = _clamp_sfx_pos(rx, ry, w, h, rotated.width, rotated.height)
-
-        canvas_rgba2 = canvas.convert("RGBA")
-        canvas_rgba2.alpha_composite(rotated, dest=(rx, ry))
-        canvas = canvas_rgba2.convert("RGB")
-
-    return canvas
-
-
-def _layout_finale(
-    canvas: Image.Image,
-    src: Image.Image,
-    narration: str,
-    accent: str,
-    w: int,
-    h: int,
-) -> Image.Image:
-    """finale: full-bleed Ken Burns + narration box at y=1200."""
-    # Full-bleed (single frame, no actual Ken Burns motion needed here — that
-    # happens per-frame in _render_beat_frames; render_beat shows one frame).
-    base = cover_crop(src, w, h)
-    canvas.paste(base, (0, 0))
-
-    # Narration box + end card are drawn by render_beat's generic pass.
-    return canvas
-
-
-# ---------------------------------------------------------------------------
-# ffmpeg args / audio filter graph construction
-# ---------------------------------------------------------------------------
 
 def _build_ffmpeg_cmd(
     output_path: Path,
@@ -1235,15 +1507,12 @@ def _build_ffmpeg_cmd(
     fps: int = FPS_DEFAULT,
     width: int = WIDTH,
     height: int = HEIGHT,
+    music_path: Path | None = None,
 ) -> list[str]:
-    """Build the ffmpeg command for the manga-pipe render.
+    """ffmpeg cmd for the manga pipe render.
 
-    Input 0: rawvideo rgb24 pipe (stdin).
-    Input 1: audio WAV file.
-    Output: libx264 crf 20, yuv420p, faststart, aac 192k 44100 stereo.
-
-    The audio filter graph string comes from audio_mixer.mix_final and must
-    already label its output [aout].
+    Input 0: rawvideo rgb24 pipe. Input 1: audio WAV. Input 2 (only when a music
+    bed is mixed): the music file the graph's [2:a] leg consumes.
     """
     cmd = [
         "ffmpeg", "-y",
@@ -1255,12 +1524,13 @@ def _build_ffmpeg_cmd(
         "-i", "pipe:0",
         "-i", str(audio_path),
     ]
+    if music_path is not None:
+        cmd += ["-i", str(music_path)]
     if audio_filter_graph:
         cmd += ["-filter_complex", audio_filter_graph]
         cmd += ["-map", "0:v", "-map", "[aout]"]
     else:
         cmd += ["-map", "0:v", "-map", "1:a"]
-
     cmd += [
         "-c:v", "libx264",
         "-preset", "medium",
@@ -1285,70 +1555,76 @@ def _build_ffmpeg_cmd(
 def render_manga(
     shots: list,
     frames: list[Path],
-    timeline,                    # audio_mixer.Timeline
+    timeline,
     audio_path: Path,
     output_path: Path,
     *,
     fps: int = FPS_DEFAULT,
-    accent: str = "#2563EB",
-    bw_screentone: bool = False,
+    accent: str = ACCENT_COLOR,
     workers: int = 4,
     preview_dir: Path | None = None,
+    music_path: Path | None = None,
+    foley_track=None,
+    chapter_title: str | None = None,
+    chapter_number: int = 1,
+    series_tag: str = "",
+    jp_title: str = "",
+    spot_name: str = "",
+    genre: str = "",
 ) -> bool:
     """Full manga-panels render: frame generation + ffmpeg pipe.
 
-    For each beat in *timeline*:
-      - Frame count = ceil(beat.duration * fps)  [A/V sync rule]
-      - Frames are composited (cover-crop, Ken Burns, panel paste,
-        halftone if bw_screentone, focus lines on climax beats).
-      - Raw RGB24 bytes are written to ffmpeg stdin.
+    `frames` holds one DISTINCT image per panel beat (timeline expanded by
+    audio_mixer.build_timeline); beat.shot_index/panel_index address into it.
+    Music + foley are actually mixed here (they were dead-wired before): the
+    caller passes the resolved `music_path` and a rendered foley track.
 
-    When *preview_dir* is set, writes exactly 5 PNG files named by PREVIEW_KEYS:
-      hook, multi_panel, quiet_beat, climax_burst, finale.
-    One canonical beat per slot is used; if no beat matches a slot the last
-    beat covers any remaining slots.
-
-    Returns True on success, False on failure (mirrors render._encode).
+    When *preview_dir* is set, writes exactly 5 PNGs named by PREVIEW_KEYS.
+    Returns True on success (mirrors the old encode contract).
     """
     output_path = Path(output_path)
-    audio_path  = Path(audio_path)
+    audio_path = Path(audio_path)
 
     if not timeline.beats:
         logger.error("render_manga: timeline has no beats")
         return False
 
-    # Build audio filter graph.
+    has_music = music_path is not None and Path(music_path).exists()
     try:
         from audio_mixer import mix_final
         audio_graph = mix_final(
             voice=timeline.track,
-            foley_track=np.zeros_like(timeline.track),
-            music_path=None,
+            foley_track=foley_track if foley_track is not None
+            else np.zeros_like(timeline.track),
+            music_path=Path(music_path) if has_music else None,
             total_s=timeline.total_s,
         )
     except (ImportError, ModuleNotFoundError):
         audio_graph = ""
 
     cmd = _build_ffmpeg_cmd(
-        output_path, audio_path, timeline.total_s, audio_graph, fps=fps
+        output_path, audio_path, timeline.total_s, audio_graph, fps=fps,
+        music_path=Path(music_path) if has_music else None,
     )
 
-    # Prepare preview dir and determine which beat index maps to each preview slot.
-    preview_slot_beat: dict[int, int] = {}  # slot_index -> beat_index
+    preview_slot_beat: dict[int, int] = {}
     if preview_dir is not None:
         Path(preview_dir).mkdir(parents=True, exist_ok=True)
-        # Assign each beat to a slot based on its layout; last beat covers finale.
+        try:
+            from scenes import _migrate_layout as _mig
+        except Exception:
+            _mig = lambda x: x
         for beat_index, beat in enumerate(timeline.beats):
             shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
-            layout = getattr(shot, "layout", "panel") if shot else "panel"
-            slot = _LAYOUT_TO_PREVIEW_SLOT.get(layout)
+            raw_lay = getattr(shot, "layout", "panel") if shot else "panel"
+            slot = _LAYOUT_TO_PREVIEW_SLOT.get(raw_lay)
+            if slot is None:
+                slot = _LAYOUT_TO_PREVIEW_SLOT.get(_mig(raw_lay))
             if slot is not None and slot not in preview_slot_beat:
                 preview_slot_beat[slot] = beat_index
-        # Fill any missing slots with the last beat.
         last_idx = len(timeline.beats) - 1
         for slot in range(len(PREVIEW_KEYS)):
-            if slot not in preview_slot_beat:
-                preview_slot_beat[slot] = last_idx
+            preview_slot_beat.setdefault(slot, last_idx)
 
     try:
         proc = subprocess.Popen(
@@ -1361,11 +1637,6 @@ def render_manga(
         logger.error("render_manga: could not start ffmpeg: %s", exc)
         return False
 
-    # Deadlock guard: ffmpeg writes progress to stderr continuously. If nobody
-    # drains that pipe while we block writing raw frames to stdin, the pipe
-    # buffer fills (~64 KB on Windows), ffmpeg stalls, and the stdin write
-    # blocks forever — a 48-byte output that never progresses. Drain stderr
-    # on a thread from the start and keep the tail for failure diagnostics.
     stderr_tail: list[str] = []
 
     def _drain_stderr() -> None:
@@ -1379,58 +1650,79 @@ def render_manga(
     drainer = threading.Thread(target=_drain_stderr, daemon=True, name="ffmpeg-stderr")
     drainer.start()
 
+    def _frame_paths_for(beat_index, beat):
+        # Grouped beats carry every panel's frame (frame_indices); legacy expanded
+        # beats carry exactly one image per beat.
+        idxs = getattr(beat, "frame_indices", ()) or ()
+        if idxs:
+            return [frames[i] if 0 <= i < len(frames) else None for i in idxs]
+        if len(frames) == len(timeline.beats):
+            return [frames[beat_index]]
+        if beat.shot_index < len(frames):
+            return [frames[beat.shot_index]]
+        return [None]
+
     try:
-        # workers<=1 renders in-process. That keeps the frame path callable/mockable
-        # (a ProcessPoolExecutor worker re-imports the module and cannot see a patched
-        # subprocess.Popen or _encode), and it is the honest setting for a test or a
-        # single-core preview run.
+        from scenes import _migrate_layout as _mig_lay
+    except Exception:
+        _mig_lay = lambda x: x
+    has_title_split = any(
+        _mig_lay(getattr(shots[b.shot_index], "layout", "panel") if b.shot_index < len(shots) else "panel") == "title_hero_split"
+        for b in timeline.beats
+    )
+
+    def _beat_chapter_title(beat_index: int, shot) -> str | None:
+        if not chapter_title:
+            return None
+        lay = _mig_lay(getattr(shot, "layout", "panel") if shot else "panel")
+        if lay in ("title_hero_split", "book_spread_finale"):
+            return chapter_title
+        if beat_index == 0 and not has_title_split:
+            return chapter_title
+        return None
+
+    try:
         if workers <= 1:
             for beat_index, beat in enumerate(timeline.beats):
+                beat._index = beat_index
+                beat._total_beats = len(timeline.beats)
                 n_frames_beat = math.ceil((beat.end_s - beat.start_s) * fps)
-                raw_bytes = _render_beat_frames(
+                shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
+                raw_bytes = _render_beat_frames_pooled(
                     beat, n_frames_beat,
-                    frames[beat.shot_index] if beat.shot_index < len(frames) else None,
-                    shots[beat.shot_index] if beat.shot_index < len(shots) else None,
-                    fps=fps, accent=accent, bw_screentone=bw_screentone,
+                    _frame_paths_for(beat_index, beat),
+                    shot,
+                    fps=fps, accent=accent,
                     preview_dir=preview_dir,
                     preview_keys=[PREVIEW_KEYS[slot] for slot, bi
                                   in preview_slot_beat.items() if bi == beat_index],
                     beat_total=n_frames_beat,
+                    is_final=(beat_index == len(timeline.beats) - 1),
+                    hard_cut=True,
+                    chapter_title=_beat_chapter_title(beat_index, shot),
+                    chapter_number=chapter_number,
+                    series_tag=series_tag, jp_title=jp_title,
+                    spot_name=spot_name, genre=genre,
                 )
                 try:
                     proc.stdin.write(raw_bytes)
                 except (BrokenPipeError, OSError):
                     break
         else:
-            # Never oversubscribe: 4 workers on a 2-core CI runner thrash CPU
-            # and memory (each in-flight beat buffers full-res RGB frames).
             workers = max(1, min(workers, os.cpu_count() or 1))
             chunk_frames = 8  # ~50 MB per result through the pool IPC
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 for beat_index, beat in enumerate(timeline.beats):
+                    beat._index = beat_index
+                    beat._total_beats = len(timeline.beats)
                     duration = beat.end_s - beat.start_s
                     n_frames = math.ceil(duration * fps)
                     shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
-                    frame_path = (
-                        frames[beat.shot_index]
-                        if beat.shot_index < len(frames)
-                        else None
-                    )
-                    # Collect ALL preview keys for this beat (multiple slots may map
-                    # to the same beat_index when the timeline has fewer layout-distinct
-                    # beats than PREVIEW_KEYS slots).
                     preview_keys_for_beat: list[str] = []
                     if preview_dir is not None:
-                        for slot, bi in preview_slot_beat.items():
-                            if bi == beat_index:
-                                preview_keys_for_beat.append(PREVIEW_KEYS[slot])
-
-                    # Bounded in-flight window: at most *workers* futures queued.
-                    # Emit results as they complete (frame order is guaranteed
-                    # because we drain in FIFO order per chunk boundary). Never
-                    # block on acquiring a semaphore before consuming a result —
-                    # that deadlocks when a beat needs more chunks than there are
-                    # workers, which is what stalled the 9-beat CI run.
+                        preview_keys_for_beat = [PREVIEW_KEYS[slot]
+                                                 for slot, bi in preview_slot_beat.items()
+                                                 if bi == beat_index]
                     pending: deque = deque()
                     broken = False
 
@@ -1443,13 +1735,20 @@ def render_manga(
 
                     for start in range(0, n_frames, chunk_frames):
                         pending.append(pool.submit(
-                            _render_beat_frames,
-                            beat, min(chunk_frames, n_frames - start), frame_path, shot,
-                            fps=fps, accent=accent, bw_screentone=bw_screentone,
+                            _render_beat_frames_pooled,
+                            beat, min(chunk_frames, n_frames - start),
+                            _frame_paths_for(beat_index, beat), shot,
+                            fps=fps, accent=accent,
                             preview_dir=preview_dir,
-                            preview_keys=preview_keys_for_beat if start == 0 else [],
+                            preview_keys=preview_keys_for_beat,
                             frame_start=start,
                             beat_total=n_frames,
+                            is_final=(beat_index == len(timeline.beats) - 1),
+                            hard_cut=(start == 0),
+                            chapter_title=_beat_chapter_title(beat_index, shot),
+                            chapter_number=chapter_number,
+                            series_tag=series_tag, jp_title=jp_title,
+                            spot_name=spot_name, genre=genre,
                         ))
                         while len(pending) >= workers:
                             if not _emit(pending.popleft()):
@@ -1475,9 +1774,6 @@ def render_manga(
             logger.error("ffmpeg failed (%s); stderr tail:\n%s",
                          proc.returncode, "\n".join(stderr_tail[-5:]))
 
-    # The pipe above already ran ffmpeg — do NOT call _encode here: it re-runs the
-    # command, whose stdin (the rawvideo pipe) is now at EOF, yielding an
-    # audio-only file. Verify the output the pipe produced instead.
     if proc.returncode:
         logger.error("render_manga: ffmpeg exited %s", proc.returncode)
         output_path.unlink(missing_ok=True)
@@ -1499,69 +1795,79 @@ def render_manga(
     return True
 
 
-def _render_beat_frames(
-    beat,
-    n_frames: int,
-    frame_path: Path | None,
-    shot,
-    *,
-    fps: int,
-    accent: str,
-    bw_screentone: bool,
-    preview_dir: Path | None,
-    preview_keys: list[str] | None,
-    frame_start: int = 0,
-    beat_total: int = 0,
-) -> bytes:
-    """Render frames [frame_start, frame_start+n_frames) of one beat as raw RGB bytes.
+def _load_frame(path) -> Image.Image | None:
+    if path and Path(path).exists():
+        try:
+            return Image.open(path).convert("RGB")
+        except OSError:
+            return None
+    return None
 
-    Chunked: the pool branch submits one chunk at a time (~8 frames ≈ 50 MB)
-    instead of a whole beat (~842 MB), which previously had to pickle through
-    the process-pool IPC and blew up CI memory/time. If *preview_keys* is
-    non-empty and *frame_start* is 0, saves the beat's first frame as
-    <preview_dir>/<key>.png for each key.
+
+def _render_beat_frames_pooled(beat, n_frames, frame_paths, shot, *,
+                               fps: int, accent: str, preview_dir, preview_keys,
+                               frame_start: int = 0, beat_total: int = 0,
+                               is_final: bool = False, hard_cut: bool = False,
+                               chapter_title: str | None = None,
+                               chapter_number: int = 1,
+                               series_tag: str = "", jp_title: str = "",
+                               spot_name: str = "", genre: str = "") -> bytes:
+    """Pool worker: render frames [frame_start, frame_start+n_frames) of one beat.
+
+    Absolute frame indices (frame_start+fi) are passed through so FX/reveal math
+    is identical whether rendered in one chunk or many (determinism contract).
     """
-    if frame_path and Path(frame_path).exists():
-        src_img = Image.open(frame_path).convert("RGB")
-    else:
-        arr = paper_canvas(WIDTH, HEIGHT, seed=getattr(beat, "shot_index", 0))
-        src_img = Image.fromarray(arr)
-
-    layout = getattr(shot, "layout", "panel") if shot else "panel"
-    is_climax = layout in ("climax_burst", "cold_open")
-    push_in = True  # consistent default
-
+    panel_imgs = [im for im in (_load_frame(p) for p in (frame_paths or [])) if im is not None] \
+        or ([None] if not frame_paths else [])
+    panel_imgs = [im for im in panel_imgs if im is not None]
+    src_img = panel_imgs[0] if panel_imgs else None
+    span_s = float(getattr(beat, "end_s", 0) or 0) - float(getattr(beat, "start_s", 0) or 0)
     frames_data = bytearray()
+    preview_fi = min(beat_total - 1, max(1, int(beat_total * 0.85))) if beat_total > 1 else 0
     for fi in range(frame_start, frame_start + n_frames):
-        # t_local in [0, 1) across the whole beat so Ken Burns / timed layouts
-        # never saturate at their final frame and freeze mid-beat. Falls back
-        # to seconds when the beat total is unknown (legacy callers/tests).
-        t_local = (
-            fi / max(beat_total - 1, 1) if beat_total else fi / max(fps, 1)
+        t_local = fi / max(beat_total - 1, 1) if beat_total else fi / max(fps, 1)
+        arr = render_beat(
+            beat, shot, None, t_local,
+            fps=fps, accent=accent, src_img=src_img, panel_imgs=panel_imgs or None,
+            is_final=is_final, hard_cut=hard_cut and fi == 0,
+            chapter_title=chapter_title, chapter_number=chapter_number,
+            frame_index=fi, beat_span_s=span_s if span_s > 0 else None,
+            series_tag=series_tag, jp_title=jp_title,
+            spot_name=spot_name, genre=genre,
         )
-
-        # Use render_beat for the full layout dispatch. Pass the already-loaded
-        # image so render_beat does not re-decode the PNG on every frame.
-        frame_arr = render_beat(
-            beat, shot, frame_path, t_local,
-            fps=fps, accent=accent, src_img=src_img,
-        )
-        frame = Image.fromarray(frame_arr, "RGB")
-
-        # Manga ink treatment on every frame; --bw-screentone layers full
-        # halftone on top of it.
-        frame = ink_shader(frame)
-
-        # Halftone (--bw-screentone).
-        if bw_screentone:
-            frame = halftone(frame, cell=7, angle=45, accent=accent)
-
-        # Save preview keyframe (beat's first frame only, one PNG per slot key).
-        if preview_dir and preview_keys and fi == 0:
+        frame = Image.fromarray(arr, "RGB")
+        if preview_dir and preview_keys and fi == preview_fi:
             for _pk in preview_keys:
                 frame.save(Path(preview_dir) / f"{_pk}.png")
-
-        raw = frame.convert("RGB").tobytes()
-        frames_data.extend(raw)
-
+        frames_data.extend(frame.convert("RGB").tobytes())
     return bytes(frames_data)
+
+
+def _render_beat_frames(beat, n_frames, shots_or_path, shot_or_frames=None, *,
+                        fps: int = FPS_DEFAULT, accent: str = ACCENT_COLOR,
+                        preview_dir=None, preview_keys=None,
+                        frame_start: int = 0, beat_total: int = 0) -> bytes:
+    """In-process beat render (tests / direct callers).
+
+    Accepts either the new (beat, n, shots, frames) shape or the legacy
+    (beat, n, frame_path, shot) shape so older callers keep working.
+    """
+    if isinstance(shots_or_path, (list, tuple)):
+        shots, frames = list(shots_or_path), list(shot_or_frames or [])
+        shot = shots[beat.shot_index] if beat.shot_index < len(shots) else None
+        total_beats = getattr(beat, "_total_beats", None)
+        is_final = total_beats is not None and getattr(beat, "_index", 0) == total_beats - 1
+        if total_beats is not None and len(frames) == total_beats:
+            frame_paths = [frames[getattr(beat, "_index", 0)]]
+        elif beat.shot_index < len(frames):
+            frame_paths = [frames[beat.shot_index]]
+        else:
+            frame_paths = [None]
+    else:
+        frame_paths = [shots_or_path]
+        shot = shot_or_frames
+        is_final = False
+    return _render_beat_frames_pooled(
+        beat, n_frames, frame_paths, shot, fps=fps, accent=accent,
+        preview_dir=preview_dir, preview_keys=preview_keys or [],
+        frame_start=frame_start, beat_total=beat_total, is_final=is_final)

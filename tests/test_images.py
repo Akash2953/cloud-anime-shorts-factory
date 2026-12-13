@@ -391,12 +391,21 @@ class TestLoadFrames(unittest.TestCase):
                          ["frame_0.jpg", "frame_1.jpg", "frame_2.jpg", "frame_10.jpg",
                           "frame_11.jpg", "frame_12.jpg"])
 
-    def test_one_file_per_beat_and_jpg_wins(self):
-        self.write("frame_0.jpg")
-        self.write("frame_0.png", b"\x89PNG")
+    def test_one_file_per_beat_and_the_newest_wins(self):
+        import time
+        self.write("frame_0.jpg", b"older")
+        time.sleep(0.02)
+        self.write("frame_0.png", b"\x89PNG-newer")
         self.write("frame_1.png", b"\x89PNG")
         loaded = images.load_frames(self.dir)
-        self.assertEqual([p.name for p in loaded], ["frame_0.jpg", "frame_1.png"])
+        self.assertEqual([p.name for p in loaded], ["frame_0.png", "frame_1.png"])
+
+    def test_a_manifest_limits_which_files_are_read(self):
+        self.write("frame_0.jpg")
+        self.write("frame_1.jpg")
+        manifest = {"frames": [{"index": 0, "file": "frame_0.jpg"}]}
+        loaded = images.load_frames(self.dir, manifest=manifest)
+        self.assertEqual([p.name for p in loaded], ["frame_0.jpg"])
 
     def test_sheet_panels_are_not_beats(self):
         self.write("frame_0.jpg")
