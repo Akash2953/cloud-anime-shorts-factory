@@ -208,14 +208,25 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
         if shot.character and plan.character:
             prompt += f". Character: {plan.character}"
         full = f"{prompt}. {STYLE_SUFFIX}"
-        if shot.character and canon:
+        data, last = None, None
+        # shortcut: retry once with the bare scene prompt — FLUX's NSFW filter
+        # false-positives on some suffix/character wording.
+        for attempt_prompt in dict.fromkeys([full, shot.image_prompt]):
             try:
-                data = _cf_edit(cfg, canon, full)
-            except Exception as e:  # noqa: BLE001 — edit is best-effort; signature stays in prompt
-                log.warning("image edit failed (%s); rendering fresh", e)
-                data = _cf_fresh(cfg, full)
-        else:
-            data = _cf_fresh(cfg, full)
+                if shot.character and canon:
+                    try:
+                        data = _cf_edit(cfg, canon, attempt_prompt)
+                    except Exception as e:  # noqa: BLE001 — edit is best-effort
+                        log.warning("image edit failed (%s); rendering fresh", e)
+                        data = _cf_fresh(cfg, attempt_prompt)
+                else:
+                    data = _cf_fresh(cfg, attempt_prompt)
+                break
+            except Exception as e:  # noqa: BLE001
+                last = e
+                log.warning("image %d failed (%s); retrying bare prompt", i + 1, e)
+        if data is None:
+            raise RuntimeError(f"shot {i + 1} image failed: {last}")
         if shot.character and canon is None:
             canon = data
         p = out_dir / f"shot_{i:02d}.png"
