@@ -1,0 +1,70 @@
+"""Offline smoke: fake plan/images/TTS, real Pillow+ffmpeg render. Run: python -m pytest -q"""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+import factory
+
+
+def _fake_plan(cfg):
+    return factory.Plan("The Last Letter", "a girl in a red coat", [
+        factory.Shot("Mina sold her voice to post one letter.", "a girl at a post box at dawn", True),
+        factory.Shot("The box was gone, but the letter arrived.", "an empty brass post box", False),
+        factory.Shot("She paid the price and finally spoke.", "the girl smiling in rain street", True),
+    ])
+
+
+def _fake_images(plan, cfg, out_dir):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for i in range(len(plan.shots)):
+        p = out_dir / f"shot_{i:02d}.png"
+        Image.new("RGB", (270, 480), (40 + 60 * i, 80, 140)).save(p)
+        paths.append(p)
+    return paths
+
+
+def _fake_tts(texts, voice):  # 0.5s sine per line
+    t = np.arange(factory.SAMPLE_RATE // 2) / factory.SAMPLE_RATE
+    return [0.2 * np.sin(2 * np.pi * 220 * t).astype(np.float32) for _ in texts]
+
+
+class Smoke(unittest.TestCase):
+    def test_parse_plan_rejects_garbage(self):
+        with self.assertRaises(ValueError):
+            factory.parse_plan('{"title":"x","shots":[]}')
+        p = factory.parse_plan('```json\n{"title":"T","character":"c","shots":['
+                               '{"narration":"a","image_prompt":"b"},'
+                               '{"narration":"a","image_prompt":"b"},'
+                               '{"narration":"a","image_prompt":"b"}]}\n```')
+        self.assertEqual(p.title, "T")
+
+    def test_track_pause_math(self):
+        track, durs = factory.build_track([np.zeros(factory.SAMPLE_RATE, dtype=np.float32)] * 2)
+        self.assertAlmostEqual(len(track) / factory.SAMPLE_RATE, sum(durs) - factory.PAUSE_S, places=3)
+
+    def test_same_day_guard(self):
+        st = {"published": [{"date": "2026-12-13", "title": "t", "video_id": "v"}]}
+        self.assertTrue(factory.already_today(st, "2026-12-13"))
+        self.assertFalse(factory.already_today(st, "2026-12-14"))
+
+    def test_end_to_end_render(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "clip.mp4"
+            factory.run(render_only=True, cfg=factory.Config(),
+                        plan_fn=_fake_plan, image_fn=_fake_images, tts_fn=_fake_tts,
+                        out=out, frames_dir=Path(d) / "frames", state_path=Path(d) / "state.json")
+            # artefact must be a real playable mp4
+            self.assertTrue(out.exists() and out.stat().st_size > 10_000)
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                    "-of", "json", str(out)], capture_output=True, text=True)
+            self.assertGreater(float(json.loads(probe.stdout)["format"]["duration"]), 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
