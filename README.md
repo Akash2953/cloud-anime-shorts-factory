@@ -34,6 +34,17 @@ SPECIFICITY / PACKAGING (0–100, `overall = 0.6*mean + 0.4*min`). `PLAN_CANDIDA
 Hard gate: `overall < 70` or any dimension `< 55` aborts **before** images/TTS.
 `python main.py --plan-only` prints the scorecard with per-beat words/seconds.
 
+## Manga renderer + mandatory mix (default, no fallback)
+
+Only renderer: warm `#F4F0E6` paper page, posterized B&W ink panels (zero dither),
+one genre spot accent washed into the shadows, genre particles (ash/embers/sparks/rain).
+Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows 0–1.8s in the safe zone
+(`y 230–1440`, right margin ≥230px on 1080×1920); narration boxes stay above `y=1440`.
+Genre presets: Horror crimson/ash/dark-pulse · Fantasy Azure-or-Gold/embers/piano-strings ·
+Sci-Fi cyan/sparks/synth · Thriller amber/rain/noir-bass (deterministic, title-seeded).
+Audio is never dry VO: synthesized mood bed ducked −25dB under speech, panel-slam thuds
+on beat starts, whoosh on the pip-inset reveal, extra crash on the climax beat.
+
 ## Deleted on purpose (ponytail ultra)
 
 Multi-part arcs spanning days, Cloudflare/Workers AI and direct-Gemini endpoints

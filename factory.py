@@ -117,6 +117,46 @@ class Plan:
     title: str
     character: str  # one-line appearance signature, reused in every image prompt
     shots: list[Shot]
+    genre: str = ""       # Horror | Fantasy | Sci-Fi | Thriller (preset drives color/particles/music)
+    hook_card: str = ""   # 3-5 word UPPERCASE frame-1 flash card
+
+
+GENRE_PRESETS = {
+    "Horror":   {"spot": "#DC143C", "particles": "ash",    "mood": "dark_pulse"},
+    "Fantasy":  {"spot": "#2E7CF6", "alt_spot": "#E8A317", "particles": "embers", "mood": "piano_strings"},
+    "Sci-Fi":   {"spot": "#19C2D8", "particles": "sparks", "mood": "synth"},
+    "Thriller": {"spot": "#E8930C", "particles": "rain",   "mood": "noir_bass"},
+}
+_GENRE_WORDS = {
+    "Horror": "ghost haunted blood corpse attic whispers demon curse graveyard scream bleeding".split(),
+    "Fantasy": "dragon spell kingdom sword magic wizard elven throne enchanted potion".split(),
+    "Sci-Fi": "robot spaceship android signal station orbit laser cyborg satellite mission".split(),
+}
+
+
+def infer_genre(text: str) -> str:
+    low = (text or "").lower()
+    for genre, words in _GENRE_WORDS.items():
+        if any(w in low for w in words):
+            return genre
+    return "Thriller"
+
+
+def genre_preset(genre: str = "", title: str = "") -> dict:
+    name = next((k for k in GENRE_PRESETS if k.lower() == (genre or "").strip().lower()), "")
+    if not name:
+        name = infer_genre(title)
+    preset = dict(GENRE_PRESETS[name])
+    alt = preset.pop("alt_spot", None)
+    if alt and sum((title or "").encode()) % 2:  # Fantasy: Azure or Gold, deterministic per title
+        preset["spot"] = alt
+    return {"genre": name, **preset}
+
+
+def _derive_hook_card(beats: list) -> str:
+    words = [s.narration for s in beats]
+    first = (words[0].split() if words else [])[:4]
+    return " ".join(first).upper().strip(".,!?")
 
 
 def parse_plan(text: str) -> Plan:
@@ -130,12 +170,18 @@ def parse_plan(text: str) -> Plan:
     if len(shots) < 3:
         raise ValueError(f"plan has only {len(shots)} usable shot(s), need >= 3")
     title = str(data.get("title", "")).strip()[:100] or "Untitled"
-    return Plan(title, str(data.get("character", "")).strip(), shots)
+    genre = str(data.get("genre", "")).strip()
+    if not any(k.lower() == genre.lower() for k in GENRE_PRESETS):
+        genre = infer_genre(title + " " + " ".join(s.narration for s in shots))
+    card_words = str(data.get("hook_card", "")).upper().split()
+    hook_card = " ".join(card_words[:5]) if len(card_words) >= 3 else _derive_hook_card(shots)
+    return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card)
 
 
 PROMPT = """\
 Write one ~50-second vertical anime Short as JSON only, no prose outside the JSON:
-{{"title": "...", "character": "<one-line appearance: age, hair, clothes>",
+{{"title": "...", "genre": "<Horror|Fantasy|Sci-Fi|Thriller>", "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. IT ATE MY MEMORIES>",
+  "character": "<one-line appearance: age, hair, clothes>",
   "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
                "image_prompt": "<concrete scene, place, action, objects>",
                "character": true/false}}]}}
@@ -501,6 +547,99 @@ def build_track(clips: list[np.ndarray]) -> tuple[np.ndarray, list[float]]:
     return track.astype(np.float32), durations
 
 
+# ---------------------------------------------------------------- mandatory mix (music bed + foley)
+def synth_bed(mood: str, duration_s: float) -> np.ndarray:
+    """Synthesized mood bed (no licensed files). Deterministic."""
+    n = max(1, int(duration_s * SAMPLE_RATE))
+    t = np.arange(n) / SAMPLE_RATE
+    rng = np.random.default_rng(7)
+    if mood == "dark_pulse":            # Horror: low pulse + minor pad
+        pulse = (np.sin(2 * np.pi * 55 * t) * 0.7
+                 + np.sin(2 * np.pi * 110 * t) * 0.25) * (0.55 + 0.45 * np.sin(2 * np.pi * 2 * t))
+        pad = sum(np.sin(2 * np.pi * f * t) for f in (220.0, 261.6, 329.6)) * 0.08
+        bed = pulse + pad
+    elif mood == "synth":               # Sci-Fi: detuned harmonic pad
+        bed = sum((np.sin(2 * np.pi * f * t) + 0.4 * np.sin(2 * np.pi * f * 2.01 * t)
+                   + 0.15 * np.sin(2 * np.pi * f * 3.02 * t)) * 0.12
+                  for f in (196.0, 246.9, 293.7)) * (0.8 + 0.2 * np.sin(2 * np.pi * 0.25 * t))
+    elif mood == "noir_bass":           # Thriller: walking low plucks
+        bed = np.zeros(n, dtype=np.float64)
+        notes = (65.4, 65.4, 98.0, 73.4, 65.4, 110.0, 98.0, 82.4)
+        for i, f in enumerate(notes * (n // (SAMPLE_RATE // 2) + 1)):
+            s0 = i * SAMPLE_RATE // 2
+            seg = t[s0:s0 + SAMPLE_RATE // 2] - (s0 / SAMPLE_RATE)
+            if len(seg):
+                bed[s0:s0 + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 6) * 0.8
+        bed += sum(np.sin(2 * np.pi * f * t) for f in (220.0, 261.6)) * 0.03
+    else:                               # piano_strings (Fantasy) + fallback: pad + sparse plucks
+        bed = sum(np.sin(2 * np.pi * f * t) for f in (261.6, 329.6, 392.0, 523.3)) * 0.09
+        for start in range(0, n, SAMPLE_RATE // 2):
+            f = float(rng.choice([523.3, 587.3, 659.3, 783.99]))
+            seg = t[start:start + SAMPLE_RATE // 2] - (start / SAMPLE_RATE)
+            if len(seg):
+                bed[start:start + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 5) * 0.25
+    if duration_s > 1:  # 0.5s fade in/out so the bed never clicks on/off
+        bed = bed * np.minimum(1.0, np.minimum(t / 0.5, np.maximum(0.0, duration_s - t) / 0.5))
+    peak = float(np.abs(bed).max()) if bed.size else 0.0
+    return (bed * (0.5 / peak) if peak > 0 else bed).astype(np.float32)
+
+
+def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.ndarray:
+    """Panel-slam thud at each beat start, whoosh at each midpoint (pip reveal), bigger climax hit."""
+    total = int(sum(durations) * SAMPLE_RATE)
+    out = np.zeros(total, dtype=np.float64)
+    rng = np.random.default_rng(11)
+    starts, cursor = [], 0.0
+    for d in durations:
+        starts.append(cursor); cursor += d
+    def add(at_s: float, wave: np.ndarray):
+        s0 = int(at_s * SAMPLE_RATE)
+        if 0 <= s0 < total:
+            end = min(total, s0 + len(wave)); out[s0:end] += wave[:end - s0]
+    tt = np.arange(int(0.22 * SAMPLE_RATE)) / SAMPLE_RATE
+    thud = np.sin(2 * np.pi * (85 - 120 * tt) * tt) * np.exp(-tt * 22)
+    noise = int(0.05 * SAMPLE_RATE)
+    burst = rng.standard_normal(noise) * np.exp(-np.arange(noise) / (0.012 * SAMPLE_RATE))
+    whoosh_t = np.arange(int(0.28 * SAMPLE_RATE)) / SAMPLE_RATE
+    whoosh = rng.standard_normal(len(whoosh_t)) * np.sin(np.pi * whoosh_t / 0.28) ** 2
+    for i, (start, dur) in enumerate(zip(starts, durations)):
+        amp = 1.0 if i == climax_idx else 0.65
+        add(start, thud * amp); add(start, burst * amp * 0.7); add(start + dur / 2, whoosh * 0.3)
+    if climax_idx is not None and 0 <= climax_idx < len(starts):
+        crash_t = np.arange(int(0.45 * SAMPLE_RATE)) / SAMPLE_RATE
+        add(starts[climax_idx], rng.standard_normal(len(crash_t)) * np.exp(-crash_t * 7) * 0.8)
+    return out.astype(np.float32)
+
+
+def _duck_gain(voice: np.ndarray, bed: np.ndarray, drop_db: float = -25.0) -> float:
+    """Gain putting bed RMS `drop_db` dB under voice RMS (spec: -24 to -26 dB)."""
+    vr = float(np.sqrt(np.mean(voice.astype(np.float64) ** 2))) if voice.size else 0.0
+    br = float(np.sqrt(np.mean(bed.astype(np.float64) ** 2))) if bed.size else 0.0
+    if vr == 0 or br == 0:
+        return 0.0
+    return vr * (10 ** (drop_db / 20)) / br
+
+
+def _climax_index(clips: list[np.ndarray]) -> int | None:
+    if not clips:
+        return None
+    return int(np.argmax([float(np.sqrt(np.mean(c.astype(np.float64) ** 2))) if c.size else 0 for c in clips]))
+
+
+def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[float]]:
+    """Mandatory mix: voice + ducked mood bed (-25dB) + beat foley. Never dry VO."""
+    voice, durations = build_track(clips)
+    n = int(sum(durations) * SAMPLE_RATE)
+    voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
+    bed = synth_bed(mood, n / SAMPLE_RATE)
+    foley = synth_foley(durations, _climax_index(clips))
+    mixed = voice + bed * _duck_gain(voice, bed) + foley * 0.6
+    peak = float(np.abs(mixed).max()) if mixed.size else 0.0
+    if peak > 0:
+        mixed *= 0.89 / peak
+    return mixed.astype(np.float32), durations
+
+
 # ---------------------------------------------------------------- render (Pillow -> ffmpeg)
 def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -518,30 +657,94 @@ def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
     return img.crop((x, y, x + w, y + h))
 
 
-def _caption(draw: ImageDraw.ImageDraw, text: str, size: tuple[int, int]) -> None:
-    w, h = size
-    font = _font(max(28, w // 24))
+PAPER = (244, 240, 230)   # warm manga paper #F4F0E6
+INK = (12, 12, 12)        # pure B&W G-pen ink
+
+
+def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> list[str]:
     lines, cur = [], ""
     for word in text.split():
-        if draw.textlength(f"{cur} {word}".strip(), font=font) > w * 0.86 and cur:
+        if draw.textlength(f"{cur} {word}".strip(), font=font) > max_w and cur:
             lines.append(cur); cur = word
         else:
             cur = f"{cur} {word}".strip()
     if cur:
         lines.append(cur)
-    lh = font.size + 12 if hasattr(font, "size") else 40
-    box_h = lh * len(lines) + 36
-    draw.rectangle([w * 0.06, h - box_h - h * 0.04, w * 0.94, h - h * 0.04], fill=(0, 0, 0, 170))
-    y = h - box_h - h * 0.04 + 18
+    return lines
+
+
+def _ink_panel(img: Image.Image, spot: tuple[int, int, int]) -> Image.Image:
+    """B&W G-pen ink: autocontrast + posterize (zero halftone dither), spot color washed into shadows."""
+    from PIL import ImageOps
+    g = ImageOps.posterize(ImageOps.autocontrast(img.convert("L"), cutoff=1), 3)
+    arr = np.asarray(g.convert("RGB")).astype(np.float32)
+    dark = arr.mean(axis=2) < 100
+    arr[dark] = arr[dark] * 0.5 + np.array(spot, dtype=np.float32) * 0.5
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+
+
+def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, frame_i: int, seed: int) -> None:
+    x0, y0, x1, y1 = rect
+    pw, ph = max(1, x1 - x0), max(1, y1 - y0)
+    if kind == "rain":
+        for x in range(x0, x1, max(18, pw // 22)):
+            for yy in range(y0 - 40, y1, 110):
+                y = y0 + ((yy - y0 + frame_i * 14) % (ph + 40))
+                draw.line([(x + (y % 37), y), (x + (y % 37) - 14, y + 42)], fill=(170, 190, 220), width=3)
+        return
+    for j in range(34):  # deterministic per-particle params from seed+j
+        r = random.Random(seed * 7919 + j * 104729)
+        px, py, speed, rad = r.random(), r.random(), r.uniform(1.5, 5.0), r.uniform(2, 6)
+        if kind == "ash":
+            yy = y0 + (py * ph + frame_i * speed) % ph
+            xx = x0 + px * pw + int(6 * np.sin(frame_i / 9 + j))
+            draw.ellipse([xx - rad, yy - rad, xx + rad, yy + rad], fill=(205, 205, 205))
+        elif kind == "embers":
+            yy = y1 - (py * ph + frame_i * speed * 1.6) % ph
+            xx = x0 + px * pw + int(8 * np.sin(frame_i / 7 + j * 2))
+            draw.ellipse([xx - rad, yy - rad, xx + rad, yy + rad], fill=spot)
+        elif kind == "sparks":
+            xx, yy = x0 + px * pw, y0 + py * ph
+            ang = r.uniform(0, 6.28) + frame_i * 0.05
+            ln = rad * 4
+            draw.line([(xx, yy), (xx + ln * np.cos(ang), yy + ln * np.sin(ang))], fill=spot, width=3)
+        else:  # unknown kind: spot dots drifting down
+            yy = y0 + (py * ph + frame_i * speed) % ph
+            xx = x0 + px * pw
+            draw.ellipse([xx - rad, yy - rad, xx + rad, yy + rad], fill=spot)
+
+
+def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
+    """White manga narration box, ink border, black text — always above the safe-zone floor."""
+    x0, y0, x1, y1 = rect
+    font = _font(max(24, (x1 - x0) // 22))
+    lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
+    lh = (font.size + 10) if hasattr(font, "size") else 36
+    draw.rectangle(rect, fill=(255, 255, 255), outline=INK, width=max(3, (x1 - x0) // 180))
+    y = y0 + max(6, ((y1 - y0) - lh * len(lines)) // 2)
     for line in lines:
-        x = (w - draw.textlength(line, font=font)) / 2
-        draw.text((x, y), line, font=font, fill=(255, 255, 255))
+        draw.text(((x0 + x1 - draw.textlength(line, font=font)) / 2, y), line, font=font, fill=INK)
         y += lh
+
+
+def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -> None:
+    """Frame-1 flash card: spot-accent fill, ink border, uppercase bold white text."""
+    x0, y0, x1, y1 = rect
+    draw.rectangle(rect, fill=spot, outline=INK, width=max(4, (x1 - x0) // 140))
+    size = max(28, (x1 - x0) // 9)
+    font = _font(size)
+    while size > 12 and draw.textlength(text, font=font) > (x1 - x0) * 0.9:
+        size -= 4; font = _font(size)
+    draw.text(((x0 + x1 - draw.textlength(text, font=font)) / 2,
+               (y0 + y1 - (font.size if hasattr(font, "size") else size)) / 2),
+              text, font=font, fill=(255, 255, 255))
 
 
 def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: list[float],
                  out: Path, size: tuple[int, int] = (W, H), fps: int = FPS) -> Path:
-    """Ken Burns per shot, caption burned in, raw frames piped to ffmpeg with the wav."""
+    """Manga Panels renderer (only renderer): ink panels on warm paper, Ken Burns
+    drift inside each panel, pip inset reveal, safe-zone narration box, frame-1
+    flash hook card (0-1.8s). Raw frames piped to ffmpeg, audio muxed in pass 2."""
     if len(frames) != len(plan.shots):
         raise RuntimeError(f"{len(frames)} images for {len(plan.shots)} shots — refusing to render blank panels")
     import soundfile as sf
@@ -549,7 +752,20 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     wav.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(wav), track, SAMPLE_RATE, subtype="PCM_16")
 
-    zw, zh = int(size[0] * 1.08), int(size[1] * 1.08)
+    # Manga Panels is the only renderer (no slideshow fallback): warm paper page,
+    # one ink panel per beat inside the safe zone, spot-accent wash + particles.
+    Wd, Hd = size
+    preset = genre_preset(plan.genre, plan.title)
+    spot = tuple(int(preset["spot"][i:i + 2], 16) for i in (1, 3, 5))
+    safe_top, safe_bottom = int(Hd * 230 / 1920), int(Hd * 1440 / 1920)
+    right_clear = int(Wd * 230 / 1080)
+    panel_x, panel_y = int(Wd * 0.055), safe_top
+    pw, ph = int(Wd * 0.89), int(Hd * 0.53)
+    zw, zh = int(pw * 1.08), int(ph * 1.08)
+    hook_rect = (panel_x, panel_y + int(Hd * 0.012), Wd - right_clear, panel_y + int(Hd * 0.09))
+    narr_rect = (panel_x, int(Hd * 0.675), panel_x + pw, min(safe_bottom, int(Hd * 0.75)))
+    bw = max(3, Wd // 180)
+    hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
     # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
     # the short WAV ends, racing the frame writer into a BrokenPipe on fast runners.
     silent = out.with_suffix(".silent.mp4")
@@ -557,16 +773,36 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
            "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    elapsed = 0.0
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
-            base = _cover(Image.open(img_path).convert("RGB"), zw, zh)
+            ink = _ink_panel(_cover(Image.open(img_path).convert("RGB"), zw, zh), spot)
+            inset = _cover(Image.open(img_path).convert("RGB"), pw // 2, ph // 3)
+            inset = _ink_panel(inset, spot)
             n = max(1, round(dur * fps))
             for f in range(n):  # slow drift across the headroom, direction alternates per shot
                 t = f / max(1, n - 1)
-                x = int((zw - size[0]) * (t if i % 2 == 0 else 1 - t))
-                frame = base.crop((x, (zh - size[1]) // 2, x + size[0], (zh - size[1]) // 2 + size[1])).copy()
-                _caption(ImageDraw.Draw(frame, "RGBA"), shot.narration, size)
+                x = int((zw - pw) * (t if i % 2 == 0 else 1 - t))
+                frame = Image.new("RGB", size, PAPER)
+                frame.paste(ink.crop((x, (zh - ph) // 2, x + pw, (zh - ph) // 2 + ph)), (panel_x, panel_y))
+                draw = ImageDraw.Draw(frame)
+                draw.rectangle([panel_x - bw, panel_y - bw, panel_x + pw + bw, panel_y + ph + bw],
+                               outline=INK, width=bw)
+                draw.rectangle([panel_x + bw, panel_y + bw, panel_x + pw - bw, panel_y + ph - bw],
+                               outline=spot, width=max(2, bw // 2))
+                _particles(draw, preset["particles"], spot,
+                           (panel_x, panel_y, panel_x + pw, panel_y + ph), f, i + 1)
+                if t > 0.45:  # pip inset reveal (foley whoosh synced in synth_foley)
+                    ix, iy = panel_x + pw - inset.width - int(Wd * 0.03), panel_y + int(ph * 0.58)
+                    frame.paste(inset, (ix, iy))
+                    d2 = ImageDraw.Draw(frame)
+                    d2.rectangle([ix - bw // 2, iy - bw // 2, ix + inset.width, iy + inset.height],
+                                 outline=INK, width=max(2, bw // 2))
+                _narration_box(draw, shot.narration, narr_rect)
+                if i == 0 and elapsed + f / fps < 1.8 and hook_text:  # frame-1 flash, 0.0-1.8s
+                    _hook_card(draw, hook_text, hook_rect, spot)
                 proc.stdin.write(frame.tobytes())
+            elapsed += dur
     finally:
         proc.stdin.close()
     err = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
@@ -647,7 +883,10 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
     frames = image_fn(plan, cfg, frames_dir)
     clips = (tts_fn or (lambda texts, voice: narrate(texts, voice)))(
         [s.narration for s in plan.shots], cfg.voice)
-    track, durations = build_track(clips)
+    preset = genre_preset(plan.genre, plan.title)
+    track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked bed + foley
+    log.info("mix: genre=%s spot=%s particles=%s mood=%s (-25dB under speech + foley)",
+             preset["genre"], preset["spot"], preset["particles"], preset["mood"])
     render_video(plan, frames, track, durations, out)
     log.info("rendered %s (%.1fs)", out, sum(durations))
     if render_only:

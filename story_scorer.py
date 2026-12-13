@@ -211,10 +211,12 @@ def score_script(plan, hook_card: str | None = None) -> dict:
     if isinstance(plan, dict):
         title = str(plan.get("title") or "")
         beats = [str(s.get("narration") or s.get("speech") or "") for s in plan.get("shots") or []]
+        card = hook_card or str(plan.get("hook_card") or "") or None
     else:
         title = str(getattr(plan, "title", "") or "")
         beats = [str(getattr(s, "narration", "") or getattr(s, "speech", "")) for s in getattr(plan, "shots", [])]
-    return score_plan(title, beats, hook_card)
+        card = hook_card or str(getattr(plan, "hook_card", "") or "") or None
+    return score_plan(title, beats, card)
 
 
 def _bar(score: int, width: int = 20) -> str:
