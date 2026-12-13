@@ -213,6 +213,23 @@ class TestQuotaLog(unittest.TestCase):
         factory._log_quotas(factory.Config())  # no credentials: silent no-op
 
 
+class TestDigestInjection(unittest.TestCase):
+    def test_plan_story_injects_digest_once(self):
+        captured = {}
+        def fake_ag(cfg, prompt, temp):
+            captured["prompt"] = prompt
+            return _plan("T", STRONG_BEATS)
+        with mock.patch.object(factory, "_plan_antigravity", fake_ag):
+            factory.plan_story(factory.Config())
+        self.assertIn("STYLE DIGEST", captured["prompt"])
+        self.assertIn("#F4F0E6", captured["prompt"])
+        self.assertIn("intro_montage", captured["prompt"])
+        # repair-shaped prompt already carrying the block must not double-inject
+        with mock.patch.object(factory, "_plan_antigravity", fake_ag):
+            factory.plan_story(factory.Config(), prompt=captured["prompt"])
+        self.assertEqual(captured["prompt"].count("STYLE DIGEST"), 1)
+
+
 class TestUploadAndState(unittest.TestCase):
     def test_upload_video_happy_path_and_privacy(self):
         seen = {}

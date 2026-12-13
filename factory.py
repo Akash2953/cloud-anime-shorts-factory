@@ -392,11 +392,34 @@ def _plan_agnes(cfg: Config, prompt: str, temperature: float) -> Plan:
     return parse_plan(content)
 
 
+_digest_cache: str | None = None
+
+
+def _digest_style_block() -> str:
+    """Manga digest §§2-4 (materials/layouts/type), cached; '' if the file is missing."""
+    global _digest_cache
+    if _digest_cache is not None:
+        return _digest_cache
+    try:
+        text = (Path(__file__).parent / "MANGA_DIGEST.md").read_text(encoding="utf-8")
+        start = text.index("## 2. Materials")
+        end = text.index("## 5. Motion")
+        _digest_cache = text[start:end].strip()
+    except (OSError, ValueError) as e:
+        log.warning("MANGA_DIGEST.md unavailable (%s); planning without style injection", e)
+        _digest_cache = ""
+    return _digest_cache
+
+
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
     """TEXT provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins.
     (Reverted from OpenRouter-first live evidence: AG text is seconds-fast and scores
     STRONG; OR free models took ~3min/plan and converged to uniform lengths.)"""
     prompt = prompt or PROMPT.format(n=cfg.shots)
+    block = _digest_style_block()
+    if block and block not in prompt:  # candidates + repairs all pass through here
+        prompt += ("\n\nSTYLE DIGEST (MANGA_DIGEST.md §§2-4 — follow for image_prompt "
+                   "wording, layout names, hook/SFX text):\n" + block)
     errors = []
     for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
                      ("agnes", _plan_agnes)):
