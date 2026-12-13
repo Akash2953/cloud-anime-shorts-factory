@@ -21,7 +21,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: models/kokoro
-          key: kokoro-${{ runner.os }}
+          key: kokoro-${{ runner.os }}-${{ vars.KOKORO_VOICE || 'af_heart' }}
       - run: python -m pytest -q
       - name: Run pipeline
         env:
@@ -34,6 +34,12 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_IMAGE_MODEL: ${{ vars.OPENROUTER_IMAGE_MODEL || 'google/gemini-3.1-flash-image-preview' }}
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
+          AGNES_TEXT_MODEL: ${{ vars.AGNES_TEXT_MODEL || 'agnes-2.5-flash' }}
+          AGNES_IMAGE_MODEL: ${{ vars.AGNES_IMAGE_MODEL || 'agnes-image-2.5-flash' }}
+          OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
+          SHOTS_PER_SHORT: ${{ vars.SHOTS_PER_SHORT || '10' }}
+          PLAN_CANDIDATES: ${{ vars.PLAN_CANDIDATES || '3' }}
+          KOKORO_VOICE: ${{ vars.KOKORO_VOICE || 'af_heart' }}
           KOKORO_VOICE: ${{ vars.KOKORO_VOICE || 'af_heart' }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}

@@ -10,12 +10,14 @@ see README "Deleted on purpose".
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import json
 import logging
 import os
 import random
 import subprocess
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -78,6 +80,16 @@ class Config:
 def load_config() -> Config:
     load_dotenv()
     g = lambda k, d="": os.environ.get(k, d).strip()  # noqa: E731
+    def _int_env(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(g(key) or default)))
+        except ValueError:
+            log.warning("ignoring invalid %s=%r, using %d", key, g(key), default)
+            return default
+    privacy = g("PUBLISH_PRIVACY", "public").lower()
+    if privacy not in ("public", "private", "unlisted"):
+        log.warning("invalid PUBLISH_PRIVACY=%r; failing safe to private", privacy)
+        privacy = "private"
     models = tuple(m.strip() for m in g("OPENROUTER_MODELS").split(",") if m.strip())
     return Config(
         openrouter_key=g("OPENROUTER_API_KEY"),
@@ -96,9 +108,9 @@ def load_config() -> Config:
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
         voice=g("KOKORO_VOICE", "af_heart") or "af_heart",
-        shots=max(3, int(g("SHOTS_PER_SHORT") or 10)),
-        plan_candidates=max(1, int(g("PLAN_CANDIDATES") or 3)),
-        privacy=g("PUBLISH_PRIVACY", "public").lower(),
+        shots=_int_env("SHOTS_PER_SHORT", 10, 3, 20),
+        plan_candidates=_int_env("PLAN_CANDIDATES", 3, 1, 5),
+        privacy=privacy,
         yt_client_id=g("YOUTUBE_CLIENT_ID"), yt_client_secret=g("YOUTUBE_CLIENT_SECRET"),
         yt_refresh_token=g("YOUTUBE_REFRESH_TOKEN"),
     )
@@ -163,17 +175,23 @@ def parse_plan(text: str) -> Plan:
     """JSON reply -> Plan. Raises ValueError on anything unusable; caller aborts the run."""
     text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
     data = json.loads(text)
-    shots = [Shot(str(s.get("narration", "")).strip(), str(s.get("image_prompt", "")).strip(),
-                  bool(s.get("character")))
-             for s in data.get("shots") or [] if isinstance(s, dict)]
-    shots = [s for s in shots if s.narration and s.image_prompt]
+    raw_shots = [s for s in data.get("shots") or [] if isinstance(s, dict)]
+    shots = [Shot(str(s.get("narration", "")).strip()[:220], str(s.get("image_prompt", "")).strip()[:500],
+                  s.get("character") is True)  # strict: JSON string "false" must not become a character shot
+             for s in raw_shots]
+    usable = [s for s in shots if s.narration and s.image_prompt and len(s.narration.split()) <= 20]
+    if len(usable) != len(raw_shots):
+        log.warning("parse_plan dropped %d/%d unusable shot(s)", len(raw_shots) - len(usable), len(raw_shots))
+    shots = usable[:20]
     if len(shots) < 3:
         raise ValueError(f"plan has only {len(shots)} usable shot(s), need >= 3")
-    title = str(data.get("title", "")).strip()[:100] or "Untitled"
+    title = str(data.get("title", "")).strip()[:100]
+    if not title:
+        raise ValueError("plan has no title")
     genre = str(data.get("genre", "")).strip()
     if not any(k.lower() == genre.lower() for k in GENRE_PRESETS):
         genre = infer_genre(title + " " + " ".join(s.narration for s in shots))
-    card_words = str(data.get("hook_card", "")).upper().split()
+    card_words = [w for w in str(data.get("hook_card", "")).upper().split() if len(w) <= 24]
     hook_card = " ".join(card_words[:5]) if len(card_words) >= 3 else _derive_hook_card(shots)
     return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card)
 
@@ -198,7 +216,8 @@ _token_cache: dict = {}
 
 
 def _ag_token(cfg: Config) -> str:
-    if _token_cache.get("refresh") == cfg.ag_refresh_token and _token_cache.get("token"):
+    if (_token_cache.get("refresh") == cfg.ag_refresh_token and _token_cache.get("token")
+            and float(_token_cache.get("expires_at", 0)) > time.monotonic() + 60):
         return _token_cache["token"]
     if not cfg.ag_refresh_token or not cfg.ag_client_id:
         raise RuntimeError("ANTIGRAVITY_REFRESH_TOKEN / ANTIGRAVITY_OAUTH_CLIENT_ID not set")
@@ -207,10 +226,16 @@ def _ag_token(cfg: Config) -> str:
     if cfg.ag_client_secret:
         data["client_secret"] = cfg.ag_client_secret
     r = requests.post("https://oauth2.googleapis.com/token", data=data, timeout=30)
-    token = (r.json() or {}).get("access_token") if r.status_code == 200 else None
+    body = (r.json() or {}) if r.status_code == 200 else {}
+    token = body.get("access_token") if isinstance(body, dict) else None
     if not token:
         raise RuntimeError(f"Antigravity token refresh -> {r.status_code}: {r.text[:300]}")
-    _token_cache.update(refresh=cfg.ag_refresh_token, token=token)
+    try:
+        expires_in = max(60, int(body.get("expires_in", 3600)))
+    except (TypeError, ValueError):
+        expires_in = 3600
+    _token_cache.update(refresh=cfg.ag_refresh_token, token=token,
+                        expires_at=time.monotonic() + expires_in)
     return token
 
 
@@ -218,14 +243,20 @@ def _ag_stream(cfg: Config, model: str, request: dict, request_type: str, timeou
     """One streamGenerateContent call; returns merged candidates body. Raises on non-200."""
     if not cfg.ag_project_id:
         raise RuntimeError("ANTIGRAVITY_PROJECT_ID not set")
-    r = requests.post(_AG_URL, stream=True, timeout=timeout, headers={
-        "Authorization": f"Bearer {_ag_token(cfg)}", "Content-Type": "application/json",
-        "Accept": "text/event-stream", "User-Agent": _AG_UA}, json={
-        "project": cfg.ag_project_id, "requestId": str(uuid.uuid4()), "request": request,
-        "model": model, "userAgent": "antigravity", "requestType": request_type})
+    r = None
+    for attempt in range(2):  # one retry after a forced token refresh on 401 (expired token)
+        r = requests.post(_AG_URL, stream=True, timeout=timeout, headers={
+            "Authorization": f"Bearer {_ag_token(cfg)}", "Content-Type": "application/json",
+            "Accept": "text/event-stream", "User-Agent": _AG_UA}, json={
+            "project": cfg.ag_project_id, "requestId": str(uuid.uuid4()), "request": request,
+            "model": model, "userAgent": "antigravity", "requestType": request_type})
+        if r.status_code != 401 or attempt == 1:
+            break
+        _token_cache.clear()
     if r.status_code != 200:
         raise RuntimeError(f"Antigravity {model} -> {r.status_code}: {r.text[:300]}")
     parts: list[dict] = []
+    malformed = 0
     for raw in r.iter_lines():
         line = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw or "").strip()
         if not line.startswith("data:") or line[5:].strip() in ("", "[DONE]"):
@@ -233,10 +264,15 @@ def _ag_stream(cfg: Config, model: str, request: dict, request_type: str, timeou
         try:
             body = json.loads(line[5:])
         except ValueError:
+            malformed += 1
             continue
         body = body.get("response", body) if isinstance(body, dict) else {}
         for cand in body.get("candidates") or []:
             parts += [p for p in (cand.get("content") or {}).get("parts") or [] if isinstance(p, dict)]
+    if malformed:
+        log.warning("Antigravity stream: %d malformed SSE line(s) dropped", malformed)
+    if not parts:
+        raise RuntimeError(f"Antigravity {model} stream contained no usable parts")
     return {"candidates": [{"content": {"parts": parts}}]}
 
 
@@ -273,8 +309,14 @@ def _plan_openrouter(cfg: Config, prompt: str, temperature: float) -> Plan:
             last = f"{r.status_code}: {r.text[:200]}"
             log.warning("OpenRouter %s -> %s", model, last)
             continue
-        content = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-        if len(content.split()) < 40:  # reasoning model spent the reply thinking
+        try:
+            content = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        except (ValueError, TypeError, AttributeError):
+            last = f"{model} returned a non-JSON body"
+            continue
+        if isinstance(content, list):  # OpenAI-style parts list
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        if not isinstance(content, str) or len(content.split()) < 40:  # reasoning model spent the reply thinking
             last = f"{model} answered only {len(content.split())} words"
             continue
         try:
@@ -327,14 +369,28 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
     """
     gen_fn = gen_fn or (lambda prompt, temp: plan_story(cfg, prompt, temp))
     best_plan, best_score = None, None
+    def _rank(s: dict) -> tuple:
+        # A gate-passing 74 beats a gate-failing 82: rank by (passes_gate, overall).
+        passes = s["overall"] >= 70 and min(d["score"] for d in s["dimensions"].values()) >= 55
+        return (passes, s["overall"])
     def consider(plan: Plan) -> dict:
         nonlocal best_plan, best_score
         s = score_script(plan)
-        if best_score is None or s["overall"] > best_score["overall"]:
+        if best_score is None or _rank(s) > _rank(best_score):
             best_plan, best_score = plan, s
         return s
+    def generate(prompt, temp):
+        try:
+            return gen_fn(prompt, temp)
+        except Exception as e:  # noqa: BLE001 — one dead candidate must not kill a usable incumbent
+            if best_plan is None:
+                raise
+            log.warning("candidate generation failed (%s); keeping incumbent %r", e, best_plan.title)
+            return None
     for i in range(max(1, cfg.plan_candidates)):
-        consider(gen_fn(None, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)]))
+        plan = generate(None, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
+        if plan is not None:
+            consider(plan)
     log.info("best-of-%d: %s %.1f (%s)", cfg.plan_candidates, best_plan.title,
              best_score["overall"], best_score["verdict"])
     repairs = 0
@@ -348,7 +404,9 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
               f"WEAKEST: {weak} ({wd['score']}/100) — {wd['detail']}. Fix: {wd['fix_hint']}. "
               "Rewrite the whole script applying this fix; keep the JSON shape exactly.")
         repairs += 1
-        s = consider(gen_fn(repair_prompt, _CANDIDATE_TEMPS[(cfg.plan_candidates + repairs) % len(_CANDIDATE_TEMPS)]))
+        plan = generate(repair_prompt, _CANDIDATE_TEMPS[(cfg.plan_candidates + repairs) % len(_CANDIDATE_TEMPS)])
+        if plan is not None:
+            consider(plan)
         log.info("repair %d: %s %.1f (%s), weakest %s", repairs, best_plan.title,
                  best_score["overall"], best_score["verdict"], best_score["weakest"])
     return best_plan, best_score
@@ -406,7 +464,7 @@ def _or_image(cfg: Config, prompt: str) -> bytes:
     if first.get("b64_json"):
         return base64.b64decode(first["b64_json"])
     if first.get("url"):
-        return requests.get(first["url"], timeout=120).content
+        return _fetch_image_url(first["url"])
     raise RuntimeError("OpenRouter image returned no image")
 
 
@@ -416,7 +474,7 @@ def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     payload: dict = {"model": cfg.agnes_image_model, "prompt": prompt, "size": "2K", "ratio": "9:16",
                      "return_base64": True, "extra_body": {"response_format": "b64_json"}}
     if reference:
-        payload["extra_body"]["image"] = [f"data:image/png;base64,{base64.b64encode(reference).decode()}"]
+        payload["extra_body"]["image"] = [f"data:{_mime(reference)};base64,{base64.b64encode(reference).decode()}"]
     r = requests.post("https://apihub.agnes-ai.com/v1/images/generations", timeout=300,
                       headers={"Authorization": f"Bearer {cfg.agnes_key}",
                                "Content-Type": "application/json"}, json=payload)
@@ -426,18 +484,51 @@ def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     if first.get("b64_json"):
         return base64.b64decode(first["b64_json"])
     if first.get("url"):
-        return requests.get(first["url"], timeout=120).content
+        return _fetch_image_url(first["url"])
     raise RuntimeError("Agnes image returned no image")
 
 
+def _fetch_image_url(url: str) -> bytes:
+    """Provider-returned URL -> bytes, or raise (bad bodies must fall through the chain)."""
+    if not str(url).startswith("https://"):
+        raise RuntimeError(f"image URL is not https: {str(url)[:80]}")
+    r = requests.get(url, timeout=120)
+    if r.status_code != 200:
+        raise RuntimeError(f"image URL -> {r.status_code}")
+    if len(r.content) > 20_000_000:
+        raise RuntimeError(f"image URL too large: {len(r.content)} bytes")
+    return r.content
+
+
+def _valid_image(data: bytes) -> bool:
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            im.verify()
+        return data[:8] == b"\x89PNG\r\n\x1a\n" or data[:3] == b"\xff\xd8\xff" or data[:4] == b"RIFF"
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _shot_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    """Antigravity -> OpenRouter -> Agnes for one shot; first success wins."""
+    """Antigravity -> OpenRouter -> Agnes for one shot; first *valid image* wins.
+
+    With a character reference, Agnes (edit-capable) precedes OpenRouter
+    (fresh-only, would silently drop identity)."""
+    stages = [("antigravity", lambda: _ag_image(cfg, prompt, reference)),
+              ("agnes", lambda: _agnes_image(cfg, prompt, reference)),
+              ("openrouter", lambda: _or_image(cfg, prompt))] if reference else \
+             [("antigravity", lambda: _ag_image(cfg, prompt, reference)),
+              ("openrouter", lambda: _or_image(cfg, prompt)),
+              ("agnes", lambda: _agnes_image(cfg, prompt, reference))]
     errors = []
-    for name, fn in (("antigravity", lambda: _ag_image(cfg, prompt, reference)),
-                     ("openrouter", lambda: _or_image(cfg, prompt)),
-                     ("agnes", lambda: _agnes_image(cfg, prompt, reference))):
+    for name, fn in stages:
         try:
-            return fn()
+            data = fn()
+            if not _valid_image(data):
+                raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
+            if reference and name == "openrouter":
+                log.warning("DEGRADED: character reference dropped (openrouter fresh render)")
+            return data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
             errors.append(f"{name}: {e}")
             log.warning("image via %s failed (%s); trying next provider", name, e)
@@ -486,30 +577,51 @@ _VOICE_URL = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve
 
 def _download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    last_exc: Exception | None = None
     for attempt in range(1, 5):
+        tmp = dest.with_suffix(dest.suffix + ".part")
         try:
-            with urllib.request.urlopen(url, timeout=120) as r, open(dest.with_suffix(".part"), "wb") as f:
-                while chunk := r.read(1 << 20):
-                    f.write(chunk)
-            dest.with_suffix(".part").replace(dest)
+            got = 0
+            with urllib.request.urlopen(url, timeout=120) as r:
+                expected = r.headers.get("Content-Length")
+                with open(tmp, "wb") as f:
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk); got += len(chunk)
+            if expected and got != int(expected):
+                raise OSError(f"truncated download: got {got} of {expected} bytes")
+            tmp.replace(dest)
             return
         except Exception as e:  # noqa: BLE001
+            last_exc = e
             log.warning("download %s attempt %d: %s", dest.name, attempt, e)
             time.sleep(2 * attempt)
-    raise RuntimeError(f"could not download {url}")
+    raise RuntimeError(f"could not download {url}") from last_exc
 
 
 def _ensure_kokoro(voice: str) -> tuple[Path, Path]:
     model, voices = MODEL_DIR / "kokoro-v1.0.onnx", MODEL_DIR / "voices-v1.0.bin"
     if not model.exists():
         _download(_KOKORO_URL, model)
-    if not voices.exists():
+    bundled: set[str] = set()
+    if voices.exists():
+        try:
+            with np.load(voices) as z:
+                bundled = set(z.files)
+        except Exception as e:  # noqa: BLE001 — corrupt bundle: rebuild below
+            log.warning("voices bundle unreadable (%s); rebuilding", e)
+            voices.unlink(missing_ok=True)
+    if voice not in bundled:  # pack (or extend) atomically; a cached bundle may hold another voice
         single = MODEL_DIR / f"{voice}.bin"
         if not single.exists():
             _download(_VOICE_URL.format(name=voice), single)
-        packed = np.fromfile(single, dtype=np.float32).reshape(510, 1, 256)
-        with open(voices, "wb") as fh:  # file object: np.savez must not append .npz
-            np.savez(fh, **{voice: packed})
+        packed = {voice: np.fromfile(single, dtype=np.float32).reshape(510, 1, 256)}
+        if bundled:  # keep previously packed voices
+            with np.load(voices) as z:
+                packed.update({k: z[k] for k in z.files})
+        tmp = voices.with_suffix(".bin.tmp")
+        with open(tmp, "wb") as fh:  # file object: np.savez must not append .npz
+            np.savez(fh, **packed)
+        tmp.replace(voices)
     return model, voices
 
 
@@ -631,9 +743,19 @@ def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[floa
     voice, durations = build_track(clips)
     n = int(sum(durations) * SAMPLE_RATE)
     voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
+    if not float(np.abs(voice).max(initial=0)):
+        raise RuntimeError("build_mix: voice track is silent — refusing to ship foley/bed only")
     bed = synth_bed(mood, n / SAMPLE_RATE)
+    bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)  # synth_bed(s) can be 1 sample short
     foley = synth_foley(durations, _climax_index(clips))
-    mixed = voice + bed * _duck_gain(voice, bed) + foley * 0.6
+    foley = np.pad(foley, (0, max(0, n - len(foley))))[:n].astype(np.float64)
+    gain = _duck_gain(voice, bed)
+    if gain <= 0:
+        raise RuntimeError("build_mix: ducking gain is zero (silent voice or bed)")
+    mixed = voice + bed * gain + foley * 0.6
+    _rms = lambda x: float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0  # noqa: E731
+    measured_db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
+    log.info("mix measured: bed %.1fdB under speech (target -25dB)", measured_db)
     peak = float(np.abs(mixed).max()) if mixed.size else 0.0
     if peak > 0:
         mixed *= 0.89 / peak
@@ -641,11 +763,18 @@ def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[floa
 
 
 # ---------------------------------------------------------------- render (Pillow -> ffmpeg)
+_font_warned = False
+
+
 def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    global _font_warned
     for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
               "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
         if Path(p).exists():
             return ImageFont.truetype(p, size)
+    if not _font_warned:
+        _font_warned = True
+        log.warning("DejaVu font not found; falling back to PIL bitmap font (captions may clip)")
     return ImageFont.load_default()
 
 
@@ -717,9 +846,14 @@ def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, f
 def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
     """White manga narration box, ink border, black text — always above the safe-zone floor."""
     x0, y0, x1, y1 = rect
-    font = _font(max(24, (x1 - x0) // 22))
+    size_pt = max(24, (x1 - x0) // 22)
+    font = _font(size_pt)
     lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
     lh = (font.size + 10) if hasattr(font, "size") else 36
+    while len(lines) * lh > (y1 - y0) * 0.92 and size_pt > 14:  # shrink-to-fit: never spill below safe_bottom
+        size_pt -= 4; font = _font(size_pt)
+        lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
+        lh = (font.size + 10) if hasattr(font, "size") else 36
     draw.rectangle(rect, fill=(255, 255, 255), outline=INK, width=max(3, (x1 - x0) // 180))
     y = y0 + max(6, ((y1 - y0) - lh * len(lines)) // 2)
     for line in lines:
@@ -745,8 +879,9 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     """Manga Panels renderer (only renderer): ink panels on warm paper, Ken Burns
     drift inside each panel, pip inset reveal, safe-zone narration box, frame-1
     flash hook card (0-1.8s). Raw frames piped to ffmpeg, audio muxed in pass 2."""
-    if len(frames) != len(plan.shots):
-        raise RuntimeError(f"{len(frames)} images for {len(plan.shots)} shots — refusing to render blank panels")
+    if not (len(frames) == len(plan.shots) == len(durations)):
+        raise RuntimeError(f"frames/shots/durations mismatch ({len(frames)}/{len(plan.shots)}/{len(durations)})"
+                           " — refusing to render a truncated video")
     import soundfile as sf
     wav = out.with_suffix(".wav")
     wav.parent.mkdir(parents=True, exist_ok=True)
@@ -760,7 +895,8 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     safe_top, safe_bottom = int(Hd * 230 / 1920), int(Hd * 1440 / 1920)
     right_clear = int(Wd * 230 / 1080)
     panel_x, panel_y = int(Wd * 0.055), safe_top
-    pw, ph = int(Wd * 0.89), int(Hd * 0.53)
+    panel_right = Wd - right_clear - int(Wd * 0.02)  # keep panel/inset/caption clear of the right action rail too
+    pw, ph = panel_right - panel_x, int(Hd * 0.53)
     zw, zh = int(pw * 1.08), int(ph * 1.08)
     hook_rect = (panel_x, panel_y + int(Hd * 0.012), Wd - right_clear, panel_y + int(Hd * 0.09))
     narr_rect = (panel_x, int(Hd * 0.675), panel_x + pw, min(safe_bottom, int(Hd * 0.75)))
@@ -772,7 +908,8 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    err_file = tempfile.TemporaryFile()  # stderr to file: no pipe deadlock, tail survives exceptions
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_file)
     elapsed = 0.0
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
@@ -803,9 +940,23 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     _hook_card(draw, hook_text, hook_rect, spot)
                 proc.stdin.write(frame.tobytes())
             elapsed += dur
+    except Exception as e:
+        try:
+            proc.terminate(); proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            proc.kill()
+        err_file.seek(0)
+        tail = err_file.read().decode(errors="replace")[-500:]
+        err_file.close()
+        raise RuntimeError(f"ffmpeg video encode failed: {tail}") from e
     finally:
-        proc.stdin.close()
-    err = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
+        try:
+            proc.stdin.close()
+        except (BrokenPipeError, ValueError):
+            pass
+    err_file.seek(0)
+    err = err_file.read().decode(errors="replace")
+    err_file.close()
     if proc.wait() != 0:
         raise RuntimeError(f"ffmpeg video encode failed: {err[-500:]}")
     mux = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-i", str(wav),
@@ -846,17 +997,32 @@ def upload_video(cfg: Config, mp4: Path, title: str, description: str) -> str:
 
 # ---------------------------------------------------------------- state (same-day guard only)
 def load_state(path: Path = Path("state.json")) -> dict:
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"published": []}
+    if not path.exists():
+        return {"published": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {"published": []}
+    except (ValueError, OSError) as e:
+        quarantine = path.with_name(f"{path.name}.corrupt-{date.today().isoformat()}")
+        try:
+            path.replace(quarantine)
+        except OSError:
+            pass
+        log.error("state.json corrupt (%s); quarantined to %s, starting empty — "
+                  "check for a duplicate upload today", e, quarantine)
+        return {"published": []}
 
 
 def already_today(state: dict, today: str | None = None) -> bool:
     return any(p.get("date") == (today or date.today().isoformat()) for p in state.get("published", []))
 
 
-def record(state: dict, path: Path, title: str, video_id: str) -> None:
+def record(state: dict, path: Path, title: str, video_id: str, today: str | None = None) -> None:
     state.setdefault("published", []).append(
-        {"date": date.today().isoformat(), "title": title, "video_id": video_id})
-    path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        {"date": today or date.today().isoformat(), "title": title, "video_id": video_id})
+    tmp = path.with_suffix(".json.tmp")  # atomic: a crash mid-write must not truncate state.json
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- pipeline
@@ -865,15 +1031,17 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
         out: Path = Path("output_short.mp4"), frames_dir: Path = Path("build/frames"),
         state_path: Path = Path("state.json")) -> Path:
     cfg = cfg or load_config()
+    today = date.today().isoformat()  # captured once: guard and record must agree across midnight
     state = load_state(state_path)
-    if not render_only and not plan_only and already_today(state):
+    if not render_only and not plan_only and already_today(state, today):
         log.info("already published today — stopping (duplicate triggers cost nothing)")
         return out
+    try:  # dispatch on arity ONCE: never catch TypeError around the call itself
+        _arity = len(inspect.signature(plan_fn).parameters)
+    except (TypeError, ValueError):
+        _arity = 3
     def _gen(prompt, temperature):
-        try:
-            return plan_fn(cfg, prompt, temperature)
-        except TypeError:  # legacy one-arg plan_fn (tests/fakes)
-            return plan_fn(cfg)
+        return plan_fn(cfg, prompt, temperature) if _arity >= 2 else plan_fn(cfg)
     plan, score = improve_plan(cfg, gen_fn=_gen)
     beats = [s.narration for s in plan.shots]
     if plan_only:  # scorecard preview: no gate, no images/TTS/upload
@@ -885,7 +1053,7 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
         [s.narration for s in plan.shots], cfg.voice)
     preset = genre_preset(plan.genre, plan.title)
     track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked bed + foley
-    log.info("mix: genre=%s spot=%s particles=%s mood=%s (-25dB under speech + foley)",
+    log.info("mix: genre=%s spot=%s particles=%s mood=%s (+ foley)",
              preset["genre"], preset["spot"], preset["particles"], preset["mood"])
     render_video(plan, frames, track, durations, out)
     log.info("rendered %s (%.1fs)", out, sum(durations))
@@ -893,6 +1061,11 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
         return out
     desc = "\n\n".join(s.narration for s in plan.shots)
     vid = upload_video(cfg, out, plan.title, desc)
-    record(state, state_path, plan.title, vid)
+    try:
+        record(state, state_path, plan.title, vid, today=today)
+    except Exception as e:  # noqa: BLE001 — uploaded but unrecorded: scream the id, then fail loud
+        log.error("CRITICAL uploaded-but-unrecorded video %s (title %r): state write failed: %s",
+                  vid, plan.title, e)
+        raise
     log.info("uploaded https://youtu.be/%s", vid)
     return out

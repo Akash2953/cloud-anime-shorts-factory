@@ -1,0 +1,327 @@
+"""Plumbing tests: gate boundaries, provider chains, upload/state, config, beds, ink.
+Offline only (fakes/stubs at module seams). Run from repo root: python -m pytest tests/ -q"""
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import factory
+from story_scorer import score_script
+
+WEAK_BEATS = [
+    "Today, in this video, we will explore the impossible truth about the mysterious ledger that nobody could ever explain to anyone at all.",
+    "She walked slowly into the dark room and felt a presence watching her from somewhere that she could not quite identify at the time.",
+    "He told her that a presence was there and that unspeakable things happened whenever the ledger opened itself during the night hours.",
+]
+STRONG_BEATS = [
+    "Mina sold her voice for 12 letters.",
+    "At 3am the brass box on Harrow Lane clicked shut by itself.",
+    "It held 12 only.",
+    "Every letter bore her name in dark blue ink that morning before sunrise.",
+    "None at all.",
+    "Tomorrow she woke with no voice left at all that cold morning.",
+    "Not one word.",
+    "Mina knocked 9 times on Harrow Lane's heavy brass door.",
+    "The 9th knock opened it.",
+    "Inside, 12 letters waited beside a knotted red ribbon.",
+    "She burned the ribbon, kept the letters, and finally spoke her name.",
+    "Now Mina writes, and her voice lives in every letter she saved.",
+]
+
+
+def _plan(title, beats):
+    return factory.Plan(title, "a girl in a red coat",
+                        [factory.Shot(b, f"scene {i}", False) for i, b in enumerate(beats)])
+
+
+def _score(overall, worst):
+    dims = {"HOOK": worst, "PACING": 90, "BURSTINESS": 90, "SPECIFICITY": 90, "PACKAGING": 90}
+    return {"overall": overall, "verdict": "STRONG", "weakest": "HOOK",
+            "dimensions": {k: {"score": v, "detail": "d", "fix_hint": "f"} for k, v in dims.items()}}
+
+
+def _png_bytes(color=(200, 40, 40)):
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class TestGateBoundaries(unittest.TestCase):
+    def test_boundaries(self):
+        plan = _plan("T", STRONG_BEATS)
+        factory.enforce_gate(plan, _score(70.0, 55))            # exactly at both thresholds: pass
+        with self.assertRaises(RuntimeError):
+            factory.enforce_gate(plan, _score(69.9, 90))        # overall just under
+        with self.assertRaises(RuntimeError):
+            factory.enforce_gate(plan, _score(95.0, 54))        # one dead dimension
+
+    def test_gate_runs_before_any_generation_spend(self):
+        calls = []
+        def fake_plan(cfg):
+            return _plan("The Glass Ledger", WEAK_BEATS)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                factory.run(render_only=True, cfg=factory.Config(plan_candidates=1),
+                            plan_fn=fake_plan,
+                            image_fn=lambda *a: calls.append("image"),
+                            tts_fn=lambda *a: calls.append("tts"),
+                            state_path=Path(d) / "state.json", out=Path(d) / "o.mp4",
+                            frames_dir=Path(d) / "f")
+        self.assertEqual(calls, [])
+
+
+class TestImprovePlan(unittest.TestCase):
+    def test_repair_exhaustion_call_count_and_best_retained(self):
+        made, calls = [], []
+        def gen(prompt, temp):
+            calls.append(prompt)
+            p = _plan("The Glass Ledger", WEAK_BEATS)
+            made.append(p)
+            return p
+        plan, score = factory.improve_plan(factory.Config(plan_candidates=2), gen_fn=gen)
+        self.assertEqual(len(calls), 2 + factory.REPAIR_ROUNDS)
+        self.assertIs(plan, made[0])
+
+    def test_failed_candidate_after_success_keeps_incumbent(self):
+        state = {"n": 0}
+        def gen(prompt, temp):
+            state["n"] += 1
+            if state["n"] > 1:
+                raise RuntimeError("provider dead")
+            return _plan("The Voice She Sold", STRONG_BEATS)
+        plan, score = factory.improve_plan(factory.Config(plan_candidates=3), gen_fn=gen)
+        self.assertEqual(plan.title, "The Voice She Sold")
+
+    def test_gate_passing_candidate_beats_higher_scoring_gate_failing_one(self):
+        # B: overall passes gate but scores lower than a dead-dimension A — B must win.
+        a = _plan("The Glass Ledger", WEAK_BEATS)      # low overall, fails anyway; replaced below via score stub
+        b = _plan("The Voice She Sold", STRONG_BEATS)
+        seq = iter([a, b])
+        # Force A to score high overall but with a dead dimension by stubbing score_script once.
+        real = factory.score_script
+        def fake_score(plan):
+            if plan is a:
+                s = _score(82.0, 45)
+                s["verdict"] = "STRONG"
+                return s
+            return real(plan)
+        with mock.patch.object(factory, "score_script", fake_score):
+            plan, score = factory.improve_plan(factory.Config(plan_candidates=2),
+                                               gen_fn=lambda prompt, temp: next(seq))
+        self.assertIs(plan, b)
+
+
+class TestProviderChains(unittest.TestCase):
+    def test_plan_chain_falls_through_in_order(self):
+        sentinel = _plan("The Voice She Sold", STRONG_BEATS)
+        order = []
+        def boom(name):
+            def fn(cfg, prompt, temp):
+                order.append(name)
+                raise RuntimeError(f"{name} down")
+            return fn
+        def ok(cfg, prompt, temp):
+            order.append("openrouter")
+            return sentinel
+        with mock.patch.object(factory, "_plan_antigravity", boom("antigravity")), \
+             mock.patch.object(factory, "_plan_openrouter", ok), \
+             mock.patch.object(factory, "_plan_agnes", boom("agnes")):
+            self.assertIs(factory.plan_story(factory.Config()), sentinel)
+        self.assertEqual(order, ["antigravity", "openrouter"])
+
+    def test_plan_chain_all_fail_lists_providers(self):
+        def boom(cfg, prompt, temp):
+            raise RuntimeError("down")
+        with mock.patch.object(factory, "_plan_antigravity", boom), \
+             mock.patch.object(factory, "_plan_openrouter", boom), \
+             mock.patch.object(factory, "_plan_agnes", boom):
+            with self.assertRaises(RuntimeError) as ctx:
+                factory.plan_story(factory.Config())
+        for n in ("antigravity", "openrouter", "agnes"):
+            self.assertIn(n, str(ctx.exception))
+
+    def test_openrouter_walks_models_past_429_and_stub(self):
+        valid = json.dumps({"title": "The Voice She Sold", "genre": "Horror",
+                            "hook_card": "IT ATE MY MEMORIES", "character": "Mina, red coat",
+                            "shots": [{"narration": b, "image_prompt": "scene", "character": False}
+                                      for b in STRONG_BEATS]})
+        def resp(status, payload=None, text=""):
+            return SimpleNamespace(status_code=status, text=text,
+                                   json=lambda: (_ for _ in ()).throw(ValueError("no json")) if payload is None else payload)
+        seq = [resp(429, text="busy"),
+               resp(200, {"choices": [{"message": {"content": "only three words"}}]}),
+               resp(200, {"choices": [{"message": {"content": valid}}]})]
+        cfg = factory.Config(openrouter_key="k", openrouter_models=("m1", "m2", "m3"))
+        with mock.patch.object(factory.requests, "post", side_effect=lambda *a, **k: seq.pop(0)):
+            plan = factory._plan_openrouter(cfg, "prompt", 0.9)
+        self.assertEqual(plan.title, "The Voice She Sold")
+        self.assertEqual(seq, [])
+
+    def test_image_chain_validates_and_reference_orders_agnes_before_openrouter(self):
+        png = _png_bytes()
+        called = []
+        with mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
+             mock.patch.object(factory, "_agnes_image", lambda cfg, p, r: called.append("agnes") or png), \
+             mock.patch.object(factory, "_or_image", lambda cfg, p: called.append("or") or _png_bytes((0, 200, 0))):
+            self.assertEqual(factory._shot_image(factory.Config(), "p", b"ref"), png)
+        self.assertEqual(called, ["agnes"])  # reference present: Agnes before OpenRouter
+
+    def test_image_chain_rejects_non_image_bytes(self):
+        png = _png_bytes()
+        with mock.patch.object(factory, "_ag_image", return_value=b"<html>403 page</html>"), \
+             mock.patch.object(factory, "_or_image", return_value=png), \
+             mock.patch.object(factory, "_agnes_image", return_value=b"junk"):
+            self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
+
+
+class TestUploadAndState(unittest.TestCase):
+    def test_upload_video_happy_path_and_privacy(self):
+        seen = {}
+        def fake_post(url, **kw):
+            if "oauth2" in url:
+                return SimpleNamespace(status_code=200, json=lambda: {"access_token": "tok"}, text="")
+            seen["init"] = kw.get("json")
+            return SimpleNamespace(status_code=200, headers={"Location": "https://up.example/s"},
+                                   json=lambda: {}, text="")
+        def fake_put(url, **kw):
+            seen["put"] = True
+            return SimpleNamespace(status_code=200, json=lambda: {"id": "VID1"}, text="")
+        cfg = factory.Config(yt_client_id="i", yt_client_secret="s", yt_refresh_token="r", privacy="private")
+        with tempfile.TemporaryDirectory() as d:
+            mp4 = Path(d) / "v.mp4"; mp4.write_bytes(b"fake-mp4")
+            with mock.patch.object(factory.requests, "post", fake_post), \
+                 mock.patch.object(factory.requests, "put", fake_put):
+                self.assertEqual(factory.upload_video(cfg, mp4, "T" * 200, "desc"), "VID1")
+        self.assertEqual(seen["init"]["status"]["privacyStatus"], "private")
+        self.assertEqual(len(seen["init"]["snippet"]["title"]), 100)
+        self.assertTrue(seen["put"])
+
+    def test_record_atomic_and_corrupt_quarantine(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "state.json"
+            factory.record({"published": []}, p, "T", "V", today="2026-12-13")
+            self.assertEqual(json.loads(p.read_text())["published"][0]["video_id"], "V")
+            self.assertFalse(p.with_suffix(".json.tmp").exists())
+            p.write_text("{corrupt")
+            st = factory.load_state(p)
+            self.assertEqual(st, {"published": []})
+            self.assertTrue(list(Path(d).glob("state.json.corrupt-*")))
+
+    def test_run_guard_skips_planning_when_published_today(self):
+        called = []
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "state.json"
+            factory.record({"published": []}, p, "T", "V", today=factory.date.today().isoformat())
+            factory.run(cfg=factory.Config(), plan_fn=lambda cfg: called.append(1),
+                        state_path=p, out=Path(d) / "o.mp4")
+        self.assertEqual(called, [])
+
+
+class TestConfigAndParse(unittest.TestCase):
+    def test_config_parsing_and_clamps(self):
+        with mock.patch.object(factory, "load_dotenv", lambda *a: None), \
+             mock.patch.dict(os.environ, {"SHOTS_PER_SHORT": "ten", "PLAN_CANDIDATES": "0",
+                                          "PUBLISH_PRIVACY": "bogus"}, clear=True):
+            cfg = factory.load_config()
+        self.assertEqual(cfg.shots, 10)
+        self.assertEqual(cfg.plan_candidates, 1)
+        self.assertEqual(cfg.privacy, "private")
+        with mock.patch.object(factory, "load_dotenv", lambda *a: None), \
+             mock.patch.dict(os.environ, {"SHOTS_PER_SHORT": "100", "OPENROUTER_MODELS": "a, b,,c"}, clear=True):
+            cfg = factory.load_config()
+        self.assertEqual(cfg.shots, 20)
+        self.assertEqual(cfg.openrouter_models, ("a", "b", "c"))
+
+    def test_parse_plan_character_string_false_and_caps(self):
+        payload = {"title": "T", "genre": "Horror", "hook_card": "ONE TWO THREE FOUR FIVE SIX",
+                   "character": "Mina",
+                   "shots": [{"narration": "Mina sold her voice for 12 letters.", "image_prompt": "box", "character": "false"},
+                             {"narration": "It held 12 only.", "image_prompt": "letters"},
+                             {"narration": "None at all.", "image_prompt": "dark"},
+                             {"narration": "missing prompt shot"},
+                             {"narration": " ".join(["word"] * 30), "image_prompt": "too long"}]}
+        plan = factory.parse_plan(json.dumps(payload))
+        self.assertEqual(len(plan.shots), 3)          # invalid + overlong dropped
+        self.assertFalse(plan.shots[0].character)     # "false" string is not a character shot
+        self.assertEqual(plan.hook_card, "ONE TWO THREE FOUR FIVE")
+
+
+class TestBedsAndInk(unittest.TestCase):
+    def test_all_mood_beds_wellformed(self):
+        moods = {p["mood"] for p in factory.GENRE_PRESETS.values()} | {"unknown_mood"}
+        for mood in moods:
+            bed = factory.synth_bed(mood, 2.0)
+            self.assertTrue(abs(len(bed) - 2 * factory.SAMPLE_RATE) <= 2, (mood, len(bed)))
+            self.assertTrue(np.all(np.isfinite(bed)), mood)
+            self.assertGreater(float(np.sqrt(np.mean(bed.astype(np.float64) ** 2))), 0.01, mood)
+            self.assertLessEqual(float(np.abs(bed).max()), 0.51, mood)
+            self.assertLess(abs(float(bed[0])), 0.01, mood)  # fade-in
+
+    def test_build_mix_wiring_reconstructed(self):
+        t = np.arange(factory.SAMPLE_RATE // 2) / factory.SAMPLE_RATE
+        clips = [(0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)] * 2
+        mixed, durs = factory.build_mix(clips, "synth")
+        voice, d2 = factory.build_track(clips)
+        n = int(sum(d2) * factory.SAMPLE_RATE)
+        voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
+        bed = factory.synth_bed("synth", n / factory.SAMPLE_RATE)
+        bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)
+        foley = factory.synth_foley(d2, factory._climax_index(clips))
+        foley = np.pad(foley, (0, max(0, n - len(foley))))[:n].astype(np.float64)
+        expected = voice + bed * factory._duck_gain(voice, bed) + foley * 0.6
+        expected *= 0.89 / float(np.abs(expected).max())
+        np.testing.assert_allclose(mixed, expected.astype(np.float32), atol=1e-6)
+
+    def test_ink_panel_on_saturated_colour(self):
+        img = Image.new("RGB", (64, 64))
+        px = img.load()
+        for y in range(64):
+            for x in range(64):
+                px[x, y] = (250, 10, 10) if x < 32 else (10, 10, 10)  # saturated red | black
+        out = np.asarray(factory._ink_panel(img, (220, 20, 60))).astype(int)
+        bright = out[:, :32]   # red -> luma mid: posterized grey, NOT saturated red
+        self.assertLess(float(bright[:, :, 0].mean() - bright[:, :, 2].mean()), 60)
+        dark = out[:, 32:]     # black -> spot-washed crimson tint
+        self.assertGreater(float(dark[:, :, 0].mean()), float(dark[:, :, 2].mean()) + 20)
+
+
+class TestHookTiming(unittest.TestCase):
+    def test_flash_window_pinned_at_1_8s(self):
+        def exact_count(arr):
+            # card interior only (excludes the panel's own spot inner-border line)
+            h, w = arr.shape[:2]
+            band = arr[int(h * 0.15):int(h * 0.20), int(w * 0.15):int(w * 0.7)]
+            return int(((np.abs(band - (220, 20, 60)) < 30).all(axis=2)).sum())
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            (tmp / "s0.png").write_bytes(_png_bytes())
+            (tmp / "s1.png").write_bytes(_png_bytes((40, 40, 200)))
+            plan = factory.Plan("The Voice She Sold", "Mina", [
+                factory.Shot("Mina sold her voice for 12 letters.", "box", True),
+                factory.Shot("The final letter arrived unsigned and warm.", "envelope", False),
+            ], genre="Horror", hook_card="IT ATE MY MEMORIES")
+            out = tmp / "c.mp4"
+            factory.render_video(plan, [tmp / "s0.png", tmp / "s1.png"],
+                                 np.zeros(factory.SAMPLE_RATE * 4, dtype=np.float32),
+                                 [3.0, 1.0], out, size=(270, 480), fps=8)
+            def grab(at):
+                p = tmp / f"g{at}.png"
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(at), "-i", str(out),
+                                "-frames:v", "1", str(p)], check=True)
+                return np.asarray(Image.open(p).convert("RGB")).astype(int)
+            self.assertGreater(exact_count(grab(1.7)), 100)
+            self.assertLess(exact_count(grab(1.9)), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -71,11 +71,20 @@ class Smoke(unittest.TestCase):
             factory.run(render_only=True, cfg=factory.Config(),
                         plan_fn=_fake_plan, image_fn=_fake_images, tts_fn=_fake_tts,
                         out=out, frames_dir=Path(d) / "frames", state_path=Path(d) / "state.json")
-            # artefact must be a real playable mp4
+            # artefact must be a real playable mp4: video+audio streams, ~expected duration
             self.assertTrue(out.exists() and out.stat().st_size > 10_000)
-            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                    "stream=codec_type,width,height", "-show_entries", "format=duration",
                                     "-of", "json", str(out)], capture_output=True, text=True)
-            self.assertGreater(float(json.loads(probe.stdout)["format"]["duration"]), 1.0)
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            info = json.loads(probe.stdout)
+            kinds = {s["codec_type"] for s in info.get("streams", [])}
+            self.assertIn("video", kinds); self.assertIn("audio", kinds)
+            vid = next(s for s in info["streams"] if s["codec_type"] == "video")
+            self.assertEqual((vid["width"], vid["height"]), (factory.W, factory.H))
+            expected = 12 * 0.8  # 12 fake beats x (0.5s clip + 0.3s pause)
+            self.assertTrue(expected * 0.7 < float(info["format"]["duration"]) < expected * 1.3,
+                            info["format"]["duration"])
 
 
 if __name__ == "__main__":

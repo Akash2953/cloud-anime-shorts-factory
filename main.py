@@ -5,7 +5,7 @@ import logging
 from factory import run
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description="Cloud Anime Shorts Factory (rewrite)")
     ap.add_argument("--render-only", action="store_true", help="render, skip YouTube upload")
     ap.add_argument("--plan-only", action="store_true",
