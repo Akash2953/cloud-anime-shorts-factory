@@ -167,20 +167,17 @@ class TestProviderChains(unittest.TestCase):
         self.assertEqual(plan.title, "The Voice She Sold")
         self.assertEqual(seq, [])
 
-    def test_image_chain_validates_and_reference_orders_agnes_before_openrouter(self):
+    def test_image_chain_is_antigravity_then_agnes_only(self):
         png = _png_bytes()
-        called = []
+        self.assertFalse(hasattr(factory, "_or_image"))  # OpenRouter removed from image chain
         with mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
-             mock.patch.object(factory, "_agnes_image", lambda cfg, p, r: called.append("agnes") or png), \
-             mock.patch.object(factory, "_or_image", lambda cfg, p: called.append("or") or _png_bytes((0, 200, 0))):
+             mock.patch.object(factory, "_agnes_image", lambda cfg, p, r: png):
             self.assertEqual(factory._shot_image(factory.Config(), "p", b"ref"), png)
-        self.assertEqual(called, ["agnes"])  # reference present: Agnes before OpenRouter
 
     def test_image_chain_rejects_non_image_bytes(self):
         png = _png_bytes()
         with mock.patch.object(factory, "_ag_image", return_value=b"<html>403 page</html>"), \
-             mock.patch.object(factory, "_or_image", return_value=png), \
-             mock.patch.object(factory, "_agnes_image", return_value=b"junk"):
+             mock.patch.object(factory, "_agnes_image", return_value=png):
             self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
 
 

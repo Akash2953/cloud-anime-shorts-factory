@@ -1,6 +1,7 @@
 """Cloud Anime Shorts Factory — rewrite.
 
-One story per run: TEXT and IMAGES both via Antigravity -> OpenRouter -> Agnes
+One story per run: TEXT via Antigravity -> OpenRouter -> Agnes, IMAGES via Antigravity -> Agnes
+(OpenRouter has no free image models)
 (first working stage wins per shot/plan; per-model quota buckets mean cheap
 Antigravity text calls do not consume the image bucket).
 Kokoro reads, Pillow+ffmpeg render a 1080x1920 Short, YouTube uploads it.
@@ -71,7 +72,6 @@ class Config:
     ag_image_model: str = "gemini-3.1-flash-image"
     openrouter_key: str = ""
     openrouter_models: tuple = DEFAULT_OPENROUTER_MODELS
-    openrouter_image_model: str = "google/gemini-3.1-flash-image-preview"
     agnes_key: str = ""
     agnes_text_model: str = "agnes-2.5-flash"
     agnes_image_model: str = "agnes-image-2.5-flash"
@@ -107,8 +107,6 @@ def load_config() -> Config:
         ag_project_id=g("ANTIGRAVITY_PROJECT_ID"),
         ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-3-flash") or "gemini-3-flash",
         ag_image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
-        openrouter_image_model=g("OPENROUTER_IMAGE_MODEL", "google/gemini-3.1-flash-image-preview")
-        or "google/gemini-3.1-flash-image-preview",
         agnes_key=g("AGNES_API_KEY"),
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
@@ -500,7 +498,7 @@ def enforce_gate(plan: Plan, score: dict) -> None:
                            + format_scorecard(score, beats))
 
 
-# ---------------------------------------------------------------- images (Antigravity -> OpenRouter -> Agnes)
+# ---------------------------------------------------------------- images (Antigravity -> Agnes)
 def _mime(data: bytes) -> str:
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
@@ -525,25 +523,6 @@ def _ag_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
         if inline.get("data"):
             return base64.b64decode(inline["data"])
     raise RuntimeError("Antigravity image returned no image part")
-
-
-def _or_image(cfg: Config, prompt: str) -> bytes:
-    # shortcut: fresh render only (no reference edit in this OpenAI-style shape)
-    if not cfg.openrouter_key:
-        raise RuntimeError("OPENROUTER_API_KEY not set")
-    r = requests.post("https://openrouter.ai/api/v1/images/generations", timeout=300,
-                      headers={"Authorization": f"Bearer {cfg.openrouter_key}",
-                               "Content-Type": "application/json"},
-                      json={"model": cfg.openrouter_image_model, "prompt": prompt,
-                            "response_format": "b64_json"})
-    if r.status_code != 200:
-        raise RuntimeError(f"OpenRouter image -> {r.status_code}: {r.text[:300]}")
-    first = (r.json().get("data") or [{}])[0]
-    if first.get("b64_json"):
-        return base64.b64decode(first["b64_json"])
-    if first.get("url"):
-        return _fetch_image_url(first["url"])
-    raise RuntimeError("OpenRouter image returned no image")
 
 
 def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
@@ -589,15 +568,10 @@ def _valid_image(data: bytes) -> bool:
 
 def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                       exclude: tuple = ()) -> tuple[str, bytes]:
-    """Antigravity -> OpenRouter -> Agnes for one shot; first *valid image* wins.
-
-    With a character reference, Agnes (edit-capable) precedes OpenRouter
-    (fresh-only, would silently drop identity)."""
+    """Antigravity -> Agnes for one shot; first *valid image* wins.
+    (OpenRouter removed from the image chain: it has no free image models,
+    and the account carries no credits — every call 402'd.)"""
     stages = [("antigravity", lambda: _ag_image(cfg, prompt, reference)),
-              ("agnes", lambda: _agnes_image(cfg, prompt, reference)),
-              ("openrouter", lambda: _or_image(cfg, prompt))] if reference else \
-             [("antigravity", lambda: _ag_image(cfg, prompt, reference)),
-              ("openrouter", lambda: _or_image(cfg, prompt)),
               ("agnes", lambda: _agnes_image(cfg, prompt, reference))]
     errors = []
     for name, fn in stages:
@@ -607,8 +581,6 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
             data = fn()
             if not _valid_image(data):
                 raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
-            if reference and name == "openrouter":
-                log.warning("DEGRADED: character reference dropped (openrouter fresh render)")
             return name, data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
             errors.append(f"{name}: {e}")
@@ -633,8 +605,8 @@ def _is_action_beat(shot: Shot) -> bool:
 
 def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     """First character shot becomes the reference; later character shots edit it where supported."""
-    if not (cfg.ag_refresh_token or cfg.openrouter_key or cfg.agnes_key):
-        raise RuntimeError("no image provider credentials (ANTIGRAVITY_REFRESH_TOKEN / OPENROUTER_API_KEY / AGNES_API_KEY)")
+    if not (cfg.ag_refresh_token or cfg.agnes_key):
+        raise RuntimeError("no image provider credentials (ANTIGRAVITY_REFRESH_TOKEN / AGNES_API_KEY)")
     out_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
