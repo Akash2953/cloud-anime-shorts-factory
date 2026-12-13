@@ -54,6 +54,12 @@ def load_dotenv(path: Path = Path(".env")) -> None:
             os.environ.setdefault(k.strip(), v.strip().strip("'\""))
 
 
+DEFAULT_OPENROUTER_MODELS = ("nvidia/nemotron-3-ultra-550b-a55b:free",
+                             "nvidia/nemotron-3.5-super-vl:free",
+                             "meta/muse-ember-1.1:free",
+                             "google/gemma-4-31b-it:free")  # top free models, verified vs live catalog 2026-12-13
+
+
 @dataclass(frozen=True)
 class Config:
     # Provider chain secrets: Antigravity OAuth -> OpenRouter -> Agnes
@@ -64,9 +70,7 @@ class Config:
     ag_text_model: str = "gemini-3-flash"
     ag_image_model: str = "gemini-3.1-flash-image"
     openrouter_key: str = ""
-    openrouter_models: tuple = ("nvidia/nemotron-3-ultra-550b-a55b:free",
-                                "cohere/north-mini-code:free",
-                                "google/gemma-4-26b-a4b-it:free", "openrouter/free")
+    openrouter_models: tuple = DEFAULT_OPENROUTER_MODELS
     openrouter_image_model: str = "google/gemini-3.1-flash-image-preview"
     agnes_key: str = ""
     agnes_text_model: str = "agnes-2.5-flash"
@@ -96,9 +100,7 @@ def load_config() -> Config:
     models = tuple(m.strip() for m in g("OPENROUTER_MODELS").split(",") if m.strip())
     return Config(
         openrouter_key=g("OPENROUTER_API_KEY"),
-        openrouter_models=models or ("nvidia/nemotron-3-ultra-550b-a55b:free",
-                                     "cohere/north-mini-code:free",
-                                     "google/gemma-4-26b-a4b-it:free", "openrouter/free"),
+        openrouter_models=models or DEFAULT_OPENROUTER_MODELS,
         ag_refresh_token=g("ANTIGRAVITY_REFRESH_TOKEN"),
         ag_client_id=g("ANTIGRAVITY_OAUTH_CLIENT_ID"),
         ag_client_secret=g("ANTIGRAVITY_OAUTH_CLIENT_SECRET"),
