@@ -110,6 +110,17 @@ def _pacing(beats: list[str]) -> tuple[int, str, str]:
         hints.append("split beats over 4.5s (~12 words) into shorter beats")
     if not (_content_words(beats[0]) & _content_words(beats[-1])):
         score -= 15; notes.append("final beat shares no content word with beat 1 (no replay loop)"); hints.append("echo a beat-1 content word in the final beat to close the loop")
+    filler = []
+    for i, b in enumerate(beats):
+        if len(_words(b)) <= 2:
+            neigh = _content_words(beats[i - 1]) if i > 0 else set()
+            neigh |= _content_words(beats[i + 1]) if i + 1 < len(beats) else set()
+            if not (_content_words(b) & neigh):
+                filler.append(i + 1)
+    if filler:
+        score -= min(30, 12 * len(filler))
+        notes.append(f"disconnected filler beat(s) {','.join(map(str, filler))} (<=2 words, no story link)")
+        hints.append("replace filler fragments with real story beats that cause the next beat")
     return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", hints[0] if hints else "keep runtime 38-52s and beats under 4.5s"
 
 
@@ -161,6 +172,44 @@ def _specificity(beats: list[str]) -> tuple[int, str, str]:
     return _clamp(score), "; ".join(notes), hints[0] if hints else "keep naming numbers, names and objects"
 
 
+def _lev(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[len(b)]
+
+
+def clean_text_issues(title: str, beats: list[str]) -> list[str]:
+    """Deterministic spell/clean-text check: duplicate words, triple letters,
+    and the same proper name spelled two ways (e.g. Shiibuya vs Shibuya)."""
+    issues: list[str] = []
+    all_text = [title or ""] + list(beats or [])
+    names: set[str] = set()
+    for text in all_text:
+        words = _words(text)
+        for i in range(1, len(words)):
+            if words[i].lower() == words[i - 1].lower() and len(words[i]) > 2:
+                issues.append(f"duplicated word {words[i]!r}")
+        for w in words:
+            if re.search(r"(.)\1\1", w.lower()):
+                issues.append(f"triple letter in {w!r}")
+        for sent in _sentences(text):
+            toks = _words(sent)
+            for tok in toks[1:]:  # mid-sentence capitals only (not sentence starts)
+                name = tok[:-2] if tok.lower().endswith("'s") else tok
+                if len(name) >= 4 and name[:1].isupper() and not name.isupper():
+                    names.add(name)
+    ordered = sorted(names)
+    for i, a in enumerate(ordered):
+        for b in ordered[i + 1:]:
+            if a[0].lower() == b[0].lower() and a.lower() != b.lower() and _lev(a.lower(), b.lower()) <= 2:
+                issues.append(f"proper name spelled two ways: {a!r} / {b!r}")
+    return issues
+
+
 def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int, str, str]:
     score, notes, hints = 100.0, [], []
     t = (title or "").strip()
@@ -182,6 +231,11 @@ def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int
         score -= 20; notes.append(f"frame-1 hook card is {len(card_words)} words (need 2-5)"); hints.append("make the hook card 2-5 words")
     elif {w.lower() for w in card_words} == set(_lower_words(t)):
         score -= 20; notes.append("hook card duplicates the exact title words"); hints.append("hook card must not repeat the title verbatim")
+    issues = clean_text_issues(t, beats)
+    if issues:
+        score -= min(36, 12 * len(issues))
+        notes.append(f"clean-text: {issues[0]}" + (f" (+{len(issues) - 1} more)" if len(issues) > 1 else ""))
+        hints.append("spell-check pass: fix duplicated words and spell every proper name identically throughout")
     first_person = any(set(_lower_words(b)) & {"i", "my", "me", "we"} for b in beats)
     third_person = any(set(_lower_words(b)) & {"he", "she", "they", "his", "her"} for b in beats)
     only_first = any((set(_lower_words(b)) & {"i", "my", "me", "we"}) and not (set(_lower_words(b)) & {"he", "she", "they"}) for b in beats)

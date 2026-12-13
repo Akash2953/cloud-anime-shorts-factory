@@ -36,14 +36,22 @@ Hard gate: `overall < 70` or any dimension `< 55` aborts **before** images/TTS.
 
 ## Manga renderer + mandatory mix (default, no fallback)
 
-Only renderer: warm `#F4F0E6` paper page, posterized B&W ink panels (zero dither),
-one genre spot accent washed into the shadows, genre particles (ash/embers/sparks/rain).
+Only renderer: warm `#F4F0E6` paper page, PURE B&W G-pen ink panels (posterized greys,
+zero dither, zero spot tint on artwork), full-width panels at 32–40px paper margins with
+4px ink borders. The genre spot accent is UI/FX only (flash card, divider bars, particles,
+katakana SFX, end-card bar). Layouts vary per beat: intro montage (two panels, second =
+next beat's image), hero panel, speedline eye-strip, impact-beam climax, closing beat with
+`つづく TO BE CONTINUED` end bar. No pip insets. Katakana SFX (ドンッ/バンッ/ザッ/ピタッ,
+Noto CJK if present, Latin fallback) pop on intro/mid/climax beats only.
 Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows 0–1.8s in the safe zone
 (`y 230–1440`, right margin ≥230px on 1080×1920); narration boxes stay above `y=1440`.
 Genre presets: Horror crimson/ash/dark-pulse · Fantasy Azure-or-Gold/embers/piano-strings ·
 Sci-Fi cyan/sparks/synth · Thriller amber/rain/noir-bass (deterministic, title-seeded).
-Audio is never dry VO: synthesized mood bed ducked −25dB under speech, panel-slam thuds
-on beat starts, whoosh on the pip-inset reveal, extra crash on the climax beat.
+Audio is never dry VO: synthesized mood bed ducked −25dB under speech, varied panel-slam
+foley per beat (rotating pitch/amp, no repeating whoosh), extra crash on the climax beat.
+Planner writes a tight causal 4-part arc (premise→escalation→revelation→payoff of beat 1);
+the scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate
+words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 
 ## Deleted on purpose (ponytail ultra)
 

@@ -288,11 +288,50 @@ class TestBedsAndInk(unittest.TestCase):
         for y in range(64):
             for x in range(64):
                 px[x, y] = (250, 10, 10) if x < 32 else (10, 10, 10)  # saturated red | black
-        out = np.asarray(factory._ink_panel(img, (220, 20, 60))).astype(int)
+        out = np.asarray(factory._ink_panel(img)).astype(int)
         bright = out[:, :32]   # red -> luma mid: posterized grey, NOT saturated red
         self.assertLess(float(bright[:, :, 0].mean() - bright[:, :, 2].mean()), 60)
-        dark = out[:, 32:]     # black -> spot-washed crimson tint
-        self.assertGreater(float(dark[:, :, 0].mean()), float(dark[:, :, 2].mean()) + 20)
+        dark = out[:, 32:]     # black -> PURE grey ink: zero spot tint over artwork (STYLE §2/§10)
+        self.assertLess(float(np.abs(dark[:, :, 0] - dark[:, :, 2]).max()), 2)
+        self.assertTrue(bool((out[:, :, 0] == out[:, :, 1]).all() and (out[:, :, 1] == out[:, :, 2]).all()))
+
+
+class TestLayoutsAndCleanText(unittest.TestCase):
+    def test_full_width_panels_36px_margins_at_1080(self):
+        for i, n in ((0, 10), (5, 10), (8, 10), (9, 10)):
+            for kind, rect, off in factory._panel_layouts(i, n, 1080, 1920):
+                self.assertEqual(rect[0], 36, (i, kind))
+                self.assertEqual(rect[2], 1080 - 36, (i, kind))
+
+    def test_layout_variety(self):
+        kinds = [factory._panel_layouts(i, 10, 1080, 1920)[0][0] for i in range(10)]
+        self.assertEqual(kinds[0], "intro_main")
+        self.assertIn("eyestrip", kinds)
+        self.assertIn("impact", kinds)
+        self.assertEqual(kinds[-1], "closing")
+        intro = factory._panel_layouts(0, 10, 1080, 1920)
+        self.assertEqual(intro[1][2], 1)  # second montage panel = NEXT beat's different image
+
+    def test_sfx_only_on_impact_beats(self):
+        sfx_beats = [i for i in range(10) if factory._sfx_for(i, 10)]
+        self.assertEqual(sfx_beats, [0, 5, 8])
+        self.assertIsNone(factory._sfx_for(3, 10))
+
+    def test_clean_text_catches_name_variant_and_duplicates(self):
+        from story_scorer import clean_text_issues
+        issues = clean_text_issues("Shiibuya Station", ["She crossed Shiibuya with a ticket.",
+                                                         "The Shibuya sign flickered twice.",
+                                                         "She saw the the sign and ran."])
+        self.assertTrue(any("two ways" in s for s in issues), issues)
+        self.assertTrue(any("duplicated" in s for s in issues), issues)
+        self.assertEqual(clean_text_issues("The Voice She Sold", STRONG_BEATS), [])
+
+    def test_filler_beat_penalized_in_pacing(self):
+        from story_scorer import score_plan
+        beats = list(STRONG_BEATS)
+        beats[5] = "Run."  # disconnected 1-word filler
+        r = score_plan("The Voice She Sold", beats)
+        self.assertIn("filler", r["dimensions"]["PACING"]["detail"])
 
 
 class TestHookTiming(unittest.TestCase):

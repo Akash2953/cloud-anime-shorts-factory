@@ -36,8 +36,10 @@ log = logging.getLogger(__name__)
 SAMPLE_RATE = 24000
 PAUSE_S = 0.3
 W, H, FPS = 1080, 1920, 24
-STYLE_SUFFIX = ("anime film still, vertical 9:16 composition, cinematic light, "
-                "no text, no watermark, no logo")
+STYLE_SUFFIX = ("black-and-white Japanese manga art, G-pen ink: crisp tapered lines, thick contours, "
+                "solid spot blacks, flat light-grey washes only, pure black ink on warm cream paper, "
+                "no colour whatsoever in the artwork, vertical 9:16 composition filling the frame edge "
+                "to edge, no text, no letters, no watermark, no panel borders")
 
 
 # ---------------------------------------------------------------- config
@@ -203,9 +205,14 @@ Write one ~50-second vertical anime Short as JSON only, no prose outside the JSO
   "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
                "image_prompt": "<concrete scene, place, action, objects>",
                "character": true/false}}]}}
-Exactly {n} shots. WORD BUDGET (hard, count carefully): total narration 105-130 words.
-Per beat 3-13 words; at least 4 beats of 10-13 words and at least 3 beats of 3-6 words
-(alternating lengths, never uniform). Include at least 5 concrete markers in total:
+Exactly {n} shots telling ONE causal arc in 4 parts: (1) premise/stake, (2) escalation
+caused by beat 1, (3) revelation/turn, (4) payoff that clearly resolves beat 1's premise.
+Every beat must directly cause or follow the previous one (because/then) — NEVER insert
+disconnected filler fragments ("Shadows crawl.", "Run.") to vary length; every beat is
+real story of 4-14 words. WORD BUDGET (hard, count carefully): total narration 105-130 words.
+Per beat 4-14 words; at least 4 beats of 10-14 words and at least 3 beats of 4-6 words
+(alternating lengths, never uniform, but every short beat still carries subject+action).
+Include at least 5 concrete markers in total:
 digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named places.
 Shot 1 (5-11 words) must open on the stake — a person against one broken rule or price —
 with a tension word (never, gone, sold, locked, missing...) in its first 5 words and a
@@ -708,7 +715,8 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
 
 
 def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.ndarray:
-    """Panel-slam thud at each beat start, whoosh at each midpoint (pip reveal), bigger climax hit."""
+    """Varied panel-slam foley per beat (pitch/amp/burst rotate deterministically;
+    no repeating whoosh — there is no pip reveal any more), bigger climax crash."""
     total = int(sum(durations) * SAMPLE_RATE)
     out = np.zeros(total, dtype=np.float64)
     rng = np.random.default_rng(11)
@@ -720,14 +728,16 @@ def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.nda
         if 0 <= s0 < total:
             end = min(total, s0 + len(wave)); out[s0:end] += wave[:end - s0]
     tt = np.arange(int(0.22 * SAMPLE_RATE)) / SAMPLE_RATE
-    thud = np.sin(2 * np.pi * (85 - 120 * tt) * tt) * np.exp(-tt * 22)
     noise = int(0.05 * SAMPLE_RATE)
     burst = rng.standard_normal(noise) * np.exp(-np.arange(noise) / (0.012 * SAMPLE_RATE))
-    whoosh_t = np.arange(int(0.28 * SAMPLE_RATE)) / SAMPLE_RATE
-    whoosh = rng.standard_normal(len(whoosh_t)) * np.sin(np.pi * whoosh_t / 0.28) ** 2
-    for i, (start, dur) in enumerate(zip(starts, durations)):
-        amp = 1.0 if i == climax_idx else 0.65
-        add(start, thud * amp); add(start, burst * amp * 0.7); add(start + dur / 2, whoosh * 0.3)
+    amps = (0.65, 0.5, 0.8, 0.55, 0.7)
+    for i, start in enumerate(starts):
+        base_freq = 68 + (i * 37) % 48          # every slam pitched differently
+        thud = np.sin(2 * np.pi * (base_freq - 120 * tt) * tt) * np.exp(-tt * 22)
+        amp = 1.0 if i == climax_idx else amps[i % len(amps)]
+        add(start, thud * amp)
+        if i % 2 == 0:                           # ink-brush burst only on alternate beats
+            add(start, burst * amp * 0.7)
     if climax_idx is not None and 0 <= climax_idx < len(starts):
         crash_t = np.arange(int(0.45 * SAMPLE_RATE)) / SAMPLE_RATE
         add(starts[climax_idx], rng.standard_normal(len(crash_t)) * np.exp(-crash_t * 7) * 0.8)
@@ -798,7 +808,7 @@ def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
 
 
 PAPER = (244, 240, 230)   # warm manga paper #F4F0E6
-INK = (12, 12, 12)        # pure B&W G-pen ink
+INK = (20, 20, 24)        # G-pen ink #141418
 
 
 def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> list[str]:
@@ -813,14 +823,88 @@ def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> lis
     return lines
 
 
-def _ink_panel(img: Image.Image, spot: tuple[int, int, int]) -> Image.Image:
-    """B&W G-pen ink: autocontrast + posterize (zero halftone dither), spot color washed into shadows."""
+def _ink_panel(img: Image.Image) -> Image.Image:
+    """PURE black-and-white G-pen ink: autocontrast + posterize to flat greys
+    (zero halftone dither). The spot color NEVER touches the artwork — it is
+    renderer UI/FX only (hook card, divider bars, particles, katakana, end bar)."""
     from PIL import ImageOps
     g = ImageOps.posterize(ImageOps.autocontrast(img.convert("L"), cutoff=1), 3)
-    arr = np.asarray(g.convert("RGB")).astype(np.float32)
-    dark = arr.mean(axis=2) < 100
-    arr[dark] = arr[dark] * 0.5 + np.array(spot, dtype=np.float32) * 0.5
-    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+    return g.convert("RGB")  # R==G==B everywhere by construction
+
+
+def _font_jp(size: int):
+    """(font, has_kana). DejaVu has no katakana (tofu) — use Noto CJK when present."""
+    env = os.environ.get("JP_FONT_PATH", "").strip()
+    candidates = [env] if env else []
+    candidates += ["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                   "/usr/share/fonts/truetype/noto-cjk/NotoSansCJK-Bold.ttc",
+                   "/usr/share/fonts/truetype/noto/NotoSansJP-Bold.ttf"]
+    for p in candidates:
+        if p and Path(p).exists():
+            try:
+                return ImageFont.truetype(p, size, index=0), True
+            except Exception:  # noqa: BLE001
+                continue
+    return _font(size), False
+
+
+SFX_WORDS = ["ドンッ", "バンッ", "ザッ", "ピタッ"]
+SFX_LATIN = ["DON!", "BANG!", "ZAT!", "PITA!"]
+
+
+def _sfx_for(i: int, n: int) -> str | None:
+    """Katakana SFX on 3-4 impact beats only (intro / mid / climax), never every beat."""
+    if n <= 2 or i not in {0, n // 2, n - 2}:
+        return None
+    return SFX_WORDS[[idx for idx in (0, n // 2, n - 2)].index(i) % len(SFX_WORDS)]
+
+
+def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple) -> None:
+    """Vertical katakana SFX at the panel's right edge: spot fill, white outline.
+    Falls back to a Latin SFX word if no kana-capable font is installed."""
+    x0, y0, x1, y1 = rect
+    font, kana = _font_jp(max(30, (x1 - x0) // 7))
+    fs = font.size if hasattr(font, "size") else 40
+    max_fs = max(16, (y1 - y0 - 24) // max(1, len(word)))  # clamp inside the panel (STYLE safe margins)
+    if fs > max_fs:
+        font, kana = _font_jp(max_fs)
+        fs = font.size if hasattr(font, "size") else max_fs
+    if not kana:
+        word = SFX_LATIN[SFX_WORDS.index(word)] if word in SFX_WORDS else word
+        tw = draw.textlength(word, font=font)
+        pos = (x1 - tw - 14, y0 + 14)
+        for dx, dy in ((3, 0), (-3, 0), (0, 3), (0, -3)):
+            draw.text((pos[0] + dx, pos[1] + dy), word, font=font, fill=(255, 255, 255))
+        draw.text(pos, word, font=font, fill=spot)
+        return
+    x = x1 - fs - 16
+    y = y0 + 16
+    for ch in word:
+        for dx, dy in ((3, 0), (-3, 0), (0, 3), (0, -3)):
+            draw.text((x + dx, y + dy), ch, font=font, fill=(255, 255, 255))
+        draw.text((x, y), ch, font=font, fill=spot)
+        y += int(fs * 1.12)
+
+
+def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
+    """Full-width manga page layouts per beat. Returns [(kind, (x0,y0,x1,y1), frame_offset)].
+    Outer margins 32-40px at 1080 wide; offset 1 = next beat's image (intro montage only)."""
+    margin = max(6, int(Wd * 36 / 1080))
+    top = int(Hd * 230 / 1920)
+    pw = Wd - 2 * margin
+    gutter = max(4, int(Wd * 24 / 1080))
+    if i == 0 and n > 1:  # intro_montage: two stacked panels
+        h1, h2 = int(Hd * 0.30), int(Hd * 0.19)
+        return [("intro_main", (margin, top, margin + pw, top + h1), 0),
+                ("intro_second", (margin, top + h1 + gutter, margin + pw, top + h1 + gutter + h2), 1)]
+    if i == n - 1 and n > 1:  # closing beat (end bar drawn by caller)
+        return [("closing", (margin, top, margin + pw, top + int(Hd * 0.36)), 0)]
+    if i == n - 2 and n > 2:  # impact_beam_cut (climax)
+        return [("impact", (margin, top, margin + pw, top + int(Hd * 0.53)), 0)]
+    if i == n // 2 and n > 2:  # speedline_eye_strip
+        y = int(Hd * 0.34)
+        return [("eyestrip", (margin, y, margin + pw, y + int(Hd * 0.20)), 0)]
+    return [("hero", (margin, top, margin + pw, top + int(Hd * 0.53)), 0)]
 
 
 def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, frame_i: int, seed: int) -> None:
@@ -854,9 +938,13 @@ def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, f
             draw.ellipse([xx - rad, yy - rad, xx + rad, yy + rad], fill=spot)
 
 
-def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
-    """White manga narration box, ink border, black text — always above the safe-zone floor."""
+def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple | None = None) -> None:
+    """White manga narration box, ink border, black text, spot-color offset shadow
+    (UI only) — always above the safe-zone floor."""
     x0, y0, x1, y1 = rect
+    if spot:
+        off = max(3, (x1 - x0) // 160)
+        draw.rectangle([x0 + off, y0 + off, x1 + off, y1 + off], fill=spot)
     size_pt = max(24, (x1 - x0) // 22)
     font = _font(size_pt)
     lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
@@ -887,9 +975,11 @@ def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -
 
 def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: list[float],
                  out: Path, size: tuple[int, int] = (W, H), fps: int = FPS) -> Path:
-    """Manga Panels renderer (only renderer): ink panels on warm paper, Ken Burns
-    drift inside each panel, pip inset reveal, safe-zone narration box, frame-1
-    flash hook card (0-1.8s). Raw frames piped to ffmpeg, audio muxed in pass 2."""
+    """Manga Panels renderer (only renderer): pure B&W ink panels on warm paper
+    (spot color is UI/FX only — hook card, divider bars, particles, katakana SFX,
+    end bar), varied full-width layouts per beat, safe-zone narration box,
+    frame-1 flash hook card (0-1.8s). No pip insets. Raw frames piped to
+    ffmpeg, audio muxed in pass 2."""
     if not (len(frames) == len(plan.shots) == len(durations)):
         raise RuntimeError(f"frames/shots/durations mismatch ({len(frames)}/{len(plan.shots)}/{len(durations)})"
                            " — refusing to render a truncated video")
@@ -899,19 +989,18 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     sf.write(str(wav), track, SAMPLE_RATE, subtype="PCM_16")
 
     # Manga Panels is the only renderer (no slideshow fallback): warm paper page,
-    # one ink panel per beat inside the safe zone, spot-accent wash + particles.
+    # PURE B&W ink panels. Spot color is UI/FX only (hook card, divider bars,
+    # particles, katakana SFX, end bar) — never a tint over the artwork.
     Wd, Hd = size
     preset = genre_preset(plan.genre, plan.title)
     spot = tuple(int(preset["spot"][i:i + 2], 16) for i in (1, 3, 5))
     safe_top, safe_bottom = int(Hd * 230 / 1920), int(Hd * 1440 / 1920)
     right_clear = int(Wd * 230 / 1080)
-    panel_x, panel_y = int(Wd * 0.055), safe_top
-    panel_right = Wd - right_clear - int(Wd * 0.02)  # keep panel/inset/caption clear of the right action rail too
-    pw, ph = panel_right - panel_x, int(Hd * 0.53)
-    zw, zh = int(pw * 1.08), int(ph * 1.08)
-    hook_rect = (panel_x, panel_y + int(Hd * 0.012), Wd - right_clear, panel_y + int(Hd * 0.09))
-    narr_rect = (panel_x, int(Hd * 0.675), panel_x + pw, min(safe_bottom, int(Hd * 0.75)))
-    bw = max(3, Wd // 180)
+    margin = max(6, int(Wd * 36 / 1080))      # 32-40px outer paper margins at 1080p
+    hook_rect = (margin, safe_top + int(Hd * 0.012), Wd - right_clear, safe_top + int(Hd * 0.09))
+    narr_rect = (margin, int(Hd * 0.675), Wd - margin, min(safe_bottom, int(Hd * 0.75)))
+    divider_y = int(Hd * 0.645)
+    bw = max(2, int(Wd * 4 / 1080))           # 4px ink border at 1080p
     hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
     # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
     # the short WAV ends, racing the frame writer into a BrokenPipe on fast runners.
@@ -924,29 +1013,58 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     elapsed = 0.0
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
-            ink = _ink_panel(_cover(Image.open(img_path).convert("RGB"), zw, zh), spot)
-            inset = _cover(Image.open(img_path).convert("RGB"), pw // 2, ph // 3)
-            inset = _ink_panel(inset, spot)
+            prepared = []
+            for kind, rect, off in _panel_layouts(i, len(plan.shots), Wd, Hd):
+                src = frames[min(i + off, len(frames) - 1)]  # intro second panel = NEXT shot's image
+                rw, rh = rect[2] - rect[0], rect[3] - rect[1]
+                zwc, zhc = int(rw * 1.08), int(rh * 1.08)
+                ink = _ink_panel(_cover(Image.open(src).convert("RGB"), zwc, zhc))
+                prepared.append((kind, rect, ink, zwc, zhc))
             n = max(1, round(dur * fps))
-            for f in range(n):  # slow drift across the headroom, direction alternates per shot
+            for f in range(n):  # slow drift across the headroom, direction alternates per beat
                 t = f / max(1, n - 1)
-                x = int((zw - pw) * (t if i % 2 == 0 else 1 - t))
                 frame = Image.new("RGB", size, PAPER)
-                frame.paste(ink.crop((x, (zh - ph) // 2, x + pw, (zh - ph) // 2 + ph)), (panel_x, panel_y))
                 draw = ImageDraw.Draw(frame)
-                draw.rectangle([panel_x - bw, panel_y - bw, panel_x + pw + bw, panel_y + ph + bw],
-                               outline=INK, width=bw)
-                draw.rectangle([panel_x + bw, panel_y + bw, panel_x + pw - bw, panel_y + ph - bw],
-                               outline=spot, width=max(2, bw // 2))
-                _particles(draw, preset["particles"], spot,
-                           (panel_x, panel_y, panel_x + pw, panel_y + ph), f, i + 1)
-                if t > 0.45:  # pip inset reveal (foley whoosh synced in synth_foley)
-                    ix, iy = panel_x + pw - inset.width - int(Wd * 0.03), panel_y + int(ph * 0.58)
-                    frame.paste(inset, (ix, iy))
-                    d2 = ImageDraw.Draw(frame)
-                    d2.rectangle([ix - bw // 2, iy - bw // 2, ix + inset.width, iy + inset.height],
-                                 outline=INK, width=max(2, bw // 2))
-                _narration_box(draw, shot.narration, narr_rect)
+                for kind, rect, ink, zwc, zhc in prepared:  # backdrops behind panels
+                    if kind == "eyestrip":  # speed lines radiating across the paper around the strip
+                        cx, cy = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+                        for ang in range(0, 360, 12):
+                            rad = np.radians(ang)
+                            draw.line([(cx, cy), (cx + int(np.cos(rad) * Wd), cy + int(np.sin(rad) * Hd))],
+                                      fill=INK, width=2)
+                    elif kind == "impact":  # diagonal beams bursting from the panel's top corners
+                        x0, y0, x1, y1 = rect
+                        beam_w = max(4, int(Wd * 0.028))
+                        draw.line([(x0 + int((x1 - x0) * 0.18), y0), (max(0, x0 - int(Wd * 0.05)), max(0, y0 - int(Hd * 0.09)))],
+                                  fill=INK, width=beam_w)
+                        draw.line([(x1 - int((x1 - x0) * 0.18), y0), (min(Wd, x1 + int(Wd * 0.05)), max(0, y0 - int(Hd * 0.09)))],
+                                  fill=INK, width=beam_w)
+                for kind, rect, ink, zwc, zhc in prepared:
+                    x0, y0, x1, y1 = rect
+                    rw, rh = x1 - x0, y1 - y0
+                    cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))
+                    frame.paste(ink.crop((cx_off, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh)), (x0, y0))
+                    draw = ImageDraw.Draw(frame)
+                    draw.rectangle([x0 - bw, y0 - bw, x1 + bw, y1 + bw], outline=INK, width=bw)
+                main_rect = prepared[0][1]
+                _particles(draw, preset["particles"], spot, main_rect, f, i + 1)
+                sfx = _sfx_for(i, len(plan.shots))
+                if sfx:
+                    _draw_sfx(draw, sfx, main_rect, spot)
+                draw.rectangle([margin, divider_y, Wd - margin, divider_y + max(3, int(Hd * 0.008))],
+                               fill=spot)  # spot divider bar (UI only)
+                if prepared[0][0] == "closing":  # end-card bar
+                    ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), main_rect[2]
+                    ey1 = ey0 + int(Hd * 0.055)
+                    draw.rectangle([ex0, ey0, ex1, ey1], fill=spot, outline=INK, width=bw)
+                    font_jp, kana = _font_jp(max(18, int((ey1 - ey0) * 0.58)))
+                    label = "つづく TO BE CONTINUED" if kana else "TO BE CONTINUED"
+                    tw = draw.textlength(label, font=font_jp)
+                    bbox = draw.textbbox((0, 0), label, font=font_jp)
+                    th = bbox[3] - bbox[1]
+                    draw.text(((ex0 + ex1 - tw) / 2, ey0 + max(0, ((ey1 - ey0) - th) // 2 - bbox[1])),
+                              label, font=font_jp, fill=(255, 255, 255))
+                _narration_box(draw, shot.narration, narr_rect, spot)
                 if i == 0 and elapsed + f / fps < 1.8 and hook_text:  # frame-1 flash, 0.0-1.8s
                     _hook_card(draw, hook_text, hook_rect, spot)
                 proc.stdin.write(frame.tobytes())
