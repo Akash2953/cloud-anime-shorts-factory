@@ -47,7 +47,7 @@ Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows 0–1.8s in the
 (`y 230–1440`, right margin ≥230px on 1080×1920); narration boxes stay above `y=1440`.
 Genre presets: Horror crimson/ash/dark-pulse · Fantasy Azure-or-Gold/embers/piano-strings ·
 Sci-Fi cyan/sparks/synth · Thriller amber/rain/noir-bass (deterministic, title-seeded).
-Audio is never dry VO: synthesized mood bed ducked −25dB under speech, varied panel-slam
+Audio is never dry VO: synthesized mood bed (with audible midrange storm/pad layers — sub-150Hz-only beds are inaudible on phones) ducked −26dB under speech, varied panel-slam
 foley per beat (rotating pitch/amp, no repeating whoosh), extra crash on the climax beat.
 Planner writes a tight causal 4-part arc (premise→escalation→revelation→payoff of beat 1);
 the scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate

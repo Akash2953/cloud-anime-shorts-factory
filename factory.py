@@ -787,11 +787,15 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
     n = max(1, int(duration_s * SAMPLE_RATE))
     t = np.arange(n) / SAMPLE_RATE
     rng = np.random.default_rng(7)
-    if mood == "dark_pulse":            # Horror: low pulse + minor pad
+    if mood == "dark_pulse":            # Horror: low pulse + audible storm layer + minor pad
+        # NOTE: a bed concentrated <150Hz measures fine on RMS but is inaudible on phone
+        # speakers (verified: 98% of pause energy <150Hz). Storm noise + mid pad fix that.
         pulse = (np.sin(2 * np.pi * 55 * t) * 0.7
                  + np.sin(2 * np.pi * 110 * t) * 0.25) * (0.55 + 0.45 * np.sin(2 * np.pi * 2 * t))
-        pad = sum(np.sin(2 * np.pi * f * t) for f in (220.0, 261.6, 329.6)) * 0.08
-        bed = pulse + pad
+        pad = sum(np.sin(2 * np.pi * f * t) for f in (220.0, 261.6, 329.6, 440.0)) * 0.14
+        noise = np.convolve(rng.standard_normal(n), np.ones(25) / 25, mode="same")
+        noise *= 0.5 * (0.7 + 0.3 * np.sin(2 * np.pi * 0.3 * t))
+        bed = pulse + pad + noise * (0.6 / (float(np.sqrt(np.mean(noise ** 2))) or 1)) * 0.35
     elif mood == "synth":               # Sci-Fi: detuned harmonic pad
         bed = sum((np.sin(2 * np.pi * f * t) + 0.4 * np.sin(2 * np.pi * f * 2.01 * t)
                    + 0.15 * np.sin(2 * np.pi * f * 3.02 * t)) * 0.12
@@ -802,9 +806,10 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
         for i, f in enumerate(notes * (n // (SAMPLE_RATE // 2) + 1)):
             s0 = i * SAMPLE_RATE // 2
             seg = t[s0:s0 + SAMPLE_RATE // 2] - (s0 / SAMPLE_RATE)
-            if len(seg):
-                bed[s0:s0 + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 3) * 0.8
-        bed += sum(np.sin(2 * np.pi * f * t) for f in (110.0, 220.0, 261.6)) * 0.10
+            if len(seg):  # fundamental + octave harmonic (audible on small speakers)
+                bed[s0:s0 + len(seg)] += (np.sin(2 * np.pi * f * seg)
+                                          + 0.4 * np.sin(2 * np.pi * f * 2 * seg)) * np.exp(-seg * 3) * 0.8
+        bed += sum(np.sin(2 * np.pi * f * t) for f in (110.0, 220.0, 261.6, 329.6, 440.0)) * 0.15
     else:                               # piano_strings (Fantasy) + fallback: pad + sparse plucks
         bed = sum(np.sin(2 * np.pi * f * t) for f in (261.6, 329.6, 392.0, 523.3)) * 0.09
         for start in range(0, n, SAMPLE_RATE // 2):
@@ -848,7 +853,7 @@ def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.nda
     return out.astype(np.float32)
 
 
-def _duck_gain(voice: np.ndarray, bed: np.ndarray, drop_db: float = -25.0) -> float:
+def _duck_gain(voice: np.ndarray, bed: np.ndarray, drop_db: float = -26.0) -> float:
     """Gain putting bed RMS `drop_db` dB under voice RMS (spec: -24 to -26 dB)."""
     vr = float(np.sqrt(np.mean(voice.astype(np.float64) ** 2))) if voice.size else 0.0
     br = float(np.sqrt(np.mean(bed.astype(np.float64) ** 2))) if bed.size else 0.0
@@ -864,7 +869,7 @@ def _climax_index(clips: list[np.ndarray]) -> int | None:
 
 
 def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[float]]:
-    """Mandatory mix: voice + ducked mood bed (-25dB) + beat foley. Never dry VO."""
+    """Mandatory mix: voice + ducked mood bed (-26dB) + beat foley. Never dry VO."""
     voice, durations = build_track(clips)
     n = int(sum(durations) * SAMPLE_RATE)
     voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
@@ -880,7 +885,7 @@ def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[floa
     mixed = voice + bed * gain + foley * 0.6
     _rms = lambda x: float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0  # noqa: E731
     measured_db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
-    log.info("mix measured: bed %.1fdB under speech (target -25dB)", measured_db)
+    log.info("mix measured: bed %.1fdB under speech (target -26dB)", measured_db)
     peak = float(np.abs(mixed).max()) if mixed.size else 0.0
     if peak > 0:
         mixed *= 0.89 / peak

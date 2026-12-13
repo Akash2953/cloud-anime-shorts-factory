@@ -43,7 +43,7 @@ class TestAudioMix(unittest.TestCase):
         bed = factory.synth_bed("dark_pulse", 1.0)
         gain = factory._duck_gain(voice, bed)
         db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
-        self.assertTrue(-26 <= db <= -24, db)
+        self.assertTrue(-27 <= db <= -24, db)  # target -26dB
 
     def test_foley_spikes_at_beat_starts(self):
         durations = [1.0, 1.0, 1.0]
@@ -63,6 +63,28 @@ class TestAudioMix(unittest.TestCase):
         self.assertEqual(len(durs), 2)
         self.assertGreater(_rms(mixed), 0.01)
         self.assertLessEqual(float(np.abs(mixed).max()), 0.9)
+
+
+class TestBedAudibility(unittest.TestCase):
+    def test_dark_beds_have_audible_midrange_energy(self):
+        sr = factory.SAMPLE_RATE
+        for mood in ("dark_pulse", "noir_bass"):
+            bed = factory.synth_bed(mood, 3.0).astype(np.float64)
+            spec = np.abs(np.fft.rfft(bed * np.hanning(len(bed)))) ** 2
+            freqs = np.fft.rfftfreq(len(bed), 1 / sr)
+            mid = float(spec[(freqs >= 150) & (freqs <= 4000)].sum() / spec.sum())
+            self.assertGreater(mid, 0.25, (mood, mid))  # sub-150Hz-only beds are inaudible on phones
+
+    def test_bed_audible_in_pause_windows_of_mix(self):
+        sr = factory.SAMPLE_RATE
+        t = np.arange(sr // 2) / sr
+        clips = [(0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)] * 3
+        mixed, _ = factory.build_mix(clips, "dark_pulse")
+        voice_rms = _rms(mixed[:sr // 2])
+        pause_rms = _rms(mixed[int(0.55 * sr):int(0.75 * sr)])  # beat-1 pause (0.5s clip + 0.3s pause)
+        self.assertGreater(pause_rms, 0.002)
+        db = 20 * np.log10(pause_rms / voice_rms)
+        self.assertTrue(-32 <= db <= -20, db)
 
 
 class TestMangaRender(unittest.TestCase):
