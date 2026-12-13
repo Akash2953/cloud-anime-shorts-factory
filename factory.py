@@ -1,7 +1,8 @@
 """Cloud Anime Shorts Factory — rewrite.
 
-One story per run: Gemini plans the shots, Agnes draws them, Kokoro reads
-them, Pillow+ffmpeg render a 1080x1920 Short, YouTube uploads it.
+One story per run: Antigravity OAuth (Gemini models) plans and draws the
+shots, Kokoro reads them, Pillow+ffmpeg render a 1080x1920 Short, YouTube
+uploads it. Credentials mirror the original repo's existing GH secrets.
 Everything else the original had (multi-part arcs, provider fallback chains,
 repair loops, music/foley/CTA/thumbnail, word-synced captions) is deleted;
 see README "Deleted on purpose".
@@ -17,6 +18,7 @@ import random
 import subprocess
 import time
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -47,10 +49,13 @@ def load_dotenv(path: Path = Path(".env")) -> None:
 
 @dataclass(frozen=True)
 class Config:
-    gemini_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
-    agnes_key: str = ""
-    agnes_model: str = "agnes-image-2.5-flash"
+    # Antigravity OAuth (the repo's existing secrets; no separate Gemini/Agnes keys)
+    ag_refresh_token: str = ""
+    ag_client_id: str = ""
+    ag_client_secret: str = ""
+    ag_project_id: str = ""
+    text_model: str = "gemini-3-flash"
+    image_model: str = "gemini-3.1-flash-image"
     voice: str = "af_heart"
     shots: int = 8
     privacy: str = "public"
@@ -63,8 +68,12 @@ def load_config() -> Config:
     load_dotenv()
     g = lambda k, d="": os.environ.get(k, d).strip()  # noqa: E731
     return Config(
-        gemini_key=g("GEMINI_API_KEY"), gemini_model=g("GEMINI_TEXT_MODEL", "gemini-2.5-flash"),
-        agnes_key=g("AGNES_API_KEY"), agnes_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash"),
+        ag_refresh_token=g("ANTIGRAVITY_REFRESH_TOKEN"),
+        ag_client_id=g("ANTIGRAVITY_OAUTH_CLIENT_ID"),
+        ag_client_secret=g("ANTIGRAVITY_OAUTH_CLIENT_SECRET"),
+        ag_project_id=g("ANTIGRAVITY_PROJECT_ID"),
+        text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-3-flash") or "gemini-3-flash",
+        image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         voice=g("KOKORO_VOICE", "af_heart") or "af_heart",
         shots=max(3, int(g("SHOTS_PER_SHORT") or 8)),
         privacy=g("PUBLISH_PRIVACY", "public").lower(),
@@ -112,46 +121,99 @@ or price — never weather, scenery or "once upon a time". End on a resolution.
 Most shots character=false (places, objects, inserts); character shots share the character above."""
 
 
+# ------------------------------------------------- Antigravity OAuth (minimal port)
+# shortcut: fixed IDE user-agent; upgrade to the release-feed lookup if Google rejects it.
+_AG_UA = "antigravity/ide/2.5.5 darwin/arm64"
+_AG_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
+_token_cache: dict = {}
+
+
+def _ag_token(cfg: Config) -> str:
+    if _token_cache.get("refresh") == cfg.ag_refresh_token and _token_cache.get("token"):
+        return _token_cache["token"]
+    if not cfg.ag_refresh_token or not cfg.ag_client_id:
+        raise RuntimeError("ANTIGRAVITY_REFRESH_TOKEN / ANTIGRAVITY_OAUTH_CLIENT_ID not set")
+    data = {"grant_type": "refresh_token", "refresh_token": cfg.ag_refresh_token,
+            "client_id": cfg.ag_client_id}
+    if cfg.ag_client_secret:
+        data["client_secret"] = cfg.ag_client_secret
+    r = requests.post("https://oauth2.googleapis.com/token", data=data, timeout=30)
+    token = (r.json() or {}).get("access_token") if r.status_code == 200 else None
+    if not token:
+        raise RuntimeError(f"Antigravity token refresh -> {r.status_code}: {r.text[:300]}")
+    _token_cache.update(refresh=cfg.ag_refresh_token, token=token)
+    return token
+
+
+def _ag_stream(cfg: Config, model: str, request: dict, request_type: str, timeout: float) -> dict:
+    """One streamGenerateContent call; returns merged candidates body. Raises on non-200."""
+    if not cfg.ag_project_id:
+        raise RuntimeError("ANTIGRAVITY_PROJECT_ID not set")
+    r = requests.post(_AG_URL, stream=True, timeout=timeout, headers={
+        "Authorization": f"Bearer {_ag_token(cfg)}", "Content-Type": "application/json",
+        "Accept": "text/event-stream", "User-Agent": _AG_UA}, json={
+        "project": cfg.ag_project_id, "requestId": str(uuid.uuid4()), "request": request,
+        "model": model, "userAgent": "antigravity", "requestType": request_type})
+    if r.status_code != 200:
+        raise RuntimeError(f"Antigravity {model} -> {r.status_code}: {r.text[:300]}")
+    parts: list[dict] = []
+    for raw in r.iter_lines():
+        line = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw or "").strip()
+        if not line.startswith("data:") or line[5:].strip() in ("", "[DONE]"):
+            continue
+        try:
+            body = json.loads(line[5:])
+        except ValueError:
+            continue
+        body = body.get("response", body) if isinstance(body, dict) else {}
+        for cand in body.get("candidates") or []:
+            parts += [p for p in (cand.get("content") or {}).get("parts") or [] if isinstance(p, dict)]
+    return {"candidates": [{"content": {"parts": parts}}]}
+
+
+def _body_text(body: dict) -> str:
+    parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+
+
 def plan_story(cfg: Config) -> Plan:
-    if not cfg.gemini_key:
-        raise RuntimeError("GEMINI_API_KEY not set")
-    payload = {
-        "contents": [{"parts": [{"text": PROMPT.format(n=cfg.shots)}]}],
-        "generationConfig": {"temperature": 0.9, "responseMimeType": "application/json"},
-    }
-    r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{cfg.gemini_model}:generateContent",
-        headers={"x-goog-api-key": cfg.gemini_key, "Content-Type": "application/json"},
-        json=payload, timeout=120)
-    if r.status_code != 200:
-        raise RuntimeError(f"Gemini -> {r.status_code}: {r.text[:300]}")
-    parts = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-    text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
-    return parse_plan(text)
+    body = _ag_stream(cfg, cfg.text_model, {
+        "contents": [{"role": "user", "parts": [{"text": PROMPT.format(n=cfg.shots)}]}],
+        "generationConfig": {"temperature": 0.9}}, "agent", timeout=180)
+    return parse_plan(_body_text(body))
 
 
-# ---------------------------------------------------------------- images (Agnes)
-def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    payload: dict = {"model": cfg.agnes_model, "prompt": prompt, "size": "2K", "ratio": "9:16",
-                     "return_base64": True, "extra_body": {"response_format": "b64_json"}}
+# ---------------------------------------------------------------- images (Antigravity)
+def _mime(data: bytes) -> str:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _ag_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    parts: list[dict] = []
     if reference:  # identity edit of the canonical character frame
-        payload["extra_body"]["image"] = [f"data:image/png;base64,{base64.b64encode(reference).decode()}"]
-    r = requests.post("https://apihub.agnes-ai.com/v1/images/generations",
-                      headers={"Authorization": f"Bearer {cfg.agnes_key}"}, json=payload, timeout=300)
-    if r.status_code != 200:
-        raise RuntimeError(f"Agnes -> {r.status_code}: {r.text[:300]}")
-    first = (r.json().get("data") or [{}])[0]
-    if first.get("b64_json"):
-        return base64.b64decode(first["b64_json"])
-    if first.get("url"):
-        return requests.get(first["url"], timeout=120).content
-    raise RuntimeError("Agnes returned no image")
+        parts.append({"inlineData": {"mimeType": _mime(reference),
+                                     "data": base64.b64encode(reference).decode()}})
+    parts.append({"text": prompt})
+    body = _ag_stream(cfg, cfg.image_model, {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"responseModalities": ["IMAGE"],
+                             "imageConfig": {"aspectRatio": "9:16", "imageSize": "2K"}}},
+        "image_gen", timeout=300)
+    for part in (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []):
+        inline = (part.get("inlineData") or {}) if isinstance(part, dict) else {}
+        if inline.get("data"):
+            return base64.b64decode(inline["data"])
+    raise RuntimeError("Antigravity image returned no image part")
 
 
 def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     """First character shot becomes the reference; later character shots edit it."""
-    if not cfg.agnes_key:
-        raise RuntimeError("AGNES_API_KEY not set")
+    if not cfg.ag_refresh_token:
+        raise RuntimeError("ANTIGRAVITY_REFRESH_TOKEN not set")
     out_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
@@ -159,7 +221,7 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
         prompt = shot.image_prompt
         if shot.character and plan.character:
             prompt += f". Character: {plan.character}"
-        data = _agnes_image(cfg, f"{prompt}. {STYLE_SUFFIX}", canon if shot.character else None)
+        data = _ag_image(cfg, f"{prompt}. {STYLE_SUFFIX}", canon if shot.character else None)
         if shot.character and canon is None:
             canon = data
         p = out_dir / f"shot_{i:02d}.png"

@@ -5,8 +5,8 @@ Smallest version that does the core job, mapped with graphify from the original
 `render_beat()`, `plan_shorts_detailed()`):
 
 ```
-GEMINI_API_KEY  → plan_story()   JSON: title + character + N shots {narration, image_prompt, character}
-AGNES_API_KEY   → make_images()  first character shot = canon, later ones edit it; rest fresh
+ANTIGRAVITY_*   → plan_story()   OAuth refresh → Code Assist stream; JSON: title + character + N shots
+ANTIGRAVITY_*   → make_images()  same credential, image_gen; first character shot = canon, later ones edit it
 Kokoro (local)  → narrate()      one waveform per shot, silence raises (no hole in the story)
 Pillow+ffmpeg   → render_video() Ken Burns, burned-in caption, 1080x1920/24fps + AAC → output_short.mp4
 YouTube API     → upload_video() resumable init + single PUT (skipped with --render-only)
@@ -17,7 +17,7 @@ state.json      → same-day guard only: refuses a second publish the same day
 
 ```bash
 pip install -r requirements.txt   # + ffmpeg on PATH, DejaVu font recommended
-cp .env.example .env              # fill GEMINI_API_KEY, AGNES_API_KEY (+ YouTube keys to publish)
+cp .env.example .env              # fill ANTIGRAVITY_* + YouTube keys (CI: the repo's existing secrets)
 python main.py --render-only      # writes output_short.mp4, uploads nothing
 python main.py                    # renders, uploads, records state.json
 python -m pytest -q               # offline smoke (fake providers, real ffmpeg render)
@@ -26,7 +26,8 @@ python audio-download.py 2>/dev/null || python -c "from factory import _ensure_k
 
 ## Deleted on purpose (ponytail ultra)
 
-Multi-part arcs spanning days, provider fallback chains (Antigravity/OpenRouter/Workers AI),
+Multi-part arcs spanning days, provider fallback chains (OpenRouter/Workers AI; Antigravity
+OAuth kept as the single provider because it is the credential this repo already has),
 plan-repair loops, panel/layout expansion, foley/music/CTA/thumbnail stages, word-synced
 (faster-whisper) captions, spot-colour/genre/voice-per-genre matrices, frame-gate near-copy
 detection, resumable-upload 308 handling, the 580-test suite, and 22 of the 23 original modules.

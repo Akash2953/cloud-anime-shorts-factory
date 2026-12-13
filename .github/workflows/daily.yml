@@ -25,8 +25,12 @@ jobs:
       - run: python -m pytest -q
       - name: Run pipeline
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
+          ANTIGRAVITY_REFRESH_TOKEN: ${{ secrets.ANTIGRAVITY_REFRESH_TOKEN }}
+          ANTIGRAVITY_OAUTH_CLIENT_ID: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_ID }}
+          ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
+          ANTIGRAVITY_PROJECT_ID: ${{ vars.ANTIGRAVITY_PROJECT_ID || secrets.ANTIGRAVITY_PROJECT_ID }}
+          ANTIGRAVITY_TEXT_MODEL: ${{ vars.ANTIGRAVITY_TEXT_MODEL || 'gemini-3-flash' }}
+          ANTIGRAVITY_IMAGE_MODEL: ${{ vars.ANTIGRAVITY_IMAGE_MODEL || 'gemini-3.1-flash-image' }}
           KOKORO_VOICE: ${{ vars.KOKORO_VOICE || 'af_heart' }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
