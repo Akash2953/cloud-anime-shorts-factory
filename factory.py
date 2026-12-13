@@ -203,8 +203,15 @@ Write one ~50-second vertical anime Short as JSON only, no prose outside the JSO
   "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
                "image_prompt": "<concrete scene, place, action, objects>",
                "character": true/false}}]}}
-Exactly {n} shots (~110 words total). Shot 1 narration must open on the stake — a person against one broken rule
-or price — never weather, scenery or "once upon a time". End on a resolution.
+Exactly {n} shots. WORD BUDGET (hard, count carefully): total narration 105-130 words.
+Per beat 3-13 words; at least 4 beats of 10-13 words and at least 3 beats of 3-6 words
+(alternating lengths, never uniform). Include at least 5 concrete markers in total:
+digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named places.
+Shot 1 (5-11 words) must open on the stake — a person against one broken rule or price —
+with a tension word (never, gone, sold, locked, missing...) in its first 5 words and a
+title content word; never weather, scenery or "once upon a time". The final beat must
+repeat a content word from beat 1. Lock ONE point of view (all I/my or all she/he) across
+every beat. End on a resolution.
 Most shots character=false (places, objects, inserts); character shots share the character above."""
 
 
@@ -356,7 +363,7 @@ def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9)
     raise RuntimeError("all text providers failed — " + "; ".join(errors))
 
 
-REPAIR_ROUNDS = 2
+REPAIR_ROUNDS = 3
 _CANDIDATE_TEMPS = (0.9, 1.15, 0.7)
 
 
@@ -398,11 +405,15 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
                                        or min(d["score"] for d in best_score["dimensions"].values()) < 60):
         weak = best_score["weakest"]
         wd = best_score["dimensions"][weak]
+        failing = [f"{name} ({d['score']}/100) — {d['detail']}. Fix: {d['fix_hint']}."
+                   for name, d in sorted(best_score["dimensions"].items(), key=lambda kv: kv[1]["score"])
+                   if d["score"] < 75]
         repair_prompt = (
             PROMPT.format(n=cfg.shots)
             + f"\nPrevious draft scored {best_score['overall']:.1f} ({best_score['verdict']}). "
               f"WEAKEST: {weak} ({wd['score']}/100) — {wd['detail']}. Fix: {wd['fix_hint']}. "
-              "Rewrite the whole script applying this fix; keep the JSON shape exactly.")
+              "ALL failing checks:\n- " + "\n- ".join(failing) + "\n"
+              "Rewrite the whole script fixing every failing check; keep the JSON shape exactly.")
         repairs += 1
         plan = generate(repair_prompt, _CANDIDATE_TEMPS[(cfg.plan_candidates + repairs) % len(_CANDIDATE_TEMPS)])
         if plan is not None:
