@@ -665,20 +665,26 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
                         i + 1, provider)
             distinct_prompt = (f"{shot.image_prompt}. Completely different composition, pose "
                                f"and framing from previous panels, showing the action: {shot.narration}")
-            try:
-                provider2, data2 = _shot_image_named(cfg, distinct_prompt,
-                                                     canon if shot.character else None, exclude=(provider,))
+            recovered = None
+            # First try OTHER providers; if they are quota-dead (429/402), retry the full
+            # chain — the same provider with a new prompt often returns a fresh frame.
+            for exclude in [(provider,), ()]:
+                try:
+                    provider2, data2 = _shot_image_named(cfg, distinct_prompt,
+                                                         canon if shot.character else None, exclude=exclude)
+                except RuntimeError as e2:
+                    last = e2
+                    continue
                 if not _clone(_fingerprint(data2)):
-                    provider, data, fp = provider2, data2, _fingerprint(data2)
-                elif action:
-                    raise RuntimeError(f"shot {i + 1} is an action beat but every provider returned "
-                                       "a clone of an earlier frame")
-                else:
-                    log.warning("DEGRADED: shot %d still a near-clone after retry; accepting", i + 1)
-            except RuntimeError:
-                if action:
-                    raise
-                log.warning("DEGRADED: shot %d clone retry failed; accepting clone", i + 1)
+                    recovered = (provider2, data2, _fingerprint(data2))
+                    break
+            if recovered:
+                provider, data, fp = recovered
+            elif action:
+                raise RuntimeError(f"shot {i + 1} is an action beat but every provider returned "
+                                   f"a clone of an earlier frame (last error: {last})")
+            else:
+                log.warning("DEGRADED: shot %d still a near-clone after retry; accepting", i + 1)
         fingerprints.append(fp)
         if shot.character and canon is None:
             canon = data

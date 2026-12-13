@@ -184,6 +184,25 @@ class TestProviderChains(unittest.TestCase):
             self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
 
 
+class TestCloneGuard(unittest.TestCase):
+    def test_action_clone_retries_full_chain_when_other_providers_dead(self):
+        def fake_named(cfg, prompt, reference, exclude=()):
+            if "Completely different" in prompt:
+                if exclude:  # other providers quota-dead on the excluding retry
+                    raise RuntimeError("429 quota exhausted")
+                return "agnes", _png_bytes((0, 0, 200))  # same provider, new prompt: fresh frame
+            return "agnes", _png_bytes((200, 0, 0))      # stubborn clone every normal call
+        plan = factory.Plan("T", "Mina in a red coat", [
+            factory.Shot("Mina waits at Harrow Lane in the rain.", "portrait of Mina", True),
+            factory.Shot("Mina grabs the brake lever and rips it backward.", "Mina grabbing lever", True),
+        ])
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(factory, "_shot_image_named", fake_named):
+                paths = factory.make_images(plan, factory.Config(agnes_key="k"), Path(d))
+            hashes = [p.read_bytes() for p in paths]
+        self.assertNotEqual(hashes[0], hashes[1])
+
+
 class TestUploadAndState(unittest.TestCase):
     def test_upload_video_happy_path_and_privacy(self):
         seen = {}
