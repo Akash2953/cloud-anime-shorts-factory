@@ -294,7 +294,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent)]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
             base = _cover(Image.open(img_path).convert("RGB"), zw, zh)
@@ -307,7 +307,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 proc.stdin.write(frame.tobytes())
     finally:
         proc.stdin.close()
-    err = proc.stderr.read() if proc.stderr else ""
+    err = (proc.stderr.read() if proc.stderr else b"").decode(errors="replace")
     if proc.wait() != 0:
         raise RuntimeError(f"ffmpeg video encode failed: {err[-500:]}")
     mux = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(silent), "-i", str(wav),
