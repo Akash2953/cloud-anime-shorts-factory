@@ -25,9 +25,15 @@ jobs:
       - run: python -m pytest -q
       - name: Run pipeline
         env:
+          ANTIGRAVITY_REFRESH_TOKEN: ${{ secrets.ANTIGRAVITY_REFRESH_TOKEN }}
+          ANTIGRAVITY_OAUTH_CLIENT_ID: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_ID }}
+          ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
+          ANTIGRAVITY_PROJECT_ID: ${{ vars.ANTIGRAVITY_PROJECT_ID || secrets.ANTIGRAVITY_PROJECT_ID }}
+          ANTIGRAVITY_TEXT_MODEL: ${{ vars.ANTIGRAVITY_TEXT_MODEL || 'gemini-3-flash' }}
+          ANTIGRAVITY_IMAGE_MODEL: ${{ vars.ANTIGRAVITY_IMAGE_MODEL || 'gemini-3.1-flash-image' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          CFAI_TOKEN: ${{ secrets.CFAI_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || secrets.R2_ACCOUNT_ID }}
+          OPENROUTER_IMAGE_MODEL: ${{ vars.OPENROUTER_IMAGE_MODEL || 'google/gemini-3.1-flash-image-preview' }}
+          AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
           KOKORO_VOICE: ${{ vars.KOKORO_VOICE || 'af_heart' }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
