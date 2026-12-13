@@ -1,8 +1,10 @@
 """Cloud Anime Shorts Factory — rewrite.
 
-One story per run: Antigravity OAuth (Gemini models) plans and draws the
-shots, Kokoro reads them, Pillow+ffmpeg render a 1080x1920 Short, YouTube
-uploads it. Credentials mirror the original repo's existing GH secrets.
+One story per run: OpenRouter (free models) plans the shots, Workers AI
+(FLUX) draws them, Kokoro reads them, Pillow+ffmpeg render a 1080x1920
+Short, YouTube uploads it. These are the providers whose secrets this repo
+already has — Antigravity OAuth needs a client_secret that was never stored,
+which is why the original pipeline's GH runs fell back to exactly these.
 Everything else the original had (multi-part arcs, provider fallback chains,
 repair loops, music/foley/CTA/thumbnail, word-synced captions) is deleted;
 see README "Deleted on purpose".
@@ -18,7 +20,6 @@ import random
 import subprocess
 import time
 import urllib.request
-import uuid
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -49,13 +50,13 @@ def load_dotenv(path: Path = Path(".env")) -> None:
 
 @dataclass(frozen=True)
 class Config:
-    # Antigravity OAuth (the repo's existing secrets; no separate Gemini/Agnes keys)
-    ag_refresh_token: str = ""
-    ag_client_id: str = ""
-    ag_client_secret: str = ""
-    ag_project_id: str = ""
-    text_model: str = "gemini-3-flash"
-    image_model: str = "gemini-3.1-flash-image"
+    # Existing repo secrets: OpenRouter (text) + Workers AI (images)
+    openrouter_key: str = ""
+    openrouter_models: tuple = ("nvidia/nemotron-3-ultra-550b-a55b:free",
+                                "cohere/north-mini-code:free",
+                                "google/gemma-4-26b-a4b-it:free", "openrouter/free")
+    cf_token: str = ""
+    cf_account_id: str = ""
     voice: str = "af_heart"
     shots: int = 8
     privacy: str = "public"
@@ -67,13 +68,14 @@ class Config:
 def load_config() -> Config:
     load_dotenv()
     g = lambda k, d="": os.environ.get(k, d).strip()  # noqa: E731
+    models = tuple(m.strip() for m in g("OPENROUTER_MODELS").split(",") if m.strip())
     return Config(
-        ag_refresh_token=g("ANTIGRAVITY_REFRESH_TOKEN"),
-        ag_client_id=g("ANTIGRAVITY_OAUTH_CLIENT_ID"),
-        ag_client_secret=g("ANTIGRAVITY_OAUTH_CLIENT_SECRET"),
-        ag_project_id=g("ANTIGRAVITY_PROJECT_ID"),
-        text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-3-flash") or "gemini-3-flash",
-        image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
+        openrouter_key=g("OPENROUTER_API_KEY"),
+        openrouter_models=models or ("nvidia/nemotron-3-ultra-550b-a55b:free",
+                                     "cohere/north-mini-code:free",
+                                     "google/gemma-4-26b-a4b-it:free", "openrouter/free"),
+        cf_token=g("CFAI_TOKEN"),
+        cf_account_id=g("CF_ACCOUNT_ID") or g("R2_ACCOUNT_ID"),
         voice=g("KOKORO_VOICE", "af_heart") or "af_heart",
         shots=max(3, int(g("SHOTS_PER_SHORT") or 8)),
         privacy=g("PUBLISH_PRIVACY", "public").lower(),
@@ -121,99 +123,83 @@ or price — never weather, scenery or "once upon a time". End on a resolution.
 Most shots character=false (places, objects, inserts); character shots share the character above."""
 
 
-# ------------------------------------------------- Antigravity OAuth (minimal port)
-# shortcut: fixed IDE user-agent; upgrade to the release-feed lookup if Google rejects it.
-_AG_UA = "antigravity/ide/2.5.5 darwin/arm64"
-_AG_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
-_token_cache: dict = {}
-
-
-def _ag_token(cfg: Config) -> str:
-    if _token_cache.get("refresh") == cfg.ag_refresh_token and _token_cache.get("token"):
-        return _token_cache["token"]
-    if not cfg.ag_refresh_token or not cfg.ag_client_id:
-        raise RuntimeError("ANTIGRAVITY_REFRESH_TOKEN / ANTIGRAVITY_OAUTH_CLIENT_ID not set")
-    data = {"grant_type": "refresh_token", "refresh_token": cfg.ag_refresh_token,
-            "client_id": cfg.ag_client_id}
-    if cfg.ag_client_secret:
-        data["client_secret"] = cfg.ag_client_secret
-    r = requests.post("https://oauth2.googleapis.com/token", data=data, timeout=30)
-    token = (r.json() or {}).get("access_token") if r.status_code == 200 else None
-    if not token:
-        raise RuntimeError(f"Antigravity token refresh -> {r.status_code}: {r.text[:300]}")
-    _token_cache.update(refresh=cfg.ag_refresh_token, token=token)
-    return token
-
-
-def _ag_stream(cfg: Config, model: str, request: dict, request_type: str, timeout: float) -> dict:
-    """One streamGenerateContent call; returns merged candidates body. Raises on non-200."""
-    if not cfg.ag_project_id:
-        raise RuntimeError("ANTIGRAVITY_PROJECT_ID not set")
-    r = requests.post(_AG_URL, stream=True, timeout=timeout, headers={
-        "Authorization": f"Bearer {_ag_token(cfg)}", "Content-Type": "application/json",
-        "Accept": "text/event-stream", "User-Agent": _AG_UA}, json={
-        "project": cfg.ag_project_id, "requestId": str(uuid.uuid4()), "request": request,
-        "model": model, "userAgent": "antigravity", "requestType": request_type})
-    if r.status_code != 200:
-        raise RuntimeError(f"Antigravity {model} -> {r.status_code}: {r.text[:300]}")
-    parts: list[dict] = []
-    for raw in r.iter_lines():
-        line = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw or "").strip()
-        if not line.startswith("data:") or line[5:].strip() in ("", "[DONE]"):
+# ---------------------------------------------------------------- planning (OpenRouter, text)
+def plan_story(cfg: Config) -> Plan:
+    # shortcut: free upstreams 429 when busy, so walk the model list; no per-model retry.
+    if not cfg.openrouter_key:
+        raise RuntimeError("OPENROUTER_API_KEY not set")
+    last = "no models"
+    for model in cfg.openrouter_models:
+        payload = {"model": model, "temperature": 0.9,
+                   "messages": [{"role": "user", "content": PROMPT.format(n=cfg.shots)}]}
+        try:
+            r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=300,
+                              headers={"Authorization": f"Bearer {cfg.openrouter_key}",
+                                       "Content-Type": "application/json"}, json=payload)
+        except requests.RequestException as e:
+            last = f"request failed: {e}"
+            log.warning("OpenRouter %s failed: %s", model, e)
+            continue
+        if r.status_code != 200:
+            last = f"{r.status_code}: {r.text[:200]}"
+            log.warning("OpenRouter %s -> %s", model, last)
+            continue
+        content = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        if len(content.split()) < 40:  # reasoning model spent the reply thinking
+            last = f"{model} answered only {len(content.split())} words"
             continue
         try:
-            body = json.loads(line[5:])
-        except ValueError:
-            continue
-        body = body.get("response", body) if isinstance(body, dict) else {}
-        for cand in body.get("candidates") or []:
-            parts += [p for p in (cand.get("content") or {}).get("parts") or [] if isinstance(p, dict)]
-    return {"candidates": [{"content": {"parts": parts}}]}
+            return parse_plan(content)
+        except ValueError as e:
+            last = f"{model} returned an unusable plan: {e}"
+    raise RuntimeError(f"OpenRouter planning failed: {last}")
 
 
-def _body_text(body: dict) -> str:
-    parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-    return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+# ---------------------------------------------------------------- images (Workers AI / FLUX)
+_SCHNELL = "@cf/black-forest-labs/flux-1-schnell"      # fixed 1024x1024, prompt only
+_KLEIN = "@cf/black-forest-labs/flux-2-klein-4b"       # identity edit: multipart input_image
 
 
-def plan_story(cfg: Config) -> Plan:
-    body = _ag_stream(cfg, cfg.text_model, {
-        "contents": [{"role": "user", "parts": [{"text": PROMPT.format(n=cfg.shots)}]}],
-        "generationConfig": {"temperature": 0.9}}, "agent", timeout=180)
-    return parse_plan(_body_text(body))
+def _cf_decode(resp: requests.Response, model: str) -> bytes:
+    if resp.headers.get("content-type", "").startswith("image/"):
+        return resp.content
+    result = (resp.json() or {}).get("result") or {}
+    if isinstance(result, dict):
+        if isinstance(result.get("image"), str) and result["image"]:
+            return base64.b64decode(result["image"])
+        data = result.get("data")
+        if isinstance(data, list) and data and data[0]:
+            return base64.b64decode(data[0])
+    raise RuntimeError(f"Workers AI {model} returned no image")
 
 
-# ---------------------------------------------------------------- images (Antigravity)
-def _mime(data: bytes) -> str:
-    if data[:8] == b"\x89PNG\r\n\x1a\n":
-        return "image/png"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return "image/jpeg"
+def _cf_url(cfg: Config, model: str) -> str:
+    return f"https://api.cloudflare.com/client/v4/accounts/{cfg.cf_account_id}/ai/run/{model}"
 
 
-def _ag_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    parts: list[dict] = []
-    if reference:  # identity edit of the canonical character frame
-        parts.append({"inlineData": {"mimeType": _mime(reference),
-                                     "data": base64.b64encode(reference).decode()}})
-    parts.append({"text": prompt})
-    body = _ag_stream(cfg, cfg.image_model, {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"responseModalities": ["IMAGE"],
-                             "imageConfig": {"aspectRatio": "9:16", "imageSize": "2K"}}},
-        "image_gen", timeout=300)
-    for part in (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []):
-        inline = (part.get("inlineData") or {}) if isinstance(part, dict) else {}
-        if inline.get("data"):
-            return base64.b64decode(inline["data"])
-    raise RuntimeError("Antigravity image returned no image part")
+def _cf_fresh(cfg: Config, prompt: str) -> bytes:
+    r = requests.post(_cf_url(cfg, _SCHNELL), timeout=180,
+                      headers={"Authorization": f"Bearer {cfg.cf_token}",
+                               "Content-Type": "application/json"}, json={"prompt": prompt})
+    if r.status_code != 200:
+        raise RuntimeError(f"Workers AI {_SCHNELL} -> {r.status_code}: {r.text[:300]}")
+    return _cf_decode(r, _SCHNELL)
+
+
+def _cf_edit(cfg: Config, reference: bytes, prompt: str) -> bytes:
+    r = requests.post(_cf_url(cfg, _KLEIN), timeout=240,
+                      headers={"Authorization": f"Bearer {cfg.cf_token}"},
+                      data={"prompt": prompt},
+                      files={"input_image": ("canonical.jpg", reference, "image/jpeg")})
+    if r.status_code != 200:
+        raise RuntimeError(f"Workers AI {_KLEIN} -> {r.status_code}: {r.text[:300]}")
+    return _cf_decode(r, _KLEIN)
 
 
 def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
-    """First character shot becomes the reference; later character shots edit it."""
-    if not cfg.ag_refresh_token:
-        raise RuntimeError("ANTIGRAVITY_REFRESH_TOKEN not set")
+    """First character shot becomes the reference; later character shots edit it (fresh on failure)."""
+    if not cfg.cf_token or not cfg.cf_account_id:
+        raise RuntimeError("CFAI_TOKEN / CF_ACCOUNT_ID not set")
     out_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
@@ -221,7 +207,15 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
         prompt = shot.image_prompt
         if shot.character and plan.character:
             prompt += f". Character: {plan.character}"
-        data = _ag_image(cfg, f"{prompt}. {STYLE_SUFFIX}", canon if shot.character else None)
+        full = f"{prompt}. {STYLE_SUFFIX}"
+        if shot.character and canon:
+            try:
+                data = _cf_edit(cfg, canon, full)
+            except Exception as e:  # noqa: BLE001 — edit is best-effort; signature stays in prompt
+                log.warning("image edit failed (%s); rendering fresh", e)
+                data = _cf_fresh(cfg, full)
+        else:
+            data = _cf_fresh(cfg, full)
         if shot.character and canon is None:
             canon = data
         p = out_dir / f"shot_{i:02d}.png"
