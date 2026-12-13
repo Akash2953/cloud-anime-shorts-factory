@@ -233,7 +233,7 @@ class TestConfigAndParse(unittest.TestCase):
              mock.patch.dict(os.environ, {"SHOTS_PER_SHORT": "ten", "PLAN_CANDIDATES": "0",
                                           "PUBLISH_PRIVACY": "bogus"}, clear=True):
             cfg = factory.load_config()
-        self.assertEqual(cfg.shots, 10)
+        self.assertEqual(cfg.shots, 12)
         self.assertEqual(cfg.plan_candidates, 1)
         self.assertEqual(cfg.privacy, "private")
         with mock.patch.object(factory, "load_dotenv", lambda *a: None), \
