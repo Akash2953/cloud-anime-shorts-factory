@@ -203,6 +203,19 @@ class TestCloneGuard(unittest.TestCase):
         self.assertNotEqual(hashes[0], hashes[1])
 
 
+class TestQuotaLog(unittest.TestCase):
+    def test_log_quotas_parses_buckets_and_skips_without_creds(self):
+        cfg = factory.Config(ag_refresh_token="r", ag_client_id="i", ag_project_id="p")
+        fake = SimpleNamespace(status_code=200, json=lambda: {"buckets": [
+            {"modelId": "gemini-3.1-flash-image", "remainingFraction": 0.42, "resetTime": "2026-12-13T19:16:29Z"},
+            {"modelId": "unrelated-model", "remainingFraction": 1}]})
+        with mock.patch.object(factory, "_ag_token", return_value="tok"), \
+             mock.patch.object(factory.requests, "post", return_value=fake) as post:
+            factory._log_quotas(cfg)  # must not raise on the payload shape
+        self.assertIn("retrieveUserQuota", post.call_args[0][0])
+        factory._log_quotas(factory.Config())  # no credentials: silent no-op
+
+
 class TestUploadAndState(unittest.TestCase):
     def test_upload_video_happy_path_and_privacy(self):
         seen = {}

@@ -1266,12 +1266,38 @@ def record(state: dict, path: Path, title: str, video_id: str, today: str | None
     os.replace(tmp, path)
 
 
+def _log_quotas(cfg: Config) -> None:
+    """Best-effort Code Assist quota snapshot (agent buckets per model).
+
+    NOTE: this tracks IDE/agent requests, NOT image_gen capacity — the 429
+    error text ('reset after X') remains the authoritative signal for images.
+    Costs no generation quota; failures only warn."""
+    if not (cfg.ag_refresh_token and cfg.ag_client_id and cfg.ag_project_id):
+        return
+    try:
+        r = requests.post("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+                          headers={"Authorization": f"Bearer {_ag_token(cfg)}",
+                                   "Content-Type": "application/json", "User-Agent": _AG_UA},
+                          json={"project": cfg.ag_project_id}, timeout=30)
+        if r.status_code != 200:
+            log.warning("quota check -> %d", r.status_code)
+            return
+        watch = {cfg.ag_text_model, cfg.ag_image_model, "gemini-nano-banana-3"}
+        for b in (r.json() or {}).get("buckets") or []:
+            if b.get("modelId") in watch:
+                log.info("quota %s remaining=%.2f reset=%s", b.get("modelId"),
+                         float(b.get("remainingFraction", 0)), b.get("resetTime", "?"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("quota check failed: %s", e)
+
+
 # ---------------------------------------------------------------- pipeline
 def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | None = None,
         plan_fn=plan_story, image_fn=make_images, tts_fn=None,
         out: Path = Path("output_short.mp4"), frames_dir: Path = Path("build/frames"),
         state_path: Path = Path("state.json")) -> Path:
     cfg = cfg or load_config()
+    _log_quotas(cfg)
     today = date.today().isoformat()  # captured once: guard and record must agree across midnight
     state = load_state(state_path)
     if not render_only and not plan_only and already_today(state, today):
