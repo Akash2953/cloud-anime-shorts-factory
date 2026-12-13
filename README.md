@@ -5,7 +5,7 @@ Smallest version that does the core job, mapped with graphify from the original
 `render_beat()`, `plan_shorts_detailed()`):
 
 ```
-Antigravity → OpenRouter → Agnes, for both text and images (first success wins per stage):
+Text: OpenRouter → Agnes → Antigravity · Images: Antigravity → OpenRouter → Agnes (first success wins per stage):
 plan_story() JSON title+character+shots · make_images() first character shot = canon, later ones edit it where supported
 Kokoro (local)  → narrate()      one waveform per shot, silence raises (no hole in the story)
 Pillow+ffmpeg   → render_video() Ken Burns, burned-in caption, 1080x1920/24fps + AAC → output_short.mp4
@@ -56,7 +56,7 @@ words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 ## Deleted on purpose (ponytail ultra)
 
 Multi-part arcs spanning days, Cloudflare/Workers AI and direct-Gemini endpoints
-(provider sequence is Antigravity -> OpenRouter -> Agnes for text and images),
+(text sequence OpenRouter -> Agnes -> Antigravity; images Antigravity -> OpenRouter -> Agnes),
 plan-repair loops, panel/layout expansion, foley/music/CTA/thumbnail stages, word-synced
 (faster-whisper) captions, spot-colour/genre/voice-per-genre matrices, frame-gate near-copy
 detection, resumable-upload 308 handling, the 580-test suite, and 22 of the 23 original modules.

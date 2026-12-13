@@ -1,7 +1,7 @@
 """Cloud Anime Shorts Factory — rewrite.
 
-One story per run: providers in sequence Antigravity -> OpenRouter -> Agnes
-for both text and images (one stage built per shot/plan, next on failure).
+One story per run: TEXT via OpenRouter -> Agnes -> Antigravity, IMAGES via
+Antigravity -> OpenRouter -> Agnes (first working stage wins per shot/plan).
 Kokoro reads, Pillow+ffmpeg render a 1080x1920 Short, YouTube uploads it.
 Everything else the original had (multi-part arcs, provider fallback chains,
 repair loops, music/foley/CTA/thumbnail, word-synced captions) is deleted;
@@ -392,11 +392,12 @@ def _plan_agnes(cfg: Config, prompt: str, temperature: float) -> Plan:
 
 
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
-    """Provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins."""
+    """TEXT provider sequence OpenRouter -> Agnes -> Antigravity; first usable plan wins.
+    (Antigravity last for text: its capacity is reserved for images, where it leads.)"""
     prompt = prompt or PROMPT.format(n=cfg.shots)
     errors = []
-    for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
-                     ("agnes", _plan_agnes)):
+    for name, fn in (("openrouter", _plan_openrouter), ("agnes", _plan_agnes),
+                     ("antigravity", _plan_antigravity)):
         try:
             plan = fn(cfg, prompt, temperature)
             log.info("planned via %s: %r (%d shots)", name, plan.title, len(plan.shots))
