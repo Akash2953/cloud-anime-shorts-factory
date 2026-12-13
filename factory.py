@@ -71,7 +71,7 @@ class Config:
     agnes_text_model: str = "agnes-2.5-flash"
     agnes_image_model: str = "agnes-image-2.5-flash"
     voice: str = "af_heart"
-    shots: int = 10
+    shots: int = 12
     plan_candidates: int = 3
     privacy: str = "public"
     yt_client_id: str = ""
@@ -110,7 +110,7 @@ def load_config() -> Config:
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
         voice=g("KOKORO_VOICE", "af_heart") or "af_heart",
-        shots=_int_env("SHOTS_PER_SHORT", 10, 3, 20),
+        shots=_int_env("SHOTS_PER_SHORT", 12, 3, 20),
         plan_candidates=_int_env("PLAN_CANDIDATES", 3, 1, 5),
         privacy=privacy,
         yt_client_id=g("YOUTUBE_CLIENT_ID"), yt_client_secret=g("YOUTUBE_CLIENT_SECRET"),
@@ -210,8 +210,10 @@ caused by beat 1, (3) revelation/turn, (4) payoff that clearly resolves beat 1's
 Every beat must directly cause or follow the previous one (because/then) — NEVER insert
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.", "Locked out!") to vary
 length. HARD RULE: EVERY beat is 4-14 words, no exceptions — no beat under 4 words anywhere.
-WORD BUDGET (hard, count carefully before answering): total narration 105-130 words;
-if your draft totals under 105 words, expand beats 2, 5, 8 and 10 to 12-14 words each.
+WORD BUDGET (hard): follow these per-beat word-count targets for 12 shots exactly —
+[12, 12, 5, 12, 6, 12, 4, 12, 6, 12, 5, 12] words (total 110), counting each beat as you
+write it; for a different shot count keep the same pattern (mostly 12, punches of 4-6)
+and a total of 105-130 words.
 Per beat 4-14 words; at least 4 beats of 10-14 words and at least 3 beats of 4-6 words
 (alternating lengths, never uniform, but every short beat still carries subject+action).
 Include at least 5 concrete markers in total:
@@ -374,6 +376,22 @@ def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9)
 
 REPAIR_ROUNDS = 3
 _CANDIDATE_TEMPS = (0.9, 1.15, 0.7)
+# Antigravity largely ignores temperature: rotate a concrete story seed per candidate
+# so best-of-N explores different premises instead of converging on one rut.
+_THEMES = [
+    "a lighthouse keeper who trades memories for fuel",
+    "a night baker whose ovens remember every recipe and one debt",
+    "a tram driver on route 9 who must never look at passenger 13",
+    "a clockmaker's apprentice who winds other people's lost hours",
+    "a violin maker whose varnish is mixed with a single secret ingredient",
+    "a ferry captain charging passengers one memory per crossing",
+    "a gardener on a station platform where one tree blooms backwards",
+    "a tailor who can stitch shadows onto coats, for a price",
+    "a radio host whose callers phone from the year 1962",
+    "a beekeeper whose hives hum melodies nobody taught them",
+    "a night archivist in a library that lends out finished lives",
+    "a signal operator receiving weather reports from a drowned town",
+]
 
 
 def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
@@ -404,7 +422,9 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
             log.warning("candidate generation failed (%s); keeping incumbent %r", e, best_plan.title)
             return None
     for i in range(max(1, cfg.plan_candidates)):
-        plan = generate(None, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
+        seed_prompt = (PROMPT.format(n=cfg.shots)
+                       + f"\nStory seed for THIS attempt only (ignore in repairs): {_THEMES[i % len(_THEMES)]}")
+        plan = generate(seed_prompt, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
         if plan is not None:
             consider(plan)
     log.info("best-of-%d: %s %.1f (%s)", cfg.plan_candidates, best_plan.title,
