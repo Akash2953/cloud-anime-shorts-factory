@@ -208,8 +208,10 @@ Write one ~50-second vertical anime Short as JSON only, no prose outside the JSO
 Exactly {n} shots telling ONE causal arc in 4 parts: (1) premise/stake, (2) escalation
 caused by beat 1, (3) revelation/turn, (4) payoff that clearly resolves beat 1's premise.
 Every beat must directly cause or follow the previous one (because/then) — NEVER insert
-disconnected filler fragments ("Shadows crawl.", "Run.") to vary length; every beat is
-real story of 4-14 words. WORD BUDGET (hard, count carefully): total narration 105-130 words.
+disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.", "Locked out!") to vary
+length. HARD RULE: EVERY beat is 4-14 words, no exceptions — no beat under 4 words anywhere.
+WORD BUDGET (hard, count carefully before answering): total narration 105-130 words;
+if your draft totals under 105 words, expand beats 2, 5, 8 and 10 to 12-14 words each.
 Per beat 4-14 words; at least 4 beats of 10-14 words and at least 3 beats of 4-6 words
 (alternating lengths, never uniform, but every short beat still carries subject+action).
 Include at least 5 concrete markers in total:

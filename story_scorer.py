@@ -117,11 +117,13 @@ def _pacing(beats: list[str]) -> tuple[int, str, str]:
             neigh |= _content_words(beats[i + 1]) if i + 1 < len(beats) else set()
             if not (_content_words(b) & neigh):
                 filler.append(i + 1)
+    filler_hint = ""
     if filler:
         score -= min(30, 12 * len(filler))
         notes.append(f"disconnected filler beat(s) {','.join(map(str, filler))} (<=2 words, no story link)")
-        hints.append("replace filler fragments with real story beats that cause the next beat")
-    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", hints[0] if hints else "keep runtime 38-52s and beats under 4.5s"
+        filler_hint = "replace filler fragments with real story beats that cause the next beat"
+        hints.append(filler_hint)
+    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", filler_hint or (hints[0] if hints else "keep runtime 38-52s and beats under 4.5s")
 
 
 def _burstiness(beats: list[str]) -> tuple[int, str, str]:
