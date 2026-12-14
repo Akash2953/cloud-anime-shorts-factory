@@ -53,6 +53,14 @@ Planner writes a tight causal 4-part arc (premise→escalation→revelation→pa
 the scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate
 words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 
+## Theory swipe spec
+
+`THEORY_SPEC.md` is injected into every plan prompt (once). First 10 uploads are
+Jujutsu Kaisen canon-contradiction theories (40–48s, 95–120 words, one of three
+title patterns). `parse_plan` rewrites every image prompt to symbolic G-pen ink
+plus `#B91C1C` and forces `character=false` so named faces and screenshots cannot
+reach the image models.
+
 ## Research tools (vendored, manual — not in CI)
 
 From `Jakeschincariol/youtube-agent-skill` (MIT, see `tools/LICENSE-mit.txt`):

@@ -213,6 +213,59 @@ class TestQuotaLog(unittest.TestCase):
         factory._log_quotas(factory.Config())  # no credentials: silent no-op
 
 
+class TestTheorySpec(unittest.TestCase):
+    def test_spec_file_and_planner_injection(self):
+        root = Path(__file__).resolve().parent.parent
+        text = (root / "THEORY_SPEC.md").read_text(encoding="utf-8")
+        self.assertIn("Canon-Contradiction Theory", text)
+        self.assertIn("Sukuna Was NEVER One Person", text)
+        self.assertIn("r/Jujutsushi", text)
+        self.assertIn("#B91C1C", text)
+        self.assertIn("95–120", text)
+        captured = {}
+
+        def fake_ag(cfg, prompt, temp):
+            captured["prompt"] = prompt
+            return _plan("Sukuna Was NEVER One Person", STRONG_BEATS)
+
+        with mock.patch.object(factory, "_plan_antigravity", fake_ag):
+            factory.plan_story(factory.Config())
+        self.assertIn("THEORY SPEC", captured["prompt"])
+        self.assertIn("Canon-Contradiction", captured["prompt"])
+        self.assertIn("symbolic objects", captured["prompt"])
+        self.assertNotIn("Story seed for THIS attempt only", captured["prompt"])
+        with mock.patch.object(factory, "_plan_antigravity", fake_ag):
+            factory.plan_story(factory.Config(), prompt=captured["prompt"])
+        self.assertEqual(captured["prompt"].count("THEORY SPEC"), 1)
+
+    def test_image_prompts_are_rewritten_to_symbolic_ink(self):
+        plan = factory.parse_plan(json.dumps({
+            "title": "Sukuna Was NEVER One Person",
+            "genre": "Mystery",
+            "hook_card": "NEVER ONE PERSON",
+            "character": "a pink-haired boy with tattoos",
+            "shots": [
+                {"narration": "Sukuna was never one person at all.",
+                 "image_prompt": "close-up of Sukuna's copyrighted face smiling",
+                 "character": True},
+                {"narration": "Chapter 1 already split the name in two.",
+                 "image_prompt": "anime screenshot of a shrine",
+                 "character": False},
+                {"narration": "Did Gege plan this from Chapter 1?",
+                 "image_prompt": "hands holding a split mask",
+                 "character": False},
+            ],
+        }))
+        for shot in plan.shots:
+            low = shot.image_prompt.lower()
+            self.assertIn("symbolic", low)
+            self.assertIn("#b91c1c", low)
+            self.assertNotIn("sukuna's copyrighted face", low)
+            self.assertNotIn("face smiling", low)
+            self.assertNotIn("anime screenshot of", low)
+            self.assertFalse(shot.character)
+
+
 class TestDigestInjection(unittest.TestCase):
     def test_plan_story_injects_digest_once(self):
         captured = {}

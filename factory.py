@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import random
+import re
 import subprocess
 import tempfile
 import time
@@ -210,6 +211,22 @@ def genre_preset(genre: str = "", title: str = "") -> dict:
     return {"genre": name, **preset}
 
 
+_NAMED_IP = re.compile(
+    r"\b(sukuna|gojo|megumi|yuji|itadori|nobara|geto|kenjaku|toji|mahito|nanami|"
+    r"jujutsu|byakuya|asta|anime screenshot|copyrighted|character face|face)\b",
+    re.I)
+
+
+def _safe_panel_prompt(prompt: str) -> str:
+    """Copyright gate: drop named faces/screenshots; force symbolic G-pen panels."""
+    cleaned = _NAMED_IP.sub("", prompt or "")
+    # collapse extra spaces
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return (f"original B&W G-pen ink, #B91C1C crimson spot color, symbolic objects, "
+            f"silhouettes, hands, eyes, diagrams, architecture, no character faces, "
+            f"no anime screenshots. {cleaned}").strip()
+
+
 def _derive_hook_card(beats: list) -> str:
     words = [s.narration for s in beats]
     first = (words[0].split() if words else [])[:4]
@@ -225,6 +242,7 @@ def parse_plan(text: str) -> Plan:
                   s.get("character") is True)  # strict: JSON string "false" must not become a character shot
              for s in raw_shots]
     usable = [s for s in shots if s.narration and s.image_prompt and len(s.narration.split()) <= 20]
+    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt), False) for s in usable]
     if len(usable) != len(raw_shots):
         log.warning("parse_plan dropped %d/%d unusable shot(s)", len(raw_shots) - len(usable), len(raw_shots))
     shots = usable[:20]
@@ -245,7 +263,18 @@ def parse_plan(text: str) -> Plan:
 
 
 PROMPT = """\
-Write one ~50-second vertical anime Short as JSON only, no prose outside the JSON:
+Write one 40-48 second Jujutsu Kaisen Canon-Contradiction theory Short (95-120 spoken words)
+as JSON only, no prose outside the JSON. NOT What-If fanfic, NOT shipping, NOT a power-scaling list.
+Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
+"Why Did [Character] [Contradict Canon Detail]?", or
+"What Was [Character]'s Real [Power/Identity] Before [Event]?".
+5 spoken groups mapped onto exactly {n} shots: (1) the contradiction in <=10 words,
+(2) the missed chapter/arc clue, (3) the Reddit deduction in 2 steps, (4) the twist that
+reframes a major scene, (5) one debate-trigger line ("Did Gege plan this from Chapter 1,
+or is this a reach?"). Image prompts: original B&W G-pen ink, #B91C1C crimson spot,
+symbolic objects, silhouettes, hands, eyes, diagrams, architecture only — never a
+character face, never an anime screenshot, character always false.
+{{"title": "...", "genre": "<Action|Adventure|Comedy|Drama|Fantasy|Horror|Mystery|Romance|Sci-Fi|Slice of Life>", "protagonist_gender": "<male|female|neutral>",
 {{"title": "...", "genre": "<Action|Adventure|Comedy|Drama|Fantasy|Horror|Mystery|Romance|Sci-Fi|Slice of Life>", "protagonist_gender": "<male|female|neutral>",
   "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. IT ATE MY MEMORIES>",
   "character": "<one-line appearance: age, hair, clothes>",
@@ -416,6 +445,7 @@ def _plan_agnes(cfg: Config, prompt: str, temperature: float) -> Plan:
 
 
 _digest_cache: str | None = None
+_theory_cache: str | None = None
 
 
 def _digest_style_block() -> str:
@@ -434,6 +464,19 @@ def _digest_style_block() -> str:
     return _digest_cache
 
 
+def _theory_spec_block() -> str:
+    """Swipe-file script spec; '' if the file is missing."""
+    global _theory_cache
+    if _theory_cache is not None:
+        return _theory_cache
+    try:
+        _theory_cache = (Path(__file__).parent / "THEORY_SPEC.md").read_text(encoding="utf-8").strip()
+    except OSError as e:
+        log.warning("THEORY_SPEC.md unavailable (%s); planning without theory spec", e)
+        _theory_cache = ""
+    return _theory_cache
+
+
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
     """TEXT provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins.
     (Reverted from OpenRouter-first live evidence: AG text is seconds-fast and scores
@@ -443,6 +486,10 @@ def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9)
     if block and block not in prompt:  # candidates + repairs all pass through here
         prompt += ("\n\nSTYLE DIGEST (MANGA_DIGEST.md §§2-4 — follow for image_prompt "
                    "wording, layout names, hook/SFX text):\n" + block)
+    theory = _theory_spec_block()
+    if theory and "THEORY SPEC" not in prompt:
+        prompt += ("\n\nTHEORY SPEC (THEORY_SPEC.md — Canon-Contradiction scripts; "
+                   "image_prompt = symbolic objects only):\n" + theory)
     errors = []
     for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
                      ("agnes", _plan_agnes)):
@@ -504,9 +551,7 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
             log.warning("candidate generation failed (%s); keeping incumbent %r", e, best_plan.title)
             return None
     for i in range(max(1, cfg.plan_candidates)):
-        seed_prompt = (PROMPT.format(n=cfg.shots)
-                       + f"\nStory seed for THIS attempt only (ignore in repairs): {_THEMES[i % len(_THEMES)]}")
-        plan = generate(seed_prompt, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
+        plan = generate(PROMPT.format(n=cfg.shots), _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
         if plan is not None:
             consider(plan)
     log.info("best-of-%d: %s %.1f (%s)", cfg.plan_candidates, best_plan.title,
