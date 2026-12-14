@@ -12,6 +12,7 @@ see README "Deleted on purpose".
 from __future__ import annotations
 
 import base64
+import hashlib
 import inspect
 import io
 import json
@@ -95,6 +96,7 @@ class Config:
     cf_account_id: str = ""
     cf_image_model: str = "@cf/black-forest-labs/flux-2-klein-4b"       # symbolic panels (~156 neurons/img)
     cf_hero_image_model: str = "@cf/black-forest-labs/flux-2-dev"       # Beat-1 hero only (~3k neurons/img)
+    image_cache_dir: str = ""           # load_config defaults build/image_cache (CI-persisted); "" = off (tests)
     image_api_key: str = ""             # OpenAI-compatible image endpoint (SiliconFlow Kolors free tier)
     image_api_base: str = "https://api.siliconflow.cn/v1"
     image_api_model: str = "Kwai-Kolors/Kolors"
@@ -142,6 +144,7 @@ def load_config() -> Config:
         cf_account_id=g("CF_ACCOUNT_ID"),
         cf_image_model=g("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-klein-4b",
         cf_hero_image_model=g("CF_HERO_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-dev",
+        image_cache_dir=g("IMAGE_CACHE_DIR", "build/image_cache") or "build/image_cache",
         image_api_key=g("SILICONFLOW_API_KEY") or g("IMAGE_API_KEY"),
         image_api_base=(g("IMAGE_API_BASE") or "https://api.siliconflow.cn/v1").rstrip("/"),
         image_api_model=g("IMAGE_API_MODEL") or "Kwai-Kolors/Kolors",
@@ -865,6 +868,26 @@ def _valid_image(data: bytes) -> bool:
         return False
 
 
+_sleep = time.sleep  # patchable in tests
+
+
+def _ag_image_retry(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    """Antigravity with backoff retries on SHORT-window quota rejections only (the bucket
+    refills in minutes — Dec 13 log: success landed between 429s). Long-window exhaustion
+    (reset >60m or unparseable) never retries; it latches in _shot_image_named instead."""
+    for attempt, delay in enumerate((0, 15, 45)):
+        if delay:
+            _sleep(delay)
+        try:
+            return _ag_image(cfg, prompt, reference)
+        except Exception as e:  # noqa: BLE001 — re-raise unless short-window quota
+            low = str(e).lower()
+            short = ("quota" in low or "exhausted your capacity" in low) \
+                and (_reset_minutes(low) or 999) <= 60
+            if attempt == 2 or not short:
+                raise
+
+
 def _reset_minutes(msg: str) -> int | None:
     """Parse 'reset after 69h15m40s' / '42m35s' from a quota error; None if unparseable."""
     m = re.search(r"reset after\s+(?:(\d+)h)?\s*(?:(\d+)m)?", msg or "")
@@ -883,16 +906,15 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
     Each stage is skipped when unkeyed or quota-latched. (OpenRouter removed from the image
     chain: it has no free image models, and the account carries no credits — every call 402'd.)"""
     global _ag_quota_dead, _gemini_quota_dead
-    # Spend the scarce Antigravity bucket where it matters: hero first, symbolic panels
-    # go to Cloudflare first with Antigravity as their fallback (see module history:
-    # AG capacity is a refilling bucket exhausted within days at 12 images/run).
-    ag = ("antigravity", lambda: _ag_image(cfg, prompt, reference)) if not _ag_quota_dead else None
+    # AG-first for every panel (maximize AG output): its bucket refills, short-window 429s
+    # retry with backoff (see _ag_image_retry), long-window exhaustion latches off.
+    ag = ("antigravity", lambda: _ag_image_retry(cfg, prompt, reference)) if not _ag_quota_dead else None
     gem = ("gemini", lambda: _gemini_image(cfg, prompt, reference)) \
         if (cfg.gemini_key and not _gemini_quota_dead) else None
     cf = ("cloudflare", lambda: _cf_image(cfg, prompt, reference, hero=hero)) \
         if (cfg.cf_token and cfg.cf_account_id) else None
     oai = ("openai", lambda: _openai_image(cfg, prompt, reference)) if cfg.image_api_key else None
-    ordered = [ag, gem, cf, oai] if hero else [cf, ag, gem, oai]
+    ordered = [ag, gem, cf, oai]
     stages = [s for s in ordered if s] + [("agnes", lambda: _agnes_image(cfg, prompt, reference))]
     errors = []
     for name, fn in stages:
@@ -944,6 +966,9 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     global _ag_quota_dead, _gemini_quota_dead
     _ag_quota_dead = _gemini_quota_dead = False  # fresh quota probe per run; first 429 re-latches off
     out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(cfg.image_cache_dir) if cfg.image_cache_dir else None
+    if cache_dir:
+        cache_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
     fingerprints: list[np.ndarray] = []
@@ -957,10 +982,19 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
                   + ", vertical 9:16 composition filling the frame edge to edge")
         full = f"{prompt}. {suffix}"
         data, provider, last = None, "", None
+        from_cache = False
+        cache_key = hashlib.sha256(full.encode()).hexdigest() if cache_dir else ""
+        if cache_dir and (hit := cache_dir / f"{cache_key}.png").exists():
+            try:
+                cached = hit.read_bytes()
+                if _valid_image(cached):
+                    data, provider, from_cache = cached, "cache", True
+            except OSError:
+                pass
         action = _is_action_beat(shot)
         # shortcut: retry the whole sequence once with the bare scene prompt —
         # safety filters false-positive on some suffix/character wording.
-        for attempt_prompt in dict.fromkeys([full, shot.image_prompt]):
+        for attempt_prompt in ([] if from_cache else dict.fromkeys([full, shot.image_prompt])):
             try:
                 provider, data = _shot_image_named(cfg, attempt_prompt, canon if shot.character else None,
                                                    hero=shot.character)
@@ -994,18 +1028,26 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
                     break
             if recovered:
                 provider, data, fp = recovered
+                from_cache = False
+                cache_key = hashlib.sha256(distinct_prompt.encode()).hexdigest() if cache_dir else ""
             elif action:
                 raise RuntimeError(f"shot {i + 1} is an action beat but every provider returned "
                                    f"a clone of an earlier frame (last error: {last})")
             else:
                 log.warning("DEGRADED: shot %d still a near-clone after retry; accepting", i + 1)
         fingerprints.append(fp)
-        try:  # halftone ink pass before anything touches disk/canonical reference
-            buf = io.BytesIO()
-            halftone_manga_filter(Image.open(io.BytesIO(data)).convert("RGB")).save(buf, "PNG")
-            data = buf.getvalue()
-        except Exception as e:  # noqa: BLE001 — a filter hiccup must not kill a paid generation
-            log.warning("halftone filter failed on shot %d (%s); keeping raw frame", i + 1, e)
+        if not from_cache:
+            try:  # halftone ink pass before anything touches disk/canonical reference
+                buf = io.BytesIO()
+                halftone_manga_filter(Image.open(io.BytesIO(data)).convert("RGB")).save(buf, "PNG")
+                data = buf.getvalue()
+            except Exception as e:  # noqa: BLE001 — a filter hiccup must not kill a paid generation
+                log.warning("halftone filter failed on shot %d (%s); keeping raw frame", i + 1, e)
+            if cache_dir and cache_key:
+                try:
+                    (cache_dir / f"{cache_key}.png").write_bytes(data)
+                except OSError:
+                    pass  # cache is an optimization; never fail a generation on it
         if shot.character and canon is None:
             canon = data
         p = out_dir / f"shot_{i:02d}.png"

@@ -603,10 +603,11 @@ class TestAntigravityEconomy(unittest.TestCase):
         self.assertEqual(captured["body"]["generationConfig"]["imageConfig"]["imageSize"], "1K")
 
     def test_symbolic_prefers_cloudflare_hero_prefers_antigravity(self):
+        # superseded: maximize AG output -> AG first for every panel (see TestMaxAgOutput)
         cfg = factory.Config(cf_token="t", cf_account_id="a")
         with unittest.mock.patch.object(factory, "_ag_image", return_value=self._png((200, 0, 0))), \
                 unittest.mock.patch.object(factory, "_cf_image", return_value=self._png((0, 0, 200))):
-            self.assertEqual(factory._shot_image_named(cfg, "symbolic", None)[0], "cloudflare")
+            self.assertEqual(factory._shot_image_named(cfg, "symbolic", None)[0], "antigravity")
             self.assertEqual(factory._shot_image_named(cfg, "hero", None, hero=True)[0], "antigravity")
 
     def test_short_window_429_does_not_latch(self):
@@ -615,10 +616,11 @@ class TestAntigravityEconomy(unittest.TestCase):
             calls.append(1)
             raise RuntimeError("429 exhausted your capacity reset after 42m35s")
         with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
-                unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()):
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()), \
+                unittest.mock.patch.object(factory, "_sleep", lambda s: None):
             for _ in range(3):
                 factory._shot_image(factory.Config(), "p", None)
-        self.assertEqual(len(calls), 3)  # re-probed every shot: refill windows get caught
+        self.assertEqual(len(calls), 9)  # 3 backoff attempts/shot, never latched: refill windows get caught
 
     def test_long_window_429_latches(self):
         calls = []
@@ -630,6 +632,61 @@ class TestAntigravityEconomy(unittest.TestCase):
             for _ in range(3):
                 factory._shot_image(factory.Config(), "p", None)
         self.assertEqual(len(calls), 1)
+
+
+class TestMaxAgOutput(unittest.TestCase):
+    def setUp(self):
+        factory._ag_quota_dead = False
+        factory._gemini_quota_dead = False
+
+    def _png(self, color=(30, 30, 200)):
+        import io as _io
+        buf = _io.BytesIO(); Image.new("RGB", (32, 32), color).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_short_window_429_retries_with_backoff_then_succeeds(self):
+        png = self._png()
+        attempts = []
+        def fake_ag(cfg, p, r):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise RuntimeError("429 exhausted your capacity reset after 42m35s")
+            return png
+        sleeps = []
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                unittest.mock.patch.object(factory, "_sleep", lambda s: sleeps.append(s)):
+            self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(sleeps, [15, 45])
+
+    def test_long_window_429_never_retries(self):
+        calls = []
+        def fake_ag(cfg, p, r):
+            calls.append(1)
+            raise RuntimeError("429 exhausted your capacity reset after 69h15m40s")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()), \
+                unittest.mock.patch.object(factory, "_sleep", lambda s: None):
+            factory._shot_image(factory.Config(), "p", None)
+        self.assertEqual(len(calls), 1)
+
+    def test_image_cache_hit_skips_generation(self):
+        plan = factory.Plan("T Title Here", "char", [
+            factory.Shot("First beat narration here now.", "unique panel alpha", False),
+            factory.Shot("Second beat narration follows.", "unique panel beta", False),
+        ])
+        with tempfile.TemporaryDirectory() as d:
+            cfg = factory.Config(agnes_key="k", image_cache_dir=str(Path(d) / "cache"))
+            calls = []
+            def fake_named(c, prompt, reference, exclude=(), hero=False):
+                calls.append(prompt)
+                return "agnes", self._png((len(prompt) * 37 % 255, 80, 160))
+            with unittest.mock.patch.object(factory, "_shot_image_named", side_effect=fake_named):
+                factory.make_images(plan, cfg, Path(d) / "out1")
+                n1 = len(calls)
+                factory.make_images(plan, cfg, Path(d) / "out2")
+            self.assertEqual(n1, 2)
+            self.assertEqual(len(calls), 2)  # second run served entirely from cache: zero quota
 
 
 class TestMalformedJsonTolerance(unittest.TestCase):
