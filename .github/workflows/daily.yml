@@ -45,4 +45,4 @@ jobs:
           PUBLISH_PRIVACY: ${{ vars.PUBLISH_PRIVACY || 'public' }}
         run: python main.py
       - run: |
-          if [ -f state.json ]; then git config user.name bot; git config user.email bot@users.noreply.github.com; git add -f state.json; git commit -m "state: daily short published" || true; git push; fi
+          if [ -f state.json ] || [ -f data/used_theories.json ]; then git config user.name bot; git config user.email bot@users.noreply.github.com; git add -f state.json 2>/dev/null || true; git add -f data/used_theories.json 2>/dev/null || true; git commit -m "state: daily short published" || true; git push; fi

@@ -38,11 +38,23 @@ log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
 PAUSE_S = 0.3
-W, H, FPS = 1080, 1920, 24
-STYLE_SUFFIX = ("black-and-white Japanese manga art, G-pen ink: crisp tapered lines, thick contours, "
-                "solid spot blacks, flat light-grey washes only, pure black ink on warm cream paper, "
-                "no colour whatsoever in the artwork, vertical 9:16 composition filling the frame edge "
-                "to edge, no text, no letters, no watermark, no panel borders")
+W, H, FPS = 1080, 1920, 30
+VERMILION_HEX, VERMILION = "#DA291C", (218, 41, 28)   # flat unshaded spot, theory pivot spec
+INK_101012 = (16, 16, 18)                             # 1-bit G-pen ink after halftone snap
+PAPER_CREAM = (244, 240, 230)                         # #F4F0E6 warm cream
+HERO_PANEL_STYLE = ("original heavily stylized seinen manga character illustration, recognizable iconic "
+                    "silhouette, markings, outfit and pose, crisp 1-bit black G-pen ink linework, dense "
+                    "Ben-Day halftone dot screentones, warm cream paper #F4F0E6, flat unshaded vermilion "
+                    "red #DA291C spot accents only, no soft airbrush glow, no gradients, no text, "
+                    "no speech bubbles, no watermark, no panel borders, no screenshot, no manga scan")
+SYMBOLIC_PANEL_STYLE = ("original symbolic evidence panel — objects, hands, masks, architecture, diagrams — "
+                        "crisp 1-bit black G-pen ink linework, dense Ben-Day halftone dot screentones, warm "
+                        "cream paper #F4F0E6, flat unshaded vermilion red #DA291C spot accents only, "
+                        "no soft airbrush glow, no gradients, no text, no speech bubbles, no watermark, "
+                        "no panel borders, no screenshot, no manga scan")
+STYLE_SUFFIX = (HERO_PANEL_STYLE + ", vertical 9:16 composition filling the frame edge to edge")
+BPM = 124.0
+BED_DB = -19.5                                        # beat bed level under voice (theory mix)
 
 
 # ---------------------------------------------------------------- config
@@ -83,6 +95,8 @@ class Config:
     yt_client_id: str = ""
     yt_client_secret: str = ""
     yt_refresh_token: str = ""
+    theory_fetch: bool = False          # load_config() enables from REDDIT_THEORY_FETCH (default on in prod)
+    used_theories_path: str = "data/used_theories.json"
 
 
 def load_config() -> Config:
@@ -117,6 +131,8 @@ def load_config() -> Config:
         privacy=privacy,
         yt_client_id=g("YOUTUBE_CLIENT_ID"), yt_client_secret=g("YOUTUBE_CLIENT_SECRET"),
         yt_refresh_token=g("YOUTUBE_REFRESH_TOKEN"),
+        theory_fetch=g("REDDIT_THEORY_FETCH", "1").lower() not in ("0", "false", "off", "no"),
+        used_theories_path=g("USED_THEORIES_PATH", "data/used_theories.json") or "data/used_theories.json",
     )
 
 
@@ -136,6 +152,7 @@ class Plan:
     genre: str = ""       # one of GENRE_PRESETS top-10 (preset drives color/particles/music)
     hook_card: str = ""   # 3-5 word UPPERCASE frame-1 flash card
     protagonist_gender: str = "neutral"  # male | female | neutral (drives narrator voice)
+    source_id: str = ""   # reddit/curated theory id this plan was built from (deduped in data/used_theories.json)
 
 
 # Top-10 famous anime genres (2026 Japan survey top genres, adapted: Horror/Sci-Fi retained,
@@ -200,7 +217,16 @@ def voice_for_plan(plan: Plan, cfg: Config) -> str:
     return VOICE_MAP.get((genre, gender), "af_heart")
 
 
+_THEORY_TITLE = re.compile(r"\bwas never\b|\bwhy (did|is|was)\b.*\?|\bwhat was\b.*\breal\b.*\bbefore\b", re.I)
+
+
+def is_theory_title(title: str) -> bool:
+    return bool(_THEORY_TITLE.search(title or ""))
+
+
 def genre_preset(genre: str = "", title: str = "") -> dict:
+    if is_theory_title(title):  # theory pivot: fixed vermilion + 124 BPM beat, whatever the legacy genre
+        return {"genre": "Mystery", "spot": VERMILION_HEX, "particles": "sparks", "mood": "theory"}
     name = next((k for k in GENRE_PRESETS if k.lower() == (genre or "").strip().lower()), "")
     if not name:
         name = infer_genre(title)
@@ -217,14 +243,12 @@ _NAMED_IP = re.compile(
     re.I)
 
 
-def _safe_panel_prompt(prompt: str) -> str:
-    """Copyright gate: drop named faces/screenshots; force symbolic G-pen panels."""
-    cleaned = _NAMED_IP.sub("", prompt or "")
-    # collapse extra spaces
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return (f"original B&W G-pen ink, #B91C1C crimson spot color, symbolic objects, "
-            f"silhouettes, hands, eyes, diagrams, architecture, no character faces, "
-            f"no anime screenshots. {cleaned}").strip()
+def _safe_panel_prompt(prompt: str, hero: bool = False) -> str:
+    """Hybrid gate: panel 1 = original stylized character (silhouette, never a named face);
+    panels 2+ = symbolic objects only. Named IP and screenshot/scan wording always stripped."""
+    cleaned = re.sub(r"\s+", " ", _NAMED_IP.sub("", prompt or "")).strip(" .")
+    style = HERO_PANEL_STYLE if hero else SYMBOLIC_PANEL_STYLE
+    return f"{style}. {cleaned}" if cleaned else style
 
 
 def _derive_hook_card(beats: list) -> str:
@@ -242,7 +266,9 @@ def parse_plan(text: str) -> Plan:
                   s.get("character") is True)  # strict: JSON string "false" must not become a character shot
              for s in raw_shots]
     usable = [s for s in shots if s.narration and s.image_prompt and len(s.narration.split()) <= 20]
-    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt), False) for s in usable]
+    # hybrid visuals: shot 1 is the stylized character panel, every later panel symbolic evidence
+    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt, hero=(i == 0)), i == 0)
+              for i, s in enumerate(usable)]
     if len(usable) != len(raw_shots):
         log.warning("parse_plan dropped %d/%d unusable shot(s)", len(raw_shots) - len(usable), len(raw_shots))
     shots = usable[:20]
@@ -259,52 +285,54 @@ def parse_plan(text: str) -> Plan:
     gender = str(data.get("protagonist_gender", "")).strip().lower()
     if gender not in ("male", "female", "neutral"):
         gender = "neutral"
-    return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card, gender)
+    return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card, gender,
+                str(data.get("source_id") or data.get("theory_id") or "").strip())
 
 
 PROMPT = """\
-Write one 40-48 second Jujutsu Kaisen Canon-Contradiction theory Short (95-120 spoken words)
+Write one 40-45 second Jujutsu Kaisen Canon-Contradiction theory Short (95-115 spoken words)
 as JSON only, no prose outside the JSON. NOT What-If fanfic, NOT shipping, NOT a power-scaling list.
 Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 "Why Did [Character] [Contradict Canon Detail]?", or
 "What Was [Character]'s Real [Power/Identity] Before [Event]?".
-5 spoken groups mapped onto exactly {n} shots: (1) the contradiction in <=10 words,
-(2) the missed chapter/arc clue, (3) the Reddit deduction in 2 steps, (4) the twist that
-reframes a major scene, (5) one debate-trigger line ("Did Gege plan this from Chapter 1,
-or is this a reach?"). Image prompts: original B&W G-pen ink, #B91C1C crimson spot,
-symbolic objects, silhouettes, hands, eyes, diagrams, architecture only — never a
-character face, never an anime screenshot, character always false.
-{{"title": "...", "genre": "<Action|Adventure|Comedy|Drama|Fantasy|Horror|Mystery|Romance|Sci-Fi|Slice of Life>", "protagonist_gender": "<male|female|neutral>",
-{{"title": "...", "genre": "<Action|Adventure|Comedy|Drama|Fantasy|Horror|Mystery|Romance|Sci-Fi|Slice of Life>", "protagonist_gender": "<male|female|neutral>",
-  "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. IT ATE MY MEMORIES>",
-  "character": "<one-line appearance: age, hair, clothes>",
-  "shots": [{{"narration": "<1-2 short spoken sentences, 3-13 words per beat; vary lengths: some 3-6 word punches, some 10-13 word beats>",
-               "image_prompt": "<concrete scene, place, action, objects>",
+5 spoken groups mapped onto exactly {n} shots in this order:
+  Beat 1 (0-3.2s): blunt canon contradiction in <=10 words, naming the title subject.
+  Beat 2 (3.2-13s): the specific canon evidence everyone missed (digit chapter, named place/scene).
+  Beat 3 (13-24.5s): the Reddit theory's core deduction in 2 sharp steps ("Step one... Step two...").
+  Beat 4 (24.5-37.5s): the twist/implication reframing a major scene, ending with 3 rapid punchlines.
+  Beat 5 (37.5-42s): ONE debate-trigger line ("Did Gege plan this from Chapter 1, or is this a reach?")
+  that repeats a content word from beat 1.
+{{"title": "...", "genre": "Mystery", "protagonist_gender": "<male|female|neutral>",
+  "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. NEVER ONE PERSON>",
+  "character": "<one-line original appearance: iconic silhouette, markings, outfit, pose>",
+  "source_id": "<reddit/curated theory id from the THEORY SOURCE block, or empty>",
+  "shots": [{{"narration": "<1-2 short spoken sentences>",
+               "image_prompt": "<scene>",
                "character": true/false}}]}}
-Exactly {n} shots telling ONE causal arc in 4 parts: (1) premise/stake, (2) escalation
-caused by beat 1, (3) revelation/turn, (4) payoff that clearly resolves beat 1's premise.
-Every beat must directly cause or follow the previous one (because/then) — NEVER insert
-disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.", "Locked out!") to vary
-length. HARD RULE: EVERY beat is 4-14 words, no exceptions — no beat under 4 words anywhere.
-WORD BUDGET (hard): follow these per-beat word-count targets for 12 shots exactly —
-[7, 14, 4, 12, 5, 14, 4, 13, 5, 14, 6, 12] words (total 110), counting each beat as you
-write it; vary lengths this much (uniform 12-word beats read as machine prose); for a
-different shot count keep the same spread (4-14) and a total of 105-130 words.
-Per beat 4-14 words; at least 4 beats of 10-14 words and at least 3 beats of 4-6 words
-(alternating lengths, never uniform, but every short beat still carries subject+action).
+Hybrid images: shot 1 ONLY = original heavily stylized seinen manga character illustration
+(iconic silhouette/markings/outfit/pose from the character line, 1-bit G-pen ink, dense Ben-Day
+halftone, warm cream #F4F0E6, flat vermilion #DA291C spot accents only, no airbrush glow,
+no gradients, no text, no speech bubbles, never a screenshot or scan, character=true).
+Every later shot = symbolic evidence panel (objects, hands, masks, architecture, diagrams,
+one wide eye strip), same style, character=false. Never name copyrighted characters in
+image_prompt; describe silhouettes, clothing and markings instead. Every image_prompt is a
+DISTINCT composition — never repeat portrait framing.
+Exactly {n} shots, every beat directly causing the next (because/then) — NEVER insert
+disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.") to vary length.
+HARD RULE: every beat is 4-12 words, no exceptions, and shot 1 is <=10 words.
+WORD BUDGET (hard): for 12 shots use exactly these per-shot targets —
+[8, 12, 6, 12, 6, 12, 5, 12, 5, 12, 4, 11] words (total 105), counting each beat as you
+write it; group targets: beat1 ~8, beat2 ~26 (shots 2-3), beat3 ~30 (shots 4-6),
+beat4 ~34 (shots 7-10, last three are the punchlines), beat5 ~11 (shots 11-12).
+For a different shot count keep 4-12 words/shot and a total of 95-115 words.
+Beat 4's three punchlines are 4-6 words each but still carry subject+action.
 Include at least 5 concrete markers in total:
 digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named places.
-Shot 1 (5-11 words) must open on the stake — a person against one broken rule or price —
-with a tension word (never, gone, sold, locked, missing...) in its first 5 words and a
-recognizable hook formula (The Warning: "Never..."; The Statistic: a digit-led claim;
-The Mistake; The Question; The Clock/deadline; Before and After), then a
-title content word; never weather, scenery or "once upon a time". The final beat must
-repeat a content word from beat 1. Lock ONE point of view (all I/my or all she/he) across
-every beat. End on a resolution.
-Most shots character=false (places, objects, inserts); character shots share the character above.
-Every image_prompt must describe a DISTINCT scene/composition/pose — never repeat the same
-portrait framing on multiple beats; action beats (grab/rip/open/run/shatter...) need their
-own action framing. Use natural contractions (don't, can't, didn't, couldn't, won't, I'd)
+Shot 1 (<=10 words) states the contradiction bluntly with a tension word (never, missing,
+wrong, impossible...) in its first 5 words, names the title subject, and never opens with
+weather, scenery or "once upon a time". The final beat repeats a content word from beat 1.
+Lock ONE point of view (all I/my or all she/he) across every beat. End on the debate trigger.
+Use natural contractions (don't, can't, didn't, couldn't, won't, I'd)
 at least 2-3 times across the script so narration sounds spoken, not formal prose.
 CONSISTENCY CHECK before answering: verify physical and plot consistency across beats —
 no impossible details (a headless passenger smiling), a character's state (voiceless,
@@ -523,13 +551,30 @@ _THEMES = [
 ]
 
 
-def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
+def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[Plan, dict]:
     """Best-of-N candidates scored locally, then score-guided repair rounds.
 
     gen_fn(prompt|None, temperature) -> Plan; defaults to the real provider chain.
     Returns (best_plan, best_score). Repair triggers while overall < 75 or any
     dimension < 60, injecting the weakest dimension's detail + fix_hint.
+    When cfg.theory_fetch is on (prod load_config), one deduped Reddit/curated
+    theory is selected once and injected into every candidate/repair prompt.
     """
+    if theory is None and cfg.theory_fetch:
+        try:
+            from reddit_theories import select_theory, theory_prompt_block
+            theory = select_theory(Path(cfg.used_theories_path))
+            log.info("theory source: r/%s %r", theory.get("subreddit"), theory.get("title"))
+        except Exception as e:  # noqa: BLE001 — source failure must never block planning
+            log.warning("theory fetch failed (%s); planning ungrounded", e)
+            theory = None
+    theory_block = ""
+    if theory:
+        try:
+            from reddit_theories import theory_prompt_block
+            theory_block = theory_prompt_block(theory)
+        except Exception:  # noqa: BLE001
+            theory_block = ""
     gen_fn = gen_fn or (lambda prompt, temp: plan_story(cfg, prompt, temp))
     best_plan, best_score = None, None
     def _rank(s: dict) -> tuple:
@@ -551,7 +596,7 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
             log.warning("candidate generation failed (%s); keeping incumbent %r", e, best_plan.title)
             return None
     for i in range(max(1, cfg.plan_candidates)):
-        plan = generate(PROMPT.format(n=cfg.shots), _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
+        plan = generate(PROMPT.format(n=cfg.shots) + theory_block, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
         if plan is not None:
             consider(plan)
     log.info("best-of-%d: %s %.1f (%s)", cfg.plan_candidates, best_plan.title,
@@ -565,7 +610,7 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
                    for name, d in sorted(best_score["dimensions"].items(), key=lambda kv: kv[1]["score"])
                    if d["score"] < 75]
         repair_prompt = (
-            PROMPT.format(n=cfg.shots)
+            PROMPT.format(n=cfg.shots) + theory_block
             + f"\nPrevious draft scored {best_score['overall']:.1f} ({best_score['verdict']}). "
               f"WEAKEST: {weak} ({wd['score']}/100) — {wd['detail']}. Fix: {wd['fix_hint']}. "
               "ALL failing checks:\n- " + "\n- ".join(failing) + "\n"
@@ -576,6 +621,8 @@ def improve_plan(cfg: Config, gen_fn=None) -> tuple[Plan, dict]:
             consider(plan)
         log.info("repair %d: %s %.1f (%s), weakest %s", repairs, best_plan.title,
                  best_score["overall"], best_score["verdict"], best_score["weakest"])
+    if theory and best_plan is not None and not best_plan.source_id:
+        best_plan.source_id = str(theory.get("id") or "")  # run() marks it used after a good render
     return best_plan, best_score
 
 
@@ -749,6 +796,12 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
             else:
                 log.warning("DEGRADED: shot %d still a near-clone after retry; accepting", i + 1)
         fingerprints.append(fp)
+        try:  # halftone ink pass before anything touches disk/canonical reference
+            buf = io.BytesIO()
+            halftone_manga_filter(Image.open(io.BytesIO(data)).convert("RGB")).save(buf, "PNG")
+            data = buf.getvalue()
+        except Exception as e:  # noqa: BLE001 — a filter hiccup must not kill a paid generation
+            log.warning("halftone filter failed on shot %d (%s); keeping raw frame", i + 1, e)
         if shot.character and canon is None:
             canon = data
         p = out_dir / f"shot_{i:02d}.png"
@@ -850,6 +903,31 @@ def build_track(clips: list[np.ndarray]) -> tuple[np.ndarray, list[float]]:
 
 
 # ---------------------------------------------------------------- mandatory mix (music bed + foley)
+def _rhythm_layer(n: int, t: np.ndarray, seed: int = 7) -> np.ndarray:
+    """124 BPM taiko/synth grid: thud on every beat, tick offbeat, 8th-note dark bassline.
+    Beat = 60/124s; deterministic. Amplitude kept modest — build_mix sets the final level."""
+    beat = 60.0 / BPM
+    step = beat / 2
+    layer = np.zeros(n, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    bass = (73.4, 73.4, 110.0, 73.4, 98.0, 73.4, 130.8, 110.0)  # D-minor 8th pattern
+    for k, start in enumerate(np.arange(0, n / SAMPLE_RATE, step)):
+        s0 = int(start * SAMPLE_RATE)
+        if s0 >= n:
+            break
+        seg_n = min(n - s0, int(0.24 * SAMPLE_RATE))
+        seg_t = np.arange(seg_n) / SAMPLE_RATE
+        f = bass[k % len(bass)]
+        layer[s0:s0 + seg_n] += (np.sin(2 * np.pi * f * seg_t)
+                                 + 0.35 * np.sin(2 * np.pi * f * 2 * seg_t)) * np.exp(-seg_t * 9) * 0.5
+        if k % 2 == 0:  # taiko thud on the beat
+            layer[s0:s0 + seg_n] += (np.sin(2 * np.pi * (52 + 90 * np.exp(-seg_t * 30)) * seg_t)
+                                     * np.exp(-seg_t * 14) * 0.9)
+        else:           # tick offbeat
+            layer[s0:s0 + seg_n] += rng.standard_normal(seg_n) * np.exp(-seg_t * 120) * 0.12
+    return layer
+
+
 def synth_bed(mood: str, duration_s: float) -> np.ndarray:
     """Synthesized mood bed (no licensed files). Deterministic."""
     n = max(1, int(duration_s * SAMPLE_RATE))
@@ -885,6 +963,10 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
             seg = t[start:start + SAMPLE_RATE // 2] - (start / SAMPLE_RATE)
             if len(seg):
                 bed[start:start + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 5) * 0.25
+    if mood == "theory":  # theory pivot: the 124 BPM grid IS the bed (dark synth pulse + bassline)
+        bed = _rhythm_layer(n, t) * 1.4 + sum(np.sin(2 * np.pi * f * t) for f in (110.0, 220.0, 293.7)) * 0.10
+    else:                 # legacy moods keep their pad, now locked to the same 124 BPM grid
+        bed = bed + _rhythm_layer(n, t) * 0.55
     if duration_s > 1:  # 0.5s fade in/out so the bed never clicks on/off
         bed = bed * np.minimum(1.0, np.minimum(t / 0.5, np.maximum(0.0, duration_s - t) / 0.5))
     peak = float(np.abs(bed).max()) if bed.size else 0.0
@@ -913,6 +995,8 @@ def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.nda
         thud = np.sin(2 * np.pi * (base_freq - 120 * tt) * tt) * np.exp(-tt * 22)
         amp = 1.0 if i == climax_idx else amps[i % len(amps)]
         add(start, thud * amp)
+        click = np.diff(np.pad(rng.standard_normal(int(0.03 * SAMPLE_RATE)), (1, 0)))  # shutter click
+        add(start, click * np.exp(-np.arange(len(click)) / (0.006 * SAMPLE_RATE)) * amp * 0.8)
         if i % 2 == 0:                           # ink-brush burst only on alternate beats
             add(start, burst * amp * 0.7)
     if climax_idx is not None and 0 <= climax_idx < len(starts):
@@ -921,13 +1005,31 @@ def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.nda
     return out.astype(np.float32)
 
 
-def _duck_gain(voice: np.ndarray, bed: np.ndarray, drop_db: float = -26.0) -> float:
-    """Gain putting bed RMS `drop_db` dB under voice RMS (spec: -24 to -26 dB)."""
+def _duck_gain(voice: np.ndarray, bed: np.ndarray, drop_db: float = BED_DB) -> float:
+    """Gain putting bed RMS `drop_db` dB under voice RMS (theory mix: -19.5 dB)."""
     vr = float(np.sqrt(np.mean(voice.astype(np.float64) ** 2))) if voice.size else 0.0
     br = float(np.sqrt(np.mean(bed.astype(np.float64) ** 2))) if bed.size else 0.0
     if vr == 0 or br == 0:
         return 0.0
     return vr * (10 ** (drop_db / 20)) / br
+
+
+def _sidechain(bed: np.ndarray, voice: np.ndarray, strength: float = 0.55) -> np.ndarray:
+    """Envelope-driven ducking: bed pulled down while voice speaks, recovering in pauses.
+    Env = smoothed |voice| (2048-sample window), normalized by its 95th percentile."""
+    bed = np.asarray(bed, dtype=np.float64)
+    v = np.abs(np.asarray(voice, dtype=np.float64))
+    if v.size == 0 or not float(v.max(initial=0)):
+        return bed.copy()
+    if v.size < bed.size:
+        v = np.pad(v, (0, bed.size - v.size))
+    v = v[:bed.size]
+    win = 2048
+    env = np.convolve(v, np.ones(win) / win, mode="same")
+    ref = float(np.percentile(env, 95)) or 1.0
+    gain = 1.0 - strength * np.clip(env / ref, 0.0, 1.0)
+    gain = np.convolve(gain, np.ones(win // 4) / (win // 4), mode="same")  # smooth gain changes
+    return bed * gain
 
 
 def _climax_index(clips: list[np.ndarray]) -> int | None:
@@ -947,16 +1049,15 @@ def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[floa
     bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)  # synth_bed(s) can be 1 sample short
     foley = synth_foley(durations, _climax_index(clips))
     foley = np.pad(foley, (0, max(0, n - len(foley))))[:n].astype(np.float64)
-    gain = _duck_gain(voice, bed)
+    bed_sc = _sidechain(bed, voice)  # duck under speech, swell in the 0.3s pauses
+    gain = _duck_gain(voice, bed_sc)
     if gain <= 0:
         raise RuntimeError("build_mix: ducking gain is zero (silent voice or bed)")
-    mixed = voice + bed * gain + foley * 0.6
+    mixed = voice + bed_sc * gain + foley * 0.6
     _rms = lambda x: float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0  # noqa: E731
-    measured_db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
-    log.info("mix measured: bed %.1fdB under speech (target -26dB)", measured_db)
-    peak = float(np.abs(mixed).max()) if mixed.size else 0.0
-    if peak > 0:
-        mixed *= 0.89 / peak
+    measured_db = 20 * np.log10((_rms(bed_sc * gain) + 1e-12) / (_rms(voice) + 1e-12))
+    log.info("mix measured: bed %.1fdB under speech (target %.1fdB, sidechained)", measured_db, BED_DB)
+    mixed = np.tanh(mixed * 1.15) * 0.89  # soft limiter: glue peaks, never clip
     return mixed.astype(np.float32), durations
 
 
@@ -1000,14 +1101,10 @@ def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> lis
     return lines
 
 
-def _ink_panel(img: Image.Image) -> Image.Image:
-    """PURE B&W ink with screentone (upstream prep.py method): detail areas
-    (high local gradient: lines/hatching) hard-thresholded; flat areas become a
-    45° AM dot screen (cell ~8px @1080, coverage capped 62%, >84% solid black).
-    Output is pure black/white dots on paper — no continuous grey, no spot tint
-    (spot is UI/FX only: hook card, divider bars, particles, katakana, end bar)."""
-    from PIL import ImageOps
-    arr = np.asarray(ImageOps.autocontrast(img.convert("L"), cutoff=1)).astype(np.float32)
+def _screen_mask(arr: np.ndarray) -> np.ndarray:
+    """45° AM Ben-Day screen (upstream prep.py method): detail areas (high local
+    gradient: lines/hatching) hard-thresholded; flat areas become dots (cell ~8px
+    @1080, coverage capped 62%, >84% solid). True = ink."""
     h, w = arr.shape
     gx = np.abs(np.diff(arr, axis=1, append=arr[:, -1:]))
     gy = np.abs(np.diff(arr, axis=0, append=arr[-1:, :]))
@@ -1023,10 +1120,34 @@ def _ink_panel(img: Image.Image) -> Image.Image:
     dist = np.sqrt((u - cell / 2) ** 2 + (v - cell / 2) ** 2)
     cov = np.clip(darkness, 0, 0.62)
     dots = dist < (cell * np.sqrt(cov / np.pi))
-    flat_out = np.where(darkness > 0.84, 0, np.where(dots, 0, 255))
-    detail_out = np.where(arr < 128, 0, 255)
-    out = np.where(detail, detail_out, flat_out)
-    return Image.fromarray(out.astype(np.uint8), mode="L").convert("RGB")  # R==G==B by construction
+    flat_ink = (darkness > 0.84) | dots
+    return np.where(detail, arr < 128, flat_ink)
+
+
+def _ink_panel(img: Image.Image) -> Image.Image:
+    """Legacy pure B&W screen output (tests/tools); the renderer uses halftone_manga_filter."""
+    from PIL import ImageOps
+    arr = np.asarray(ImageOps.autocontrast(img.convert("L"), cutoff=1)).astype(np.float32)
+    out = np.where(_screen_mask(arr), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="L").convert("RGB")  # R==G==B by construction
+
+
+def halftone_manga_filter(img: Image.Image) -> Image.Image:
+    """Deterministic theory-pivot ink pass on every generated PNG before rendering:
+    luminance snapped through the 45° Ben-Day screen into 1-bit ink #101012 on cream
+    #F4F0E6 paper; saturated red pixels snapped flat to unshaded vermilion #DA291C.
+    No continuous grey, no gradients, no airbrush colours survive."""
+    from PIL import ImageOps
+    rgb = np.asarray(img.convert("RGB")).astype(np.int16)
+    arr = np.asarray(ImageOps.autocontrast(img.convert("L"), cutoff=1)).astype(np.float32)
+    ink = _screen_mask(arr)
+    red = ((rgb[:, :, 0] > 90) & (rgb[:, :, 0] - rgb[:, :, 1] > 45)
+           & (rgb[:, :, 0] - rgb[:, :, 2] > 45))
+    out = np.empty((*ink.shape, 3), dtype=np.uint8)
+    out[:, :] = PAPER_CREAM
+    out[ink] = INK_101012
+    out[red] = VERMILION
+    return Image.fromarray(out, mode="RGB")
 
 
 def _font_jp(size: int):
@@ -1045,15 +1166,16 @@ def _font_jp(size: int):
     return _font(size), False
 
 
-SFX_WORDS = ["ドンッ", "バンッ", "ザッ", "ピタッ"]
-SFX_LATIN = ["DON!", "BANG!", "ZAT!", "PITA!"]
+SFX_WORDS = ["ドンッ", "ゴゴゴ", "ドクン", "バシッ", "ギロッ", "ピピッ"]
+SFX_LATIN = ["DON!", "GOGO!", "DOKUN!", "BASHI!", "GIRO!", "PIPI!"]
 
 
 def _sfx_for(i: int, n: int) -> str | None:
-    """Katakana SFX on 3-4 impact beats only (intro / mid / climax), never every beat."""
-    if n <= 2 or i not in {0, n // 2, n - 2}:
+    """Katakana SFX stamps on cut timestamps: opener, group boundaries, climax, finale."""
+    if n <= 2:
         return None
-    return SFX_WORDS[[idx for idx in (0, n // 2, n - 2)].index(i) % len(SFX_WORDS)]
+    hits = sorted({0, n // 2, max(0, n - 3), n - 2, n - 1})
+    return SFX_WORDS[hits.index(i) % len(SFX_WORDS)] if i in hits else None
 
 
 def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, scale: float = 1.0) -> None:
@@ -1085,26 +1207,87 @@ def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, sc
 
 
 def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
-    """Full-width manga page layouts per beat. Returns [(kind, (x0,y0,x1,y1), frame_offset)].
-    Outer margins 32-40px at 1080 wide; offset 1 = next beat's image (intro montage only)."""
+    """KOMA ONE-style page choreography mapped onto the shot sequence (1080x1920-native,
+    scaled). Returns [(kind, (x0,y0,x1,y1), frame_offset)]; offset 1 = next beat's image.
+    Progress p=i/(n-1) selects the page: 0 opener · <0.31 progressive build (slam A, B1 +
+    dashed preview -> exploding B2 -> slanted C) · <0.58 strip stack + spotlight ·
+    <0.89 contact sheets + eye-strip slam · climax 3x3 burst · finale book spread."""
     margin = max(6, int(Wd * 36 / 1080))
     top = int(Hd * 230 / 1920)
     pw = Wd - 2 * margin
     gutter = max(4, int(Wd * 24 / 1080))
-    if i == 0 and n > 1:  # intro_montage: two stacked panels, BELOW the flash card (y230-300)
-        card_h = int(Hd * 70 / 1920)
-        top0 = top + card_h + gutter
-        h1, h2 = int(Hd * 0.26), int(Hd * 0.16)  # sized so panel bottoms stay above the divider bar
-        return [("intro_main", (margin, top0, margin + pw, top0 + h1), 0),
-                ("intro_second", (margin, top0 + h1 + gutter, margin + pw, top0 + h1 + gutter + h2), 1)]
-    if i == n - 1 and n > 1:  # closing beat (end bar drawn by caller)
-        return [("closing", (margin, top, margin + pw, top + int(Hd * 0.36)), 0)]
-    if i == n - 2 and n > 2:  # impact_beam_cut (climax)
-        return [("impact", (margin, top, margin + pw, top + int(Hd * 0.51)), 0)]
-    if i == n // 2 and n > 2:  # speedline_eye_strip
+    card_h = int(Hd * 70 / 1920)
+    top0 = top + card_h + gutter  # first page starts below the frame-1 flash card
+    p = i / max(1, n - 1)
+    if i == 0 and n > 1:  # Page 1: asymmetric right-leaning hero + vertical left-margin strip
+        strip_w = int(pw * 0.16)
+        hx0 = margin + strip_w + gutter // 2
+        return [("hero", (hx0, top0, margin + pw, top0 + int(Hd * 0.42)), 0),
+                ("margin_strip", (margin, top0, margin + strip_w, top0 + int(Hd * 0.42)), 1)]
+    if i == n - 1 and n > 1:  # Pages 6-7: open two-page book spread (spine/page numbers in caller)
+        mid = margin + pw // 2
+        hgt = top + int(Hd * 0.38)
+        return [("page_left", (margin, top, mid - gutter // 2, hgt), 0),
+                ("page_right", (mid + gutter // 2, top, margin + pw, hgt), 0)]
+    if i == n - 2 and n > 2:  # Page 5 climax: 3 rapid punchlines over a 3x3 contact-sheet burst
+        cell_w, cell_h = (pw - 2 * gutter) // 3, (int(Hd * 0.51) - 2 * gutter) // 3
+        out = []
+        for r in range(3):
+            for c in range(3):
+                x0 = margin + c * (cell_w + gutter)
+                y0 = top + r * (cell_h + gutter)
+                out.append(("impact" if (r, c) == (0, 0) else "burst",
+                            (x0, y0, min(margin + pw, x0 + cell_w), y0 + cell_h), 0))
+        return out
+    if p < 0.31:  # Page 2 progressive build: beat index within the segment picks the sub-step
+        seg_len = max(1, int(round(0.31 * (n - 1))))
+        step = min(2, (3 * max(0, i - 1)) // seg_len)
+        if step == 0:  # slam A (top) -> B1 (mid-left) + dashed ... preview box
+            hA = int(Hd * 0.24)
+            bw = int(pw * 0.48)
+            by = top + hA + gutter
+            return [("hero", (margin, top, margin + pw, top + hA), 0),
+                    ("slanted", (margin, by, margin + bw, by + int(Hd * 0.20)), 0),
+                    ("preview", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.20)), 0)]
+        if step == 1:  # preview explodes into B2: mid pair
+            bw = int(pw * 0.48)
+            by = top + gutter
+            return [("slanted", (margin, by, margin + bw, by + int(Hd * 0.24)), 0),
+                    ("hero", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.24)), 0)]
+        # slide in C with the diagonal slanted gutter (drawn by caller)
+        return [("hero", (margin, top, margin + pw, top + int(Hd * 0.20)), 0),
+                ("slanted", (margin, top + int(Hd * 0.20) + gutter, margin + pw, top + int(Hd * 0.44)), 0)]
+    if i == n // 2 and n > 2:  # Page 4 slam (checked before strip stack): top pair + eye strip
+        pair_h = int(Hd * 0.17)
+        bw = int(pw * 0.55)
         y = int(Hd * 0.34)
-        return [("eyestrip", (margin, y, margin + pw, y + int(Hd * 0.20)), 0)]
-    return [("hero", (margin, top, margin + pw, top + int(Hd * 0.51)), 0)]
+        return [("hero", (margin, top, margin + bw, top + pair_h), 0),
+                ("slanted", (margin + bw + gutter, top, margin + pw, top + pair_h + int(Hd * 0.04)), 0),
+                ("eyestrip", (margin, y, margin + pw, y + int(Hd * 0.20)), 0)]
+    if p < 0.58 and n > 3:  # Page 3 strip stack: strips accumulate, then a circular spotlight
+        seg_i = i - int(0.31 * (n - 1))
+        strips = min(3, 1 + max(0, seg_i))
+        sh = int(Hd * 0.15)
+        out = [("hero", (margin, top + k * (sh + gutter), margin + pw, top + (k + 1) * sh + k * gutter), 0)
+               for k in range(strips)]
+        if seg_i >= 2:  # circular spotlight panel: swap the 3rd strip for a circle, stay above the divider
+            out = out[:2]
+            d = int(min(pw * 0.62, Hd * 0.20))
+            cx = margin + pw // 2
+            y0 = top + 2 * (sh + gutter) + gutter
+            out.append(("spotlight", (cx - d // 2, y0, cx + d // 2, y0 + d), 0))
+        return out
+    # Page 4 contact sheet: pre-climax beats build a 2x2 grid tile by tile (same image cropped per tile)
+    cw, ch = pw // 2 - gutter // 2, int(Hd * 0.24)
+    tiles = [("hero", (margin, top, margin + cw, top + ch), 0),
+             ("slanted", (margin + cw + gutter, top, margin + pw, top + ch), 0),
+             ("hero", (margin, top + ch + gutter, margin + cw, top + 2 * ch + gutter), 0),
+             ("slanted", (margin + cw + gutter, top + ch + gutter, margin + pw, top + 2 * ch + gutter), 0)]
+    shown = 2 + (i % 2)  # alternate 2-tile / 4-tile builds so successive beats differ
+    if shown == 2:  # stretch the pair to fill the page instead of leaving a blank lower half
+        tall = int(Hd * 0.40)
+        return [(k, (r[0], r[1], r[2], r[1] + tall), o) for k, r, o in tiles[:2]]
+    return tiles[:shown]
 
 
 def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, frame_i: int, seed: int) -> None:
@@ -1138,7 +1321,8 @@ def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, f
             draw.ellipse([xx - rad, yy - rad, xx + rad, yy + rad], fill=spot)
 
 
-def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple | None = None) -> None:
+def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple | None = None,
+                   label: str = "") -> None:
     """White manga narration box, ink border, black text, spot-color offset shadow
     (UI only) — always above the safe-zone floor."""
     x0, y0, x1, y1 = rect
@@ -1154,10 +1338,73 @@ def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tupl
         lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
         lh = (font.size + 10) if hasattr(font, "size") else 36
     draw.rectangle(rect, fill=(255, 255, 255), outline=INK, width=max(3, (x1 - x0) // 180))
+    if label:  # diegetic corner tag pill ABOVE the box (never over narration text)
+        lw = draw.textlength(label, font=font) + 18
+        draw.rectangle([x0, y0 - lh, x0 + lw, y0], fill=INK)
+        draw.text((x0 + 9, y0 - lh + 3), label, font=font, fill=(255, 255, 255))
     y = y0 + max(6, ((y1 - y0) - lh * len(lines)) // 2)
     for line in lines:
         draw.text(((x0 + x1 - draw.textlength(line, font=font)) / 2, y), line, font=font, fill=INK)
         y += lh
+
+
+def _af_brackets(draw: ImageDraw.ImageDraw, rect: tuple, spot: tuple) -> None:
+    """Red AF-lock corner brackets on a panel (KOMA ONE camera grammar)."""
+    x0, y0, x1, y1 = rect
+    arm = max(14, (x1 - x0) // 9)
+    col = VERMILION if spot != VERMILION else spot
+    for cx, cy, sx, sy in ((x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)):
+        draw.line([(cx, cy), (cx + sx * arm, cy)], fill=col, width=4)
+        draw.line([(cx, cy), (cx, cy + sy * arm)], fill=col, width=4)
+
+
+def _dashed_rect(draw: ImageDraw.ImageDraw, rect: tuple) -> None:
+    x0, y0, x1, y1 = rect
+    step = 18
+    for x in range(x0, x1, step * 2):
+        draw.line([(x, y0), (min(x + step, x1), y0)], fill=INK, width=3)
+        draw.line([(x, y1), (min(x + step, x1), y1)], fill=INK, width=3)
+    for y in range(y0, y1, step * 2):
+        draw.line([(x0, y), (x0, min(y + step, y1))], fill=INK, width=3)
+        draw.line([(x1, y), (x1, min(y + step, y1))], fill=INK, width=3)
+
+
+def _beat_label(i: int, n: int) -> str:
+    p = i / max(1, n - 1)
+    return "HOOK" if p == 0 else "CANON CLUE" if p < 0.31 else "THEORY" if p < 0.58 else "TWIST" if p < 0.89 else "DEBATE"
+
+
+def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: int) -> None:
+    """Heavy white-stroked lower-third caption; final (punch) word in vermilion."""
+    words = text.upper().strip(".,!?").split()[:6]
+    if not words:
+        return
+    size = max(18, int(Hd * 0.030))
+    font = _font(size)
+    txt = " ".join(words)
+    while size > 12 and draw.textlength(txt, font=font) > Wd * 0.86:
+        size -= 3; font = _font(size)
+    x = (Wd - draw.textlength(txt, font=font)) / 2
+    for dx, dy in ((3, 0), (-3, 0), (0, 3), (0, -3), (2, 2), (-2, -2)):
+        draw.text((x + dx, y + dy), txt, font=font, fill=(255, 255, 255))
+    draw.text((x, y), txt, font=font, fill=INK)
+    punch = words[-1]
+    px = x + draw.textlength(" ".join(words[:-1]) + (" " if len(words) > 1 else ""), font=font)
+    draw.text((px, y), punch, font=font, fill=VERMILION)
+
+
+def _speech_bubble(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
+    x0, y0, x1, y1 = rect
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    rw, rh = max(30, (x1 - x0) // 3), max(18, (y1 - y0) // 5)
+    draw.polygon([(cx - rw // 4, cy + rh), (cx + rw // 2, cy + rh + rh), (cx + rw // 5, cy + rh)], fill=(255, 255, 255), outline=INK)
+    draw.ellipse([cx - rw, cy - rh, cx + rw, cy + rh], fill=(255, 255, 255), outline=INK, width=4)
+    size = max(12, rh // 2)
+    font = _font(size)
+    while size > 10 and draw.textlength(text, font=font) > rw * 1.7:
+        size -= 2; font = _font(size)
+    tw = draw.textlength(text, font=font)
+    draw.text((cx - tw / 2, cy - rh // 3), text, font=font, fill=INK)
 
 
 def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -> None:
@@ -1175,11 +1422,11 @@ def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -
 
 def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: list[float],
                  out: Path, size: tuple[int, int] = (W, H), fps: int = FPS) -> Path:
-    """Manga Panels renderer (only renderer): pure B&W ink panels on warm paper
-    (spot color is UI/FX only — hook card, divider bars, particles, katakana SFX,
-    end bar), varied full-width layouts per beat, safe-zone narration box,
-    frame-1 flash hook card (0-1.8s). No pip insets. Raw frames piped to
-    ffmpeg, audio muxed in pass 2."""
+    """KOMA ONE-style multi-panel renderer: halftone ink panels (#101012 on #F4F0E6,
+    saturated red snapped to #DA291C) choreographed as manga pages synced to the
+    voiceover beats, diegetic corner narration boxes, katakana SFX stamps, heavy
+    impact captions, frame-1 flash hook card (0-1.8s), book-spread finale.
+    Raw frames piped to ffmpeg, audio muxed in pass 2."""
     if not (len(frames) == len(plan.shots) == len(durations)):
         raise RuntimeError(f"frames/shots/durations mismatch ({len(frames)}/{len(plan.shots)}/{len(durations)})"
                            " — refusing to render a truncated video")
@@ -1219,7 +1466,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 src = frames[min(i + off, len(frames) - 1)]  # intro second panel = NEXT shot's image
                 rw, rh = rect[2] - rect[0], rect[3] - rect[1]
                 zwc, zhc = int(rw * 1.08), int(rh * 1.08)
-                ink = _ink_panel(_cover(Image.open(src).convert("RGB"), zwc, zhc))
+                ink = halftone_manga_filter(_cover(Image.open(src).convert("RGB"), zwc, zhc))
                 prepared.append((kind, rect, ink, zwc, zhc))
             n = max(1, round(dur * fps))
             for f in range(n):  # slow drift across the headroom, direction alternates per beat
@@ -1234,7 +1481,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                             rad = np.radians(ang + jitter)
                             draw.line([(cx, cy), (cx + int(np.cos(rad) * Wd), cy + int(np.sin(rad) * Hd))],
                                       fill=INK, width=2)
-                    elif kind == "impact":  # diagonal beams bursting from the panel's top corners
+                    elif kind == "impact" and rect[2] - rect[0] > Hd * 0.2:  # beams only on full-width tiles
                         x0, y0, x1, y1 = rect
                         beam_w = max(4, int(Wd * 0.028))
                         draw.line([(x0 + int((x1 - x0) * 0.18), y0), (max(0, x0 - int(Wd * 0.05)), max(0, y0 - int(Hd * 0.09)))],
@@ -1246,8 +1493,16 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     rw, rh = x1 - x0, y1 - y0
                     # panel ink-in: wipe from the right (reading direction) over 0.12s,
                     # second montage panel staggered +0.05s (STYLE SS5)
-                    reveal = max(0.0, min(1.0, (f / fps - pi_ * 0.05) / 0.12))
+                    stagger = 0.05 if len(prepared) <= 4 else 0.015  # burst grids build in <0.2s
+                    reveal = max(0.0, min(1.0, (f / fps - pi_ * stagger) / 0.12))
                     if reveal <= 0:
+                        continue
+                    draw = ImageDraw.Draw(frame)
+                    if kind == "preview":  # dashed ... box: empty panel, filled on the next beat
+                        _dashed_rect(draw, rect)
+                        dots = _font(max(20, (y1 - y0) // 3))
+                        tw = draw.textlength("...", font=dots)
+                        draw.text(((x0 + x1 - tw) / 2, (y0 + y1) // 2 - 14), "...", font=dots, fill=INK)
                         continue
                     vw = max(1, int(rw * reveal))
                     cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))
@@ -1255,6 +1510,12 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                                 (x1 - vw, y0))
                     draw = ImageDraw.Draw(frame)
                     draw.rectangle([x1 - vw - bw, y0 - bw, x1 + bw, y1 + bw], outline=INK, width=bw)
+                    if kind == "spotlight":  # circular spotlight panel
+                        draw.ellipse(rect, outline=VERMILION, width=max(4, bw * 2))
+                    if kind == "slanted":  # diagonal manga gutter across the panel top
+                        draw.line([(x0, y0 + int(rh * 0.18)), (x1, y0)], fill=INK, width=bw * 2)
+                    if pi_ == 0 and kind in ("hero", "eyestrip", "page_right") and reveal >= 1.0:
+                        _af_brackets(draw, rect, spot)
                     if kind == "impact":  # burst split: panel subdivides as the beat progresses
                         splat = bw * 2
                         if t > 0.30:
@@ -1276,8 +1537,30 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     _draw_sfx(draw, sfx, main_rect, spot, scale=pop)
                 draw.rectangle([margin, divider_y, Wd - margin, divider_y + max(3, int(Hd * 0.008))],
                                fill=spot)  # spot divider bar (UI only)
-                if prepared[0][0] == "closing":  # end-card bar
-                    ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), main_rect[2]
+                if i == 0 and f / fps < 0.45:  # hexagonal shutter iris + AF lock on the opener
+                    cx, cy = (main_rect[0] + main_rect[2]) // 2, (main_rect[1] + main_rect[3]) // 2
+                    rad = int(min(main_rect[2] - main_rect[0], main_rect[3] - main_rect[1]) * (0.25 + f / fps))
+                    pts = [(cx + int(rad * np.cos(a)), cy + int(rad * np.sin(a)))
+                           for a in np.radians(range(0, 360, 60))]
+                    draw.polygon(pts, outline=VERMILION, width=max(3, bw))
+                    _particles(draw, "ash", spot, main_rect, f, 99)  # floating paper specks
+                    _af_brackets(draw, main_rect, spot)
+                if i == len(plan.shots) - 1 and f / fps < 0.3:  # book card-flip cheat (vermilion sweep)
+                    fx = int(Wd * (0.15 + 0.7 * (f / fps) / 0.3))
+                    draw.line([(fx, int(Hd * 0.12)), (fx, int(Hd * 0.50))], fill=VERMILION, width=max(4, bw * 2))
+                if prepared[0][0] == "page_left":  # book spread: spine shading, page numbers, bubble
+                    pr = prepared[1][1] if len(prepared) > 1 else main_rect
+                    spine_x = (main_rect[2] + pr[0]) // 2
+                    for k in range(5):
+                        shade = 200 - k * 18
+                        draw.line([(spine_x - 6 + k * 3, main_rect[1]), (spine_x - 6 + k * 3, main_rect[3])],
+                                  fill=(shade, shade, shade), width=3)
+                    pfont = _font(max(14, int(Hd * 0.018)))
+                    draw.text((main_rect[0] + 8, main_rect[3] - int(Hd * 0.028)), "12", font=pfont, fill=INK)
+                    draw.text((pr[2] - 30, pr[3] - int(Hd * 0.028)), "13", font=pfont, fill=INK)
+                    _speech_bubble(draw, " ".join(shot.narration.split()[:3]).strip(".,!?") or "?", pr)
+                if prepared[0][0] == "page_left":  # end-card bar below the spread
+                    ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), pr[2] if len(prepared) > 1 else main_rect[2]
                     ey1 = ey0 + int(Hd * 0.055)
                     draw.rectangle([ex0, ey0, ex1, ey1], fill=spot, outline=INK, width=bw)
                     font_jp, kana = _font_jp(max(18, int((ey1 - ey0) * 0.58)))
@@ -1287,7 +1570,12 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     th = bbox[3] - bbox[1]
                     draw.text(((ex0 + ex1 - tw) / 2, ey0 + max(0, ((ey1 - ey0) - th) // 2 - bbox[1])),
                               label, font=font_jp, fill=(255, 255, 255))
-                _narration_box(draw, shot.narration, narr_rect, spot)
+                # impact title overlapping the opener hero (bold, on the page itself)
+                if i == 0:  # impact title ON the hero panel; lower caption resumes from beat 2
+                    _impact_caption(draw, plan.title, main_rect[3] - int(Hd * 0.055), Wd, Hd)
+                else:
+                    _impact_caption(draw, shot.narration, int(Hd * 0.775), Wd, Hd)
+                _narration_box(draw, shot.narration, narr_rect, spot, label=_beat_label(i, len(plan.shots)))
                 if i == 0 and elapsed + f / fps < 1.8 and hook_text:  # frame-1 flash, 0.0-1.8s
                     _hook_card(draw, hook_text, hook_rect, spot)
                 proc.stdin.write(frame.tobytes())
@@ -1437,6 +1725,13 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
              preset["genre"], preset["spot"], preset["particles"], preset["mood"])
     render_video(plan, frames, track, durations, out)
     log.info("rendered %s (%.1fs)", out, sum(durations))
+    if plan.source_id:  # burn the theory only once a render exists (plan-only/gate failures stay reusable)
+        try:
+            from reddit_theories import mark_used
+            mark_used({"id": plan.source_id, "title": plan.title, "subreddit": "youtube-short"},
+                      Path(cfg.used_theories_path))
+        except Exception as e:  # noqa: BLE001 — dedupe log must never fail a good render
+            log.warning("used-theories log update failed: %s", e)
     if render_only:
         return out
     desc = "\n\n".join(s.narration for s in plan.shots)

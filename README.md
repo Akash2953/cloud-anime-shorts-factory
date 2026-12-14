@@ -36,30 +36,39 @@ Hard gate: `overall < 70` or any dimension `< 55` aborts **before** images/TTS.
 
 ## Manga renderer + mandatory mix (default, no fallback)
 
-Only renderer: warm `#F4F0E6` paper page, PURE B&W G-pen ink panels (posterized greys,
-zero dither, zero spot tint on artwork), full-width panels at 32–40px paper margins with
-4px ink borders. The genre spot accent is UI/FX only (flash card, divider bars, particles,
-katakana SFX, end-card bar). Layouts vary per beat: intro montage (two panels, second =
-next beat's image), hero panel, speedline eye-strip, impact-beam climax, closing beat with
-`つづく TO BE CONTINUED` end bar. No pip insets. Katakana SFX (ドンッ/バンッ/ザッ/ピタッ,
-Noto CJK if present, Latin fallback) pop on intro/mid/climax beats only.
-Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows 0–1.8s in the safe zone
-(`y 230–1440`, right margin ≥230px on 1080×1920); narration boxes stay above `y=1440`.
-Genre presets: Horror crimson/ash/dark-pulse · Fantasy Azure-or-Gold/embers/piano-strings ·
-Sci-Fi cyan/sparks/synth · Mystery amber/rain/noir-bass (deterministic, title-seeded) — 10 presets total: Action, Adventure, Comedy, Drama, Fantasy, Horror, Mystery, Romance, Sci-Fi, Slice of Life, each with its own spot/particles and a (genre × gender) Kokoro voice map.
-Audio is never dry VO: synthesized mood bed (with audible midrange storm/pad layers — sub-150Hz-only beds are inaudible on phones) ducked −26dB under speech, varied panel-slam
-foley per beat (rotating pitch/amp, no repeating whoosh), extra crash on the climax beat.
-Planner writes a tight causal 4-part arc (premise→escalation→revelation→payoff of beat 1);
-the scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate
+Only renderer: KOMA ONE-style multi-panel pages at 1080×1920/30fps on warm `#F4F0E6` paper.
+Every panel passes `halftone_manga_filter()`: luminance snapped to 1-bit ink `#101012` in a
+45° Ben-Day dot screen, saturated red snapped flat to vermilion `#DA291C` (theory titles force
+this spot + the 124 BPM `theory` bed; legacy genres keep their presets). Page choreography by
+beat progress: hexagonal-iris opener with AF-lock brackets + right-leaning hero/margin strip →
+progressive build (slam A, B1 + dashed `...` preview, exploding B2, slanted C) → strip stack +
+circular spotlight → 2×2 contact sheet + `speedline_eye_strip` slam → 3×3 burst on the punchlines
+→ card-flip cheat into a two-page book spread (spine shading, page numbers, speech bubble,
+`つづく TO BE CONTINUED`). Diegetic corner narration boxes (`CANON CLUE`/`THEORY`/…), katakana
+SFX stamps (ドンッ/ゴゴゴ/ドクン/バシッ/ギロッ/ピピッ, Latin fallback) on cut timestamps, heavy
+white-stroked impact captions with the punch word in `#DA291C`. Frame-1 flash hook card
+(planner `hook_card`, 3–5 words) shows 0–1.8s in the safe zone (`y 230–1440`, right margin
+≥230px on 1080×1920); narration boxes stay above `y=1440`.
+Audio is never dry VO: 124 BPM dark synth/taiko bed (legacy moods keep their pads under the same
+grid; sub-150Hz-only beds are inaudible on phones) at −19.5dB under speech with envelope
+sidechain ducking, synthesized panel-snap/shutter-click/taiko foley per reveal, soft limiter.
+The scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate
 words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 
 ## Theory swipe spec
 
-`THEORY_SPEC.md` is injected into every plan prompt (once). First 10 uploads are
-Jujutsu Kaisen canon-contradiction theories (40–48s, 95–120 words, one of three
-title patterns). `parse_plan` rewrites every image prompt to symbolic G-pen ink
-plus `#B91C1C` and forces `character=false` so named faces and screenshots cannot
-reach the image models.
+`THEORY_SPEC.md` is injected into every plan prompt (once). `reddit_theories.py` fetches
+r/Jujutsushi (top.json, proper UA), filters high-upvote lore theories (no memes/fanart/
+shipping/tier-lists/what-ifs), dedupes via `data/used_theories.json` (marked used only after a
+successful render), and falls back to a curated JJK bank when Reddit is unreachable — so CI
+never blocks on Reddit. The selected theory is injected into every candidate/repair prompt
+(`REDDIT_THEORY_FETCH=0` disables; prod `load_config()` defaults it on). First 10 uploads are
+Jujutsu Kaisen canon-contradiction theories (40–45s, 95–115 words, 5-beat structure, one of
+three title patterns <60 chars). Hybrid visuals: panel 1 = original stylized character
+illustration (`character=true`), panels 2+ = symbolic evidence (`character=false`); named
+characters, faces, screenshots and scans are stripped from every image prompt by `parse_plan`.
+Dry-run locally without keys/upload: `python3 tools/dry_run_theory.py` (add `--full` for
+1080×1920@30) — renders a synthetic theory Short and extracts 8 keyframes to `dry_run/`.
 
 ## Research tools (vendored, manual — not in CI)
 

@@ -54,7 +54,7 @@ class TestAudioMix(unittest.TestCase):
         bed = factory.synth_bed("dark_pulse", 1.0)
         gain = factory._duck_gain(voice, bed)
         db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
-        self.assertTrue(-27 <= db <= -24, db)  # target -26dB
+        self.assertTrue(-21 <= db <= -18, db)  # theory mix target -19.5dB
 
     def test_foley_spikes_at_beat_starts(self):
         durations = [1.0, 1.0, 1.0]
@@ -95,7 +95,7 @@ class TestBedAudibility(unittest.TestCase):
         pause_rms = _rms(mixed[int(0.55 * sr):int(0.75 * sr)])  # beat-1 pause (0.5s clip + 0.3s pause)
         self.assertGreater(pause_rms, 0.002)
         db = 20 * np.log10(pause_rms / voice_rms)
-        self.assertTrue(-32 <= db <= -20, db)
+        self.assertTrue(-30 <= db <= -10, db)  # sidechain recovers in pauses; bed still under speech
 
 
 class TestMangaRender(unittest.TestCase):

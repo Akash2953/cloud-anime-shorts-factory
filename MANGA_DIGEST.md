@@ -114,6 +114,17 @@ Not: American comic (no CMYK/process colour), not pencil sketch (lines inked, cr
 
 Grey creep (alpha/gradients — fade by wiping, not alpha) · dots mush at small size (screen at display size) · accent leaking into artwork · lettering counters filling (paper stroke ≥0.27× size) · SFX vs lyrics fighting for a corner · text blurring inside camera transforms (set in screen space) · a panel holding still >1 beat with no in-panel action · page-turn transitions.
 
+## 9b. Theory-pivot update (2026-12-14) — supersedes fork points F4/F8/F9 for theory titles
+
+Reddit anime-theory Shorts (`THEORY_SPEC.md` governs) deliberately reopen three fork decisions:
+(a) artwork may carry flat vermilion `#DA291C` — panel 1 hero spot accents + saturated reds snapped
+by `halftone_manga_filter()`, still never a screenshot/scan and never a named face;
+(b) the spot is fixed `#DA291C` (not per-story seeded) whenever the title matches a theory formula;
+(c) ink snaps to `#101012` on `#F4F0E6` through the same 45° Ben-Day screen (§0 F2 method).
+Legacy micro-fiction genres keep the §0 fork (graphics-only spot, pure B&W art). Choreography now
+follows the KOMA ONE page sequence in THEORY_SPEC.md (iris opener → progressive build → strip stack
+→ contact sheets/burst → book spread) and audio is the 124 BPM sidechained bed at −19.5 dB.
+
 ## 10. Blank Template — new film brief
 
 ```

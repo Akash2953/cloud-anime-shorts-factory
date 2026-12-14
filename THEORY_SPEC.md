@@ -2,7 +2,10 @@
 
 ## Target Niche
 - Primary Fandom (first 10 uploads): Jujutsu Kaisen (source threads: r/Jujutsushi, r/JuJutsuKaisen)
-- Runtime: 40–48 seconds (95–120 spoken words)
+- Source: `reddit_theories.py` fetches `r/Jujutsushi/top.json?t=month&limit=25` (proper User-Agent),
+  filters high-upvote canon-contradiction lore (skips memes, fanart, shipping, tier-lists, what-ifs),
+  dedupes via `data/used_theories.json`, falls back to a curated theory bank when Reddit is down/403.
+- Runtime: 40–45 seconds (95–115 spoken words)
 - Core Angle: Canon-Contradiction Theory (NOT "What If" fanfic, NOT shipping, NOT power-scaling lists)
 
 
@@ -16,13 +19,32 @@
 
 
 ## 5-Beat Script Structure (42s target)
-- Beat 1 (0–3s, Frame-1 Flash): State the canon contradiction bluntly in <= 10 words.
-- Beat 2 (3–12s): Give the exact canon detail everyone missed (chapter/arc clue).
-- Beat 3 (12–26s): Walk through the Reddit theory's core deduction in 2 sharp steps.
-- Beat 4 (26–37s): Drop the twist / implication that reframes a major scene.
-- Beat 5 (37–42s): End on a 1-line debate trigger ("Did Gege plan this from Chapter 1, or is this a reach?") + TO BE CONTINUED card.
+- Beat 1 (0–3.2s, Frame-1 Flash): State the canon contradiction bluntly in <= 10 words.
+- Beat 2 (3.2–13s): Give the exact canon detail everyone missed (chapter/arc clue).
+- Beat 3 (13–24.5s): Walk through the Reddit theory's core deduction in 2 sharp steps.
+- Beat 4 (24.5–37.5s): Drop the twist / implication that reframes a major scene + 3 rapid punchlines.
+- Beat 5 (37.5–42s): End on a 1-line debate trigger ("Did Gege plan this from Chapter 1, or is this a reach?") + TO BE CONTINUED card.
 
 
-## Visual Safety Rule for Manga Panels
-- Never use anime screenshots or exact copyrighted character faces.
-- Prompt every panel as original B&W G-pen ink + #B91C1C crimson spot color focusing on symbolic objects, silhouettes, hands, eyes (speedline_eye_strip), diagrams, and architecture.
+## Visual Rule for Manga Panels (hybrid)
+- Never scrape anime screenshots or raw manga scans; never name copyrighted characters in image prompts.
+- Panel 1 (hook): original, heavily stylized seinen manga character illustration — recognizable iconic
+  silhouette, markings, outfit, pose — crisp 1-bit black G-pen ink, dense Ben-Day halftone dot
+  screentones, warm cream paper `#F4F0E6`, flat unshaded vermilion `#DA291C` spot accents only.
+  Forbid soft airbrush glow, gradients, text, and speech bubbles in the artwork.
+- Panels 2–5: symbolic evidence panels (objects, hands, masks, architecture, diagrams, one wide
+  16:9 `speedline_eye_strip`) in the exact same style, `character=false`.
+- Every generated PNG passes `halftone_manga_filter()` (PIL/NumPy): luminance snapped into 1-bit ink
+  `#101012` + 45° Ben-Day halftone on `#F4F0E6` cream; saturated red snapped flat to `#DA291C`.
+
+## Choreography & Audio (KOMA ONE)
+- 1080×1920 @ 30fps: hexagonal shutter iris opener with red AF-lock brackets and a right-leaning hero
+  panel; progressive-build page (slam A → B1 + dashed `...` preview → exploding B2 → slanted C);
+  strip-stack + circular spotlight page; 2×2 contact sheet + `speedline_eye_strip` slam; 3×3
+  contact-sheet burst on the punchlines; finale card-flip into an open two-page book spread
+  (spine shading, page numbers, source credit, `つづく / TO BE CONTINUED`).
+- Diegetic corner narration boxes (`CANON CLUE`, `THEORY`, …), katakana SFX stamps
+  (`ドンッ`, `ゴゴゴ`, `ドクン`, `バシッ`, `ギロッ`, `ピピッ`) on cut timestamps, heavy white-stroked
+  impact captions in the lower safe zone with the punch word in `#DA291C`.
+- Audio: rhythmic 124 BPM dark synth/taiko bed at −19.5 dB under voice RMS with envelope sidechain
+  ducking, synthesized panel-snap/shutter-click/taiko-thud SFX on every reveal, soft limiter.

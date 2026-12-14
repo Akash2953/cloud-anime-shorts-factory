@@ -1,6 +1,7 @@
 .env
 models/
 build/
+dry_run/
 state.json
 output_short.mp4
 output_short.wav

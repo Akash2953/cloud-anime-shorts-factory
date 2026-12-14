@@ -29,7 +29,7 @@ def classify_hook(text: str) -> str:
 
 WPM = 165                      # measured narrator pace (~2.75 words/sec)
 WORDS_PER_SEC = WPM / 60
-TARGET_SECONDS = (38.0, 52.0)  # ~105-140 words
+TARGET_SECONDS = (36.0, 48.0)  # theory band 95-115 words spoken (~35-42s) + inter-beat pauses
 TARGET_BEATS = (9, 12)
 MAX_BEAT_SECONDS = 4.5         # ~12 words/beat
 
@@ -147,7 +147,7 @@ def _pacing(beats: list[str]) -> tuple[int, str, str]:
         notes.append(f"disconnected filler beat(s) {','.join(map(str, filler))} (<=2 words, no story link)")
         filler_hint = "replace filler fragments with real story beats that cause the next beat"
         hints.append(filler_hint)
-    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", filler_hint or (hints[0] if hints else "keep runtime 38-52s and beats under 4.5s")
+    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", filler_hint or (hints[0] if hints else "keep runtime 36-48s and beats under 4.5s")
 
 
 def _burstiness(beats: list[str]) -> tuple[int, str, str]:
@@ -247,12 +247,10 @@ def clean_text_issues(title: str, beats: list[str]) -> list[str]:
 def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int, str, str]:
     score, notes, hints = 100.0, [], []
     t = (title or "").strip()
-    if len(t) > 60:
-        score -= 45; notes.append(f"title is {len(t)} chars (>60)")
-    elif len(t) > 40:
-        score -= 25; notes.append(f"title is {len(t)} chars (>40 mobile-safe)")
-    if len(t) > 40:
-        hints.append("shorten the title to <=40 characters")
+    if len(t) > 60:  # theory swipe spec: titles under 60 chars
+        score -= 45; notes.append(f"title is {len(t)} chars (>60)"); hints.append("shorten the title to <60 characters")
+    elif len(t) > 55:
+        score -= 10; notes.append(f"title is {len(t)} chars (>55)"); hints.append("shorten the title to <60 characters")
     caps = [w for w in _words(t) if len(w) > 1 and w.isupper()]
     if len(caps) > 2:
         score -= 10 * (len(caps) - 2); notes.append(f"{len(caps)} ALL-CAPS title words"); hints.append("use at most 2 ALL-CAPS words in the title")

@@ -220,8 +220,8 @@ class TestTheorySpec(unittest.TestCase):
         self.assertIn("Canon-Contradiction Theory", text)
         self.assertIn("Sukuna Was NEVER One Person", text)
         self.assertIn("r/Jujutsushi", text)
-        self.assertIn("#B91C1C", text)
-        self.assertIn("95–120", text)
+        self.assertIn("#DA291C", text)
+        self.assertIn("95–115", text)
         captured = {}
 
         def fake_ag(cfg, prompt, temp):
@@ -256,12 +256,15 @@ class TestTheorySpec(unittest.TestCase):
                  "character": False},
             ],
         }))
-        for shot in plan.shots:
+        hero = plan.shots[0]  # hybrid: panel 1 = original stylized character, never named/copyrighted
+        self.assertTrue(hero.character)
+        self.assertIn("stylized seinen manga character illustration", hero.image_prompt.lower())
+        self.assertNotIn("sukuna", hero.image_prompt.lower())
+        self.assertNotIn("copyrighted", hero.image_prompt.lower())
+        for shot in plan.shots[1:]:  # panels 2+: symbolic evidence only
             low = shot.image_prompt.lower()
             self.assertIn("symbolic", low)
-            self.assertIn("#b91c1c", low)
-            self.assertNotIn("sukuna's copyrighted face", low)
-            self.assertNotIn("face smiling", low)
+            self.assertIn("#da291c", low)
             self.assertNotIn("anime screenshot of", low)
             self.assertFalse(shot.character)
 
@@ -383,7 +386,7 @@ class TestConfigAndParse(unittest.TestCase):
                              {"narration": " ".join(["word"] * 30), "image_prompt": "too long"}]}
         plan = factory.parse_plan(json.dumps(payload))
         self.assertEqual(len(plan.shots), 3)          # invalid + overlong dropped
-        self.assertFalse(plan.shots[0].character)     # "false" string is not a character shot
+        self.assertTrue(plan.shots[0].character)      # hybrid rule: shot 1 is always the hero panel
         self.assertEqual(plan.hook_card, "ONE TWO THREE FOUR FIVE")
 
 
@@ -409,8 +412,9 @@ class TestBedsAndInk(unittest.TestCase):
         bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)
         foley = factory.synth_foley(d2, factory._climax_index(clips))
         foley = np.pad(foley, (0, max(0, n - len(foley))))[:n].astype(np.float64)
-        expected = voice + bed * factory._duck_gain(voice, bed) + foley * 0.6
-        expected *= 0.89 / float(np.abs(expected).max())
+        bed_sc = factory._sidechain(bed, voice)
+        expected = voice + bed_sc * factory._duck_gain(voice, bed_sc) + foley * 0.6
+        expected = np.tanh(expected * 1.15) * 0.89  # soft limiter
         np.testing.assert_allclose(mixed, expected.astype(np.float32), atol=1e-6)
 
     def test_ink_panel_on_saturated_colour(self):
@@ -431,21 +435,23 @@ class TestLayoutsAndCleanText(unittest.TestCase):
     def test_full_width_panels_36px_margins_at_1080(self):
         for i, n in ((0, 10), (5, 10), (8, 10), (9, 10)):
             for kind, rect, off in factory._panel_layouts(i, n, 1080, 1920):
-                self.assertEqual(rect[0], 36, (i, kind))
-                self.assertEqual(rect[2], 1080 - 36, (i, kind))
+                self.assertGreaterEqual(rect[0], 36, (i, kind))       # inside 36px paper margins
+                self.assertLessEqual(rect[2], 1080 - 36, (i, kind))
+                self.assertLess(rect[0], rect[2], (i, kind))
 
     def test_layout_variety(self):
-        kinds = [factory._panel_layouts(i, 10, 1080, 1920)[0][0] for i in range(10)]
-        self.assertEqual(kinds[0], "intro_main")
+        kinds = [k for i in range(10) for k, _r, _o in factory._panel_layouts(i, 10, 1080, 1920)]
+        self.assertEqual(kinds[0], "hero")  # KOMA opener: right-leaning hero panel
         self.assertIn("eyestrip", kinds)
         self.assertIn("impact", kinds)
-        self.assertEqual(kinds[-1], "closing")
+        self.assertEqual(kinds[-1], "page_right")  # book-spread finale
+        self.assertIn("page_left", kinds)
         intro = factory._panel_layouts(0, 10, 1080, 1920)
-        self.assertEqual(intro[1][2], 1)  # second montage panel = NEXT beat's different image
+        self.assertEqual(intro[1][2], 1)  # margin strip = NEXT beat's different image
 
     def test_sfx_only_on_impact_beats(self):
         sfx_beats = [i for i in range(10) if factory._sfx_for(i, 10)]
-        self.assertEqual(sfx_beats, [0, 5, 8])
+        self.assertEqual(sfx_beats, [0, 5, 7, 8, 9])
         self.assertIsNone(factory._sfx_for(3, 10))
 
     def test_clean_text_catches_name_variant_and_duplicates(self):
