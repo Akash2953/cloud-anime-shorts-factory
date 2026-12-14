@@ -327,6 +327,27 @@ class TestAuditRender(unittest.TestCase):
             self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card
 
 
+class TestMalformedJsonTolerance(unittest.TestCase):
+    def test_trailing_comma_plan_parses(self):
+        # live failure (run 49265860054): Antigravity emitted a trailing comma ->
+        # "Expecting property name enclosed in double quotes: line 52" -> slow OpenRouter fallthrough
+        payload = ('{"title": "Sukuna Was NEVER One Person", "genre": "Mystery",'
+                   ' "hook_card": "NEVER ONE PERSON", "character": "sorcerer",'
+                   ' "shots": [{"narration": "Sukuna was never one person here.",'
+                   ' "image_prompt": "hero", "character": true,},'
+                   ' {"narration": "Chapter 1 already split the name.",'
+                   ' "image_prompt": "mask", "character": false,},'
+                   ' {"narration": "Did Gege plan this, or is it a reach?",'
+                   ' "image_prompt": "book", "character": false,},],}')
+        plan = factory.parse_plan(payload)
+        self.assertEqual(plan.title, "Sukuna Was NEVER One Person")
+        self.assertEqual(len(plan.shots), 3)
+
+    def test_prompt_pronunciation_example_is_concrete_json(self):
+        self.assertNotIn("<Japanese proper noun", factory.PROMPT)
+        self.assertIn('"Gege": "Geh-geh"', factory.PROMPT)
+
+
 class TestGenericAnimeLock(unittest.TestCase):
     def _generic_plan(self):
         return factory.parse_plan(json.dumps({

@@ -274,7 +274,12 @@ def _derive_hook_card(beats: list) -> str:
 def parse_plan(text: str) -> Plan:
     """JSON reply -> Plan. Raises ValueError on anything unusable; caller aborts the run."""
     text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-    data = json.loads(text)
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        # Antigravity intermittently emits trailing commas (live run 49265860054: candidate 2
+        # fell through to slow OpenRouter). One tolerant retry before giving up on the reply.
+        data = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
     raw_shots = [s for s in data.get("shots") or [] if isinstance(s, dict)]
     shots = [Shot(str(s.get("narration", "")).strip()[:220], str(s.get("image_prompt", "")).strip()[:500],
                   s.get("character") is True)  # strict: JSON string "false" must not become a character shot
@@ -340,7 +345,7 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
   "visual_subject": {{"anime_title": "<exact series name, e.g. Jujutsu Kaisen>",
                      "character_name": "<primary character, e.g. Monkey D. Luffy>",
                      "character_visual_spec": "<1 concise line: exact hairstyle/color, iconic eyes or accessory, scars/markings, signature outfit/weapon>"}},
-  "tts_pronunciation_map": {{"<Japanese proper noun used in narration>": "<hyphenated respelling, e.g. Geh-geh>"}},
+  "tts_pronunciation_map": {{"Gege": "Geh-geh", "Sukuna": "Soo-koo-nah"}},
   "source_id": "<reddit/curated theory id from the THEORY SOURCE block, or empty>",
   "shots": [{{"narration": "<1-2 short spoken sentences>",
                "image_prompt": "<scene>",
