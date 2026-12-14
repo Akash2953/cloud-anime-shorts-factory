@@ -327,6 +327,68 @@ class TestAuditRender(unittest.TestCase):
             self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card
 
 
+class TestGeminiImageStage(unittest.TestCase):
+    def setUp(self):
+        factory._ag_quota_dead = False
+
+    def _png(self):
+        import io as _io
+        buf = _io.BytesIO(); Image.new("RGB", (32, 32), (200, 30, 30)).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_gemini_used_when_antigravity_quota_dead_and_key_present(self):
+        png = self._png()
+        cfg = factory.Config(gemini_key="test-key")
+        with unittest.mock.patch.object(factory, "_ag_image",
+                                        side_effect=RuntimeError("429 QUOTA_EXHAUSTED exhausted your capacity")), \
+                unittest.mock.patch.object(factory, "_gemini_image", return_value=png) as gem, \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=b"agnes-should-not-run"):
+            name, data = factory._shot_image_named(cfg, "prompt", None)
+        self.assertEqual((name, data), ("gemini", png))
+        gem.assert_called_once()
+
+    def test_gemini_skipped_without_key(self):
+        png = self._png()
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=png):
+            self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
+
+    def test_quota_latch_skips_antigravity_after_first_429(self):
+        png = self._png()
+        calls = []
+        def fake_ag(cfg, p, r):
+            calls.append(1)
+            raise RuntimeError("429: You have exhausted your capacity QUOTA_EXHAUSTED reset after 69h")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=png):
+            for _ in range(3):
+                self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
+        self.assertEqual(len(calls), 1)  # one 429 latches Antigravity off for the rest of the run
+        self.assertTrue(factory._ag_quota_dead)
+
+    def test_gemini_image_request_shape(self):
+        import base64 as _b64
+        captured = {}
+        class FakeResp:
+            status_code = 200
+            text = ""
+            def json(self):
+                return {"candidates": [{"content": {"parts": [
+                    {"inlineData": {"mimeType": "image/png", "data": _b64.b64encode(self._png).decode()}}]}}]}
+            _png = self._png()
+        def fake_post(url, **kw):
+            captured.update(url=url, kw=kw)
+            return FakeResp()
+        cfg = factory.Config(gemini_key="k", gemini_image_model="gemini-3.1-flash-image")
+        with unittest.mock.patch.object(factory.requests, "post", side_effect=fake_post):
+            data = factory._gemini_image(cfg, "hero prompt", None)
+        self.assertEqual(data, self._png())
+        self.assertIn("gemini-3.1-flash-image:generateContent", captured["url"])
+        self.assertEqual(captured["kw"]["headers"]["x-goog-api-key"], "k")
+        body = captured["kw"]["json"]
+        self.assertEqual(body["generationConfig"]["responseModalities"], ["IMAGE"])
+
+
 class TestMalformedJsonTolerance(unittest.TestCase):
     def test_trailing_comma_plan_parses(self):
         # live failure (run 49265860054): Antigravity emitted a trailing comma ->

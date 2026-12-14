@@ -89,6 +89,8 @@ class Config:
     agnes_key: str = ""
     agnes_text_model: str = "agnes-2.5-flash"
     agnes_image_model: str = "agnes-image-2.5-flash"
+    gemini_key: str = ""                # direct Gemini API key: same image model, separate quota bucket
+    gemini_image_model: str = "gemini-3.1-flash-image"
     voice: str = "auto"  # auto = map from (genre, protagonist_gender); a named voice wins
     shots: int = 12
     plan_candidates: int = 3
@@ -127,6 +129,8 @@ def load_config() -> Config:
         agnes_key=g("AGNES_API_KEY"),
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
+        gemini_key=g("GEMINI_API_KEY"),
+        gemini_image_model=g("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         voice=g("KOKORO_VOICE", "auto") or "auto",
         shots=_int_env("SHOTS_PER_SHORT", 12, 3, 20),
         plan_candidates=_int_env("PLAN_CANDIDATES", 3, 1, 5),
@@ -707,6 +711,32 @@ def _ag_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     raise RuntimeError("Antigravity image returned no image part")
 
 
+def _gemini_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    """Direct Gemini API image stage (Antigravity -> Gemini -> Agnes): same flash-image
+    model family as Antigravity but billed against the API key's own quota bucket, so an
+    exhausted Antigravity project quota (429 QUOTA_EXHAUSTED, ~69h) doesn't force Agnes."""
+    if not cfg.gemini_key:
+        raise RuntimeError("GEMINI_API_KEY not set")
+    parts: list[dict] = []
+    if reference:
+        parts.append({"inlineData": {"mimeType": _mime(reference),
+                                     "data": base64.b64encode(reference).decode()}})
+    parts.append({"text": prompt})
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{cfg.gemini_image_model}:generateContent",
+        timeout=300, headers={"x-goog-api-key": cfg.gemini_key, "Content-Type": "application/json"},
+        json={"contents": [{"role": "user", "parts": parts}],
+              "generationConfig": {"responseModalities": ["IMAGE"],
+                                   "imageConfig": {"aspectRatio": "9:16", "imageSize": "2K"}}})
+    if r.status_code != 200:
+        raise RuntimeError(f"Gemini image -> {r.status_code}: {r.text[:300]}")
+    for part in (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []):
+        inline = ((part.get("inlineData") or part.get("inline_data") or {})) if isinstance(part, dict) else {}
+        if inline.get("data"):
+            return base64.b64decode(inline["data"])
+    raise RuntimeError("Gemini image returned no image part")
+
+
 def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     if not cfg.agnes_key:
         raise RuntimeError("AGNES_API_KEY not set")
@@ -748,13 +778,21 @@ def _valid_image(data: bytes) -> bool:
         return False
 
 
+_ag_quota_dead = False  # latched on first Antigravity 429-quota; reset per make_images run
+
+
 def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                       exclude: tuple = ()) -> tuple[str, bytes]:
-    """Antigravity -> Agnes for one shot; first *valid image* wins.
+    """Antigravity -> Gemini API (if keyed) -> Agnes for one shot; first *valid image* wins.
     (OpenRouter removed from the image chain: it has no free image models,
     and the account carries no credits — every call 402'd.)"""
-    stages = [("antigravity", lambda: _ag_image(cfg, prompt, reference)),
-              ("agnes", lambda: _agnes_image(cfg, prompt, reference))]
+    global _ag_quota_dead
+    stages = []
+    if not _ag_quota_dead:
+        stages.append(("antigravity", lambda: _ag_image(cfg, prompt, reference)))
+    if cfg.gemini_key:
+        stages.append(("gemini", lambda: _gemini_image(cfg, prompt, reference)))
+    stages.append(("agnes", lambda: _agnes_image(cfg, prompt, reference)))
     errors = []
     for name, fn in stages:
         if name in exclude:
@@ -765,6 +803,9 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                 raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
             return name, data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
+            if name == "antigravity" and "quota" in str(e).lower():
+                _ag_quota_dead = True  # don't re-burn a failed call on every remaining shot
+                log.warning("Antigravity image quota exhausted — latching it off for this run")
             errors.append(f"{name}: {e}")
             log.warning("image via %s failed (%s); trying next provider", name, e)
     raise RuntimeError("; ".join(errors) or "all providers excluded")
@@ -787,8 +828,11 @@ def _is_action_beat(shot: Shot) -> bool:
 
 def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     """First character shot becomes the reference; later character shots edit it where supported."""
-    if not (cfg.ag_refresh_token or cfg.agnes_key):
-        raise RuntimeError("no image provider credentials (ANTIGRAVITY_REFRESH_TOKEN / AGNES_API_KEY)")
+    if not (cfg.ag_refresh_token or cfg.gemini_key or cfg.agnes_key):
+        raise RuntimeError("no image provider credentials "
+                           "(ANTIGRAVITY_REFRESH_TOKEN / GEMINI_API_KEY / AGNES_API_KEY)")
+    global _ag_quota_dead
+    _ag_quota_dead = False  # fresh quota probe per run; first 429 re-latches it off
     out_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
