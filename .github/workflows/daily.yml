@@ -36,7 +36,8 @@ jobs:
           GEMINI_IMAGE_MODEL: ${{ vars.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-image' }}
           CFAI_TOKEN: ${{ secrets.CFAI_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_IMAGE_MODEL: ${{ vars.CF_IMAGE_MODEL || '@cf/black-forest-labs/flux-1-schnell' }}
+          CF_IMAGE_MODEL: ${{ vars.CF_IMAGE_MODEL || '@cf/black-forest-labs/flux-2-klein-4b' }}
+          CF_HERO_IMAGE_MODEL: ${{ vars.CF_HERO_IMAGE_MODEL || '@cf/black-forest-labs/flux-2-dev' }}
           SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
           IMAGE_API_BASE: ${{ vars.IMAGE_API_BASE || 'https://api.siliconflow.cn/v1' }}
           IMAGE_API_MODEL: ${{ vars.IMAGE_API_MODEL || 'Kwai-Kolors/Kolors' }}

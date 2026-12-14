@@ -93,7 +93,8 @@ class Config:
     gemini_image_model: str = "gemini-3.1-flash-image"
     cf_token: str = ""                  # Cloudflare Workers AI (free allocation): zero-budget image stage
     cf_account_id: str = ""
-    cf_image_model: str = "@cf/black-forest-labs/flux-1-schnell"
+    cf_image_model: str = "@cf/black-forest-labs/flux-2-klein-4b"       # symbolic panels (~156 neurons/img)
+    cf_hero_image_model: str = "@cf/black-forest-labs/flux-2-dev"       # Beat-1 hero only (~3k neurons/img)
     image_api_key: str = ""             # OpenAI-compatible image endpoint (SiliconFlow Kolors free tier)
     image_api_base: str = "https://api.siliconflow.cn/v1"
     image_api_model: str = "Kwai-Kolors/Kolors"
@@ -139,7 +140,8 @@ def load_config() -> Config:
         gemini_image_model=g("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         cf_token=g("CFAI_TOKEN") or g("CF_API_TOKEN"),
         cf_account_id=g("CF_ACCOUNT_ID"),
-        cf_image_model=g("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell") or "@cf/black-forest-labs/flux-1-schnell",
+        cf_image_model=g("CF_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-klein-4b",
+        cf_hero_image_model=g("CF_HERO_IMAGE_MODEL") or "@cf/black-forest-labs/flux-2-dev",
         image_api_key=g("SILICONFLOW_API_KEY") or g("IMAGE_API_KEY"),
         image_api_base=(g("IMAGE_API_BASE") or "https://api.siliconflow.cn/v1").rstrip("/"),
         image_api_model=g("IMAGE_API_MODEL") or "Kwai-Kolors/Kolors",
@@ -749,17 +751,28 @@ def _gemini_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     raise RuntimeError("Gemini image returned no image part")
 
 
-def _cf_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    """Cloudflare Workers AI FLUX.1-schnell (free allocation, zero budget): txt2img only —
+def _cf_image(cfg: Config, prompt: str, reference: bytes | None, hero: bool = False) -> bytes:
+    """Cloudflare Workers AI (free 10k Neurons/day): FLUX.2-klein-4b for symbolic panels
+    (portrait 768x1344, ~156 neurons/img) and FLUX.2-dev for the Beat-1 hero only
+    (1024x1024 @20 steps, ~3k neurons) — a full run costs ~4.7k of the daily allocation.
+    FLUX.2 models take multipart form fields; legacy schnell took JSON. Txt2img only:
     the reference frame is ignored (our only character shot generates it, never edits it).
-    REST returns {"image": <base64 jpeg>}; some bindings return binary — handle both."""
+    Responses are {"image": <base64>} JSON or binary — handle both."""
     if not (cfg.cf_token and cfg.cf_account_id):
         raise RuntimeError("CFAI_TOKEN/CF_ACCOUNT_ID not set")
-    r = requests.post(
-        f"https://api.cloudflare.com/client/v4/accounts/{cfg.cf_account_id}/ai/run/{cfg.cf_image_model}",
-        timeout=300, headers={"Authorization": f"Bearer {cfg.cf_token}",
-                              "Content-Type": "application/json"},
-        json={"prompt": (prompt or "")[:2000], "steps": 4})
+    model = cfg.cf_hero_image_model if hero else cfg.cf_image_model
+    url = f"https://api.cloudflare.com/client/v4/accounts/{cfg.cf_account_id}/ai/run/{model}"
+    headers = {"Authorization": f"Bearer {cfg.cf_token}"}
+    if "flux-2" in model:  # multipart form (dev changelog shape); files=(None,val) = plain fields
+        fields = {"prompt": (None, (prompt or "")[:2000]),
+                  "width": (None, "1024" if hero else "768"),
+                  "height": (None, "1024" if hero else "1344")}
+        if "dev" in model:
+            fields["steps"] = (None, "20")
+        r = requests.post(url, timeout=300, headers=headers, files=fields)
+    else:
+        r = requests.post(url, timeout=300, headers={**headers, "Content-Type": "application/json"},
+                          json={"prompt": (prompt or "")[:2000], "steps": 4})
     if r.status_code != 200:
         raise RuntimeError(f"Cloudflare image -> {r.status_code}: {r.text[:300]}")
     if (r.headers.get("content-type") or "").startswith("image/"):
@@ -838,7 +851,7 @@ _gemini_quota_dead = False  # same latch for the direct Gemini stage (zero-quota
 
 
 def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
-                      exclude: tuple = ()) -> tuple[str, bytes]:
+                      exclude: tuple = (), hero: bool = False) -> tuple[str, bytes]:
     """Antigravity -> Gemini -> Cloudflare -> OpenAI-compat (SiliconFlow) -> Agnes; first valid wins.
     Each stage is skipped when unkeyed or quota-latched. (OpenRouter removed from the image
     chain: it has no free image models, and the account carries no credits — every call 402'd.)"""
@@ -849,7 +862,7 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
     if cfg.gemini_key and not _gemini_quota_dead:
         stages.append(("gemini", lambda: _gemini_image(cfg, prompt, reference)))
     if cfg.cf_token and cfg.cf_account_id:
-        stages.append(("cloudflare", lambda: _cf_image(cfg, prompt, reference)))
+        stages.append(("cloudflare", lambda: _cf_image(cfg, prompt, reference, hero=hero)))
     if cfg.image_api_key:
         stages.append(("openai", lambda: _openai_image(cfg, prompt, reference)))
     stages.append(("agnes", lambda: _agnes_image(cfg, prompt, reference)))
@@ -913,7 +926,8 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
         # safety filters false-positive on some suffix/character wording.
         for attempt_prompt in dict.fromkeys([full, shot.image_prompt]):
             try:
-                provider, data = _shot_image_named(cfg, attempt_prompt, canon if shot.character else None)
+                provider, data = _shot_image_named(cfg, attempt_prompt, canon if shot.character else None,
+                                                   hero=shot.character)
                 break
             except Exception as e:  # noqa: BLE001
                 last = e
@@ -934,7 +948,8 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
             for exclude in [(provider,), ()]:
                 try:
                     provider2, data2 = _shot_image_named(cfg, distinct_prompt,
-                                                         canon if shot.character else None, exclude=exclude)
+                                                         canon if shot.character else None, exclude=exclude,
+                                                         hero=shot.character)
                 except RuntimeError as e2:
                     last = e2
                     continue

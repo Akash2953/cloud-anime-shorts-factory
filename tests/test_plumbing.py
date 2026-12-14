@@ -183,7 +183,7 @@ class TestProviderChains(unittest.TestCase):
 
 class TestCloneGuard(unittest.TestCase):
     def test_action_clone_retries_full_chain_when_other_providers_dead(self):
-        def fake_named(cfg, prompt, reference, exclude=()):
+        def fake_named(cfg, prompt, reference, exclude=(), hero=False):
             if "Completely different" in prompt:
                 if exclude:  # other providers quota-dead on the excluding retry
                     raise RuntimeError("429 quota exhausted")

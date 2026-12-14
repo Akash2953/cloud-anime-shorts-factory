@@ -447,9 +447,37 @@ class TestCloudflareImageStage(unittest.TestCase):
         with unittest.mock.patch.object(factory.requests, "post", side_effect=fake_post):
             data = factory._cf_image(cfg, "manga hero prompt", None)
         self.assertEqual(data, self._png())
-        self.assertIn("/accounts/acc9/ai/run/@cf/black-forest-labs/flux-1-schnell", captured["url"])
+        # default symbolic model is now FLUX.2-klein-4b via multipart (portrait 768x1344)
+        self.assertIn("/accounts/acc9/ai/run/@cf/black-forest-labs/flux-2-klein-4b", captured["url"])
         self.assertEqual(captured["kw"]["headers"]["Authorization"], "Bearer tok")
-        self.assertEqual(captured["kw"]["json"]["prompt"], "manga hero prompt")
+        fields = {k: v[1] for k, v in captured["kw"]["files"].items()}
+        self.assertEqual(fields["prompt"], "manga hero prompt")
+        self.assertEqual((fields["width"], fields["height"]), ("768", "1344"))
+
+    def test_cf_hero_uses_flux2_dev_multipart(self):
+        import base64 as _b64
+        captured = {}
+        class FakeResp:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            text = ""
+            content = b""
+            def json(self):
+                return {"image": _b64.b64encode(TestCloudflareImageStage._png(self)).decode()}
+        def fake_post(url, **kw):
+            captured.update(url=url, kw=kw)
+            return FakeResp()
+        cfg = factory.Config(cf_token="tok", cf_account_id="acc9")
+        with unittest.mock.patch.object(factory.requests, "post", side_effect=fake_post):
+            factory._cf_image(cfg, "hero prompt", None, hero=True)
+        self.assertIn("flux-2-dev", captured["url"])
+        fields = {k: v[1] for k, v in captured["kw"]["files"].items()}
+        self.assertEqual((fields["width"], fields["height"], fields["steps"]), ("1024", "1024", "20"))
+
+    def test_cf_defaults_are_higher_quality_models(self):
+        cfg = factory.Config()
+        self.assertEqual(cfg.cf_image_model, "@cf/black-forest-labs/flux-2-klein-4b")
+        self.assertEqual(cfg.cf_hero_image_model, "@cf/black-forest-labs/flux-2-dev")
 
 
 class TestOpenAiCompatImageStage(unittest.TestCase):
