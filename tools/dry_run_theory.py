@@ -26,8 +26,8 @@ BEATS = [
     "Sukuna was never one person in Chapter 1.",                                  # B1 hook (8w)
     "Chapter 1 calls the finger a cursed object, never a human body.",            # B2 clue
     "The narrator separates the vessel from the name twice in two chapters.",     # B2 clue
-    "Step one, the name predates the boy it possessed in that shrine.",           # B3 step 1
-    "Step two, the vessel reacts to a second voice inside his own head.",         # B3 step 2
+    "The name predates the boy it possessed in that shrine.",                     # B3 deduction
+    "The vessel answers a second voice buried inside his own head.",              # B3 deduction
     "That reframes the heart swap in Chapter 2 completely for everyone.",         # B3/B4 turn
     "Two identities hid in one cursed object all along.",                         # B4 punch 1
     "The boy was just the door it opened.",                                       # B4 punch 2

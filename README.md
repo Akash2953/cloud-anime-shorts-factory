@@ -44,11 +44,15 @@ beat progress: hexagonal-iris opener with AF-lock brackets + right-leaning hero/
 progressive build (slam A, B1 + dashed `...` preview, exploding B2, slanted C) → strip stack +
 circular spotlight → 2×2 contact sheet + `speedline_eye_strip` slam → 3×3 burst on the punchlines
 → card-flip cheat into a two-page book spread (spine shading, page numbers, speech bubble,
-`つづく TO BE CONTINUED`). Diegetic corner narration boxes (`CANON CLUE`/`THEORY`/…), katakana
-SFX stamps (ドンッ/ゴゴゴ/ドクン/バシッ/ギロッ/ピピッ, Latin fallback) on cut timestamps, heavy
-white-stroked impact captions with the punch word in `#DA291C`. Frame-1 flash hook card
-(planner `hook_card`, 3–5 words) shows 0–1.8s in the safe zone (`y 230–1440`, right margin
-≥230px on 1080×1920); narration boxes stay above `y=1440`.
+`つづく TO BE CONTINUED`, shown only in the final ~0.8s after the last line). One caption system:
+heavy white-stroked impact captions with the punch word in `#DA291C` (no boxed narration card);
+short diegetic corner tags (`CLUE // 01`, `r/JUJUTSUSHI`) inside panel top corners only, katakana
+SFX stamps (ドンッ/ゴゴゴ/ドクン/バシッ/ギロッ/ピピッ, Latin fallback) on cut timestamps. Tiles never
+share image+crop (layout offsets cycle generated images; `crop_zoom` variants bias character
+panels to the upper third). Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows
+0–1.8s in the safe zone (`y 230–1440`, right margin ≥230px on 1080×1920); captions stay above
+`y=1440`. TTS respells names phonetically (`Gege`→`Geh-geh`, `Sukuna`→`Soo-koo-nah`, …) —
+captions keep normal spelling; the scorer penalizes essay-outline filler ("Step one:", …).
 Audio is never dry VO: 124 BPM dark synth/taiko bed (legacy moods keep their pads under the same
 grid; sub-150Hz-only beds are inaudible on phones) at −19.5dB under speech with envelope
 sidechain ducking, synthesized panel-snap/shutter-click/taiko foley per reveal, soft limiter.

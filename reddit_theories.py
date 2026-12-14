@@ -41,8 +41,7 @@ CURATED_THEORIES = [
     _curated("gojo-six-eyes-clue", "Why Did Gojo Hide His Eyes From Chapter 1?",
              "Chapter 1-3 clue: Gojo keeps his eyes covered until the fight matters, Geto and the curses react "
              "to the blindfold itself, and the Six Eyes are treated as a targeting system, not just vision. "
-             "Deduction step one: the blindfold limits output. Step two: removing it is a tell that the enemy "
-             "has crossed a threshold."),
+             "The blindfold limits output, so removing it tells everyone the enemy just crossed a threshold."),
     _curated("kenjaku-scar", "What Was Kenjaku's Real Body Before Shibuya?",
              "Chapter 143 clue: the stitched forehead scar is never treated as a wound, and multiple hosts "
              "share the same technique through different bodies. Fans read the scar as the vessel mechanism: "

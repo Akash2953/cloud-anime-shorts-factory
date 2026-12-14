@@ -1,6 +1,7 @@
 """Reddit theory pivot: fetcher/filter/dedup, hybrid prompts, halftone,
 KOMA layouts, 124 BPM sidechain mix. Offline only. Run: python -m pytest tests/ -q"""
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -66,9 +67,9 @@ class TestHybridPrompts(unittest.TestCase):
                  "image_prompt": "close-up of Sukuna's copyrighted face smiling", "character": True},
                 {"narration": "Chapter 1 already split the name in two.",
                  "image_prompt": "anime screenshot of a shrine", "character": False},
-                {"narration": "Step one, the name was spoken like a title.",
+                {"narration": "The name was spoken like a title from the start.",
                  "image_prompt": "hands holding a split mask", "character": False},
-                {"narration": "Step two, the vessel reacts to a second voice.",
+                {"narration": "The vessel reacts to a second voice inside.",
                  "image_prompt": "two shadows on a wall diagram", "character": False},
                 {"narration": "Did Gege plan this from Chapter 1, or is this a reach?",
                  "image_prompt": "open manga book with spine", "character": False},
@@ -189,6 +190,141 @@ class TestTheoryAudio(unittest.TestCase):
         clips = [np.sin(np.arange(factory.SAMPLE_RATE // 2) / factory.SAMPLE_RATE * 220).astype(np.float32) * 0.9] * 2
         mixed, _ = factory.build_mix(clips, "theory")
         self.assertLessEqual(float(np.abs(mixed).max()), 0.9)
+
+
+class TestAuditFixes(unittest.TestCase):
+    def test_multi_panel_offsets_are_distinct(self):
+        for i in (2, 4, 5, 7, 8, 10):  # progressive pair, strip stack, contact sheets, burst
+            panels = factory._panel_layouts(i, 12, 1080, 1920)
+            offs = [o for _k, _r, o in panels]
+            self.assertEqual(len(offs), len(set(offs)), (i, panels))
+
+    def test_crop_zoom_upper_bias_keeps_top_of_frame(self):
+        arr = np.full((200, 100, 3), 255, np.uint8)
+        arr[:60] = (255, 0, 0)  # red band at the top (the "head" zone)
+        img = Image.fromarray(arr)
+        up = np.asarray(factory.crop_zoom(img, 100, 100, pan_y=-0.35)).astype(int)
+        mid = np.asarray(factory.crop_zoom(img, 100, 100, pan_y=0.0)).astype(int)
+        red = lambda a: float(((a[:, :, 0] > 200) & (a[:, :, 1] < 100)).mean())
+        self.assertGreater(red(up), red(mid) + 0.1, (red(up), red(mid)))
+
+    def test_hero_prompt_specifies_headroom(self):
+        p = TestHybridPrompts()._plan()
+        low = p.shots[0].image_prompt.lower()
+        self.assertIn("generous headroom", low)
+        self.assertIn("upper third", low)
+
+    def test_corner_tags_are_short(self):
+        for i in range(12):
+            tag = factory._corner_tag_text(i, 12)
+            self.assertLessEqual(len(tag.split()), 3, tag)
+        self.assertEqual(factory._corner_tag_text(0, 12), "r/JUJUTSUSHI")
+        self.assertIn("CLUE //", factory._corner_tag_text(2, 12))
+
+    def test_bubble_wrap_never_overflows_or_splits_words(self):
+        lines = factory._wrap_bubble_text("Did Gege plan this entire massacre from Chapter 1?")
+        self.assertLessEqual(len(lines), 3)
+        self.assertTrue(all(len(x) <= 14 for x in lines), lines)
+        self.assertEqual(lines, ["Did Gege plan", "this entire", "massacre from"])  # whole words only
+
+    def test_phonetic_map_tts_only(self):
+        out = factory._phonetic("Gege hid Sukuna from Yuji and Ryomen saw it.")
+        self.assertIn("Geh-geh", out)
+        self.assertIn("Soo-koo-nah", out)
+        self.assertIn("Yoo-jee", out)
+        self.assertIn("Ree-oh-men", out)
+        self.assertNotIn("Gege", out)
+
+    def test_narrate_sends_phonetic_but_plan_keeps_display_text(self):
+        import types
+        captured = {}
+
+        class FakeKokoro:
+            def __init__(self, *a): pass
+            def create(self, text, voice=None, speed=1.0, lang=None):
+                captured["text"] = text
+                return np.zeros(factory.SAMPLE_RATE, dtype=np.float32) + 0.1, factory.SAMPLE_RATE
+
+        fake = types.ModuleType("kokoro_onnx"); fake.Kokoro = FakeKokoro
+        texts = ["Did Gege plan Sukuna from Chapter 1?"]
+        with unittest.mock.patch.dict(sys.modules, {"kokoro_onnx": fake}), \
+                unittest.mock.patch.object(factory, "_ensure_kokoro", return_value=("m", "v")):
+            factory.narrate(texts, "af_heart")
+        self.assertIn("Geh-geh", captured["text"])
+        self.assertEqual(texts[0], "Did Gege plan Sukuna from Chapter 1?")
+
+    def test_script_bans_essay_outline_filler(self):
+        self.assertNotIn('"Step one... Step two..."', factory.PROMPT)
+        self.assertIn("Step one:", factory.PROMPT)  # banned explicitly, not taught
+        from story_scorer import score_plan
+        beats = ["Sukuna was never one person in Chapter 1 at all.",
+                 "Step one: examine the heart swap scene in Chapter 2 closely now.",
+                 "Step two: notice how the narrator splits the vessel from the name.",
+                 "Gege hid the second identity inside the cursed finger object.",
+                 "Yuji answers a voice that was never his own voice inside.",
+                 "That choice reframes every vessel scene Gege drew afterward.",
+                 "Two names, one object, zero body shown anywhere on panel.",
+                 "The boy was only the door the curse walked through.",
+                 "No original body appears in any chapter Gege published.",
+                 "Did Gege plan Sukuna from Chapter 1, or is this a reach?"]
+        r = score_plan("Sukuna Was NEVER One Person", beats)
+        detail = r["dimensions"]["BURSTINESS"]["detail"].lower()
+        self.assertTrue("step one" in detail or "step two" in detail, detail)
+        root = Path(__file__).resolve().parent.parent
+        self.assertNotIn("Step one", (root / "tools" / "dry_run_theory.py").read_text())
+
+
+class TestAuditRender(unittest.TestCase):
+    def _render(self, tmp: Path):
+        plan = factory.Plan("Sukuna Was NEVER One Person", "sorcerer silhouette", [
+            factory.Shot("Sukuna was never one person in Chapter 1.", "hero", True),
+            factory.Shot("Did Gege plan this from Chapter 1 at all?", "door", False),
+            factory.Shot("Did Gege plan Sukuna from Chapter 1, or is this a reach?", "book", False),
+        ], genre="Mystery", hook_card="NEVER ONE PERSON")
+        frames = []
+        for i, lum in enumerate((30, 230, 130)):  # dark / bright / midgrey solids, no red in source
+            p = tmp / f"s{i}.png"
+            Image.new("RGB", (270, 480), (lum, lum, lum)).save(p)
+            frames.append(p)
+        factory.render_video(plan, frames, np.zeros(factory.SAMPLE_RATE * 3, dtype=np.float32),
+                             [1.0, 1.0, 1.0], tmp / "c.mp4", size=(270, 480), fps=8)
+        return tmp / "c.mp4"
+
+    def _grab(self, mp4, at, tmp):
+        dest = tmp / f"g{at}.png"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(at), "-i", str(mp4),
+                        "-frames:v", "1", str(dest)], check=True)
+        return np.asarray(Image.open(dest).convert("RGB")).astype(int)
+
+    def test_no_bottom_narration_box(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            out = self._render(tmp)
+            f = self._grab(out, 1.5, tmp)
+            h, w = f.shape[:2]
+            band = f[int(h * 0.68):int(h * 0.75)]  # old narration-box zone
+            white_frac = float((np.abs(band - 255).max(axis=2) < 12).mean())
+            self.assertLess(white_frac, 0.35, white_frac)  # no big white box; caption text only
+
+    def test_burst_tiles_distinct_and_end_card_late(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            out = self._render(tmp)
+            h, w = 480, 270
+            f_mid = self._grab(out, 1.5, tmp)  # climax burst beat (n=3: i=1)
+            means = []
+            for r in range(3):
+                for c in range(3):
+                    cy = int(h * (0.12 + (r + 0.5) * 0.17))
+                    cx = int(w * ((c + 0.5) / 3))
+                    tile = f_mid[cy - 8:cy + 8, cx - 8:cx + 8]
+                    means.append(float(tile.mean()))
+            distinct = len({round(m / 40) for m in means})
+            self.assertGreaterEqual(distinct, 3, means)
+            bar = lambda a: float((np.abs(a[int(h * 0.50):int(h * 0.56), int(w * 0.1):int(w * 0.9)]
+                                         - factory.VERMILION).max(axis=2) < 30).mean())
+            self.assertLess(bar(self._grab(out, 2.05, tmp)), 0.05)   # final beat, VO still running
+            self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card
 
 
 def _rms(x):

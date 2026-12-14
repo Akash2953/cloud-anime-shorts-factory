@@ -50,7 +50,8 @@ GREETINGS = ("today", "in this video", "stop scrolling", "welcome", "hey guys",
 SLOP = ("little did", "what happened next", "will shock you", "mind-blowing",
         "game-changer", "game changer", "delve", "furthermore", "moreover",
         "in conclusion", "it is important to note", "in today's fast-paced",
-        "in a world", "unbelievable", "jaw-dropping")
+        "in a world", "unbelievable", "jaw-dropping",
+        "step one", "step two", "examine the", "notice how")  # essay-outline filler (audit fix)
 
 CLICHES = ("impossible truth", "something moving", "a presence", "unspeakable",
            "dark secret", "chilling truth", "haunting presence", "something lurks",

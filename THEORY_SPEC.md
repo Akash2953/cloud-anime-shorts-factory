@@ -21,7 +21,8 @@
 ## 5-Beat Script Structure (42s target)
 - Beat 1 (0–3.2s, Frame-1 Flash): State the canon contradiction bluntly in <= 10 words.
 - Beat 2 (3.2–13s): Give the exact canon detail everyone missed (chapter/arc clue).
-- Beat 3 (13–24.5s): Walk through the Reddit theory's core deduction in 2 sharp steps.
+- Beat 3 (13–24.5s): Walk through the Reddit theory's core deduction as punchy spoken lore.
+  Ban essay-outline filler ("Step one:", "Step two:", "examine...", "notice...").
 - Beat 4 (24.5–37.5s): Drop the twist / implication that reframes a major scene + 3 rapid punchlines.
 - Beat 5 (37.5–42s): End on a 1-line debate trigger ("Did Gege plan this from Chapter 1, or is this a reach?") + TO BE CONTINUED card.
 
@@ -43,8 +44,15 @@
   strip-stack + circular spotlight page; 2×2 contact sheet + `speedline_eye_strip` slam; 3×3
   contact-sheet burst on the punchlines; finale card-flip into an open two-page book spread
   (spine shading, page numbers, source credit, `つづく / TO BE CONTINUED`).
-- Diegetic corner narration boxes (`CANON CLUE`, `THEORY`, …), katakana SFX stamps
-  (`ドンッ`, `ゴゴゴ`, `ドクン`, `バシッ`, `ギロッ`, `ピピッ`) on cut timestamps, heavy white-stroked
-  impact captions in the lower safe zone with the punch word in `#DA291C`.
+- One caption system only: heavy white-stroked impact captions in the lower safe zone with the
+  punch word in `#DA291C`. No boxed narration card. Short diegetic corner tags inside the top
+  corner of panels only (`CLUE // 01`, `r/JUJUTSUSHI`, …). Katakana SFX stamps (`ドンッ`, `ゴゴゴ`,
+  `ドクン`, `バシッ`, `ギロッ`, `ピピッ`) on cut timestamps.
+- No two tiles share image+crop: layout offsets cycle through generated images and crop variants
+  (upper-third face bias for character panels, zoomed/off-center details for the rest).
+- Speech bubbles wrap to ≤3 lines of ≤14 chars, whole words only. `つづく TO BE CONTINUED`
+  appears only in the final ~0.8s, after the last voiceover line.
+- TTS pronunciation map (audio only, captions unchanged): Gege→Geh-geh, Yuji→Yoo-jee,
+  Ryomen→Ree-oh-men, Sukuna→Soo-koo-nah.
 - Audio: rhythmic 124 BPM dark synth/taiko bed at −19.5 dB under voice RMS with envelope sidechain
   ducking, synthesized panel-snap/shutter-click/taiko-thud SFX on every reveal, soft limiter.

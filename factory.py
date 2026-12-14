@@ -43,7 +43,8 @@ VERMILION_HEX, VERMILION = "#DA291C", (218, 41, 28)   # flat unshaded spot, theo
 INK_101012 = (16, 16, 18)                             # 1-bit G-pen ink after halftone snap
 PAPER_CREAM = (244, 240, 230)                         # #F4F0E6 warm cream
 HERO_PANEL_STYLE = ("original heavily stylized seinen manga character illustration, recognizable iconic "
-                    "silhouette, markings, outfit and pose, crisp 1-bit black G-pen ink linework, dense "
+                    "silhouette, markings, outfit and pose, framed with generous headroom, full head and "
+                    "eyes centered in upper third, never cropped at the top edge, crisp 1-bit black G-pen ink linework, dense "
                     "Ben-Day halftone dot screentones, warm cream paper #F4F0E6, flat unshaded vermilion "
                     "red #DA291C spot accents only, no soft airbrush glow, no gradients, no text, "
                     "no speech bubbles, no watermark, no panel borders, no screenshot, no manga scan")
@@ -298,7 +299,9 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 5 spoken groups mapped onto exactly {n} shots in this order:
   Beat 1 (0-3.2s): blunt canon contradiction in <=10 words, naming the title subject.
   Beat 2 (3.2-13s): the specific canon evidence everyone missed (digit chapter, named place/scene).
-  Beat 3 (13-24.5s): the Reddit theory's core deduction in 2 sharp steps ("Step one... Step two...").
+  Beat 3 (13-24.5s): the Reddit theory's core deduction as punchy spoken lore grounded in the
+  thread's actual chapter facts — never essay-outline filler (ban "Step one:", "Step two:",
+  "examine...", "notice..."; write like a person arguing online, not a school essay).
   Beat 4 (24.5-37.5s): the twist/implication reframing a major scene, ending with 3 rapid punchlines.
   Beat 5 (37.5-42s): ONE debate-trigger line ("Did Gege plan this from Chapter 1, or is this a reach?")
   that repeats a content word from beat 1.
@@ -868,6 +871,16 @@ def _ensure_kokoro(voice: str) -> tuple[Path, Path]:
     return model, voices
 
 
+PRONUNCIATION = {"Gege": "Geh-geh", "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah"}
+
+
+def _phonetic(text: str) -> str:
+    """TTS-only pronunciation respelling; display captions keep the original spelling."""
+    for name, phon in PRONUNCIATION.items():
+        text = re.sub(rf"\b{name}\b", phon, text or "", flags=re.I)
+    return text
+
+
 def narrate(texts: list[str], voice: str) -> list[np.ndarray]:
     """One waveform per line, retried; silence raises instead of shipping a hole."""
     from kokoro_onnx import Kokoro
@@ -879,7 +892,7 @@ def narrate(texts: list[str], voice: str) -> list[np.ndarray]:
         last = ""
         for _ in range(3):
             try:
-                audio, sr = k.create(text, voice=voice, speed=1.0, lang=lang)
+                audio, sr = k.create(_phonetic(text), voice=voice, speed=1.0, lang=lang)
                 audio = np.asarray(audio, dtype=np.float32)
                 if sr == SAMPLE_RATE and audio.size > SAMPLE_RATE * 0.15 and float(np.abs(audio).max()) > 1e-3:
                     break
@@ -1085,20 +1098,29 @@ def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
     return img.crop((x, y, x + w, y + h))
 
 
+# Distinct crop regions cycled per tile so adjacent panels never share image+crop:
+# (pan_x, pan_y, zoom) — pan_y -0.35 biases the window to the upper third (faces/eyes).
+CROP_VARIANTS = [(0.0, -0.35, 1.12), (-0.3, -0.1, 1.28), (0.3, 0.08, 1.22),
+                 (0.0, 0.22, 1.4), (-0.35, 0.3, 1.18), (0.35, -0.28, 1.3)]
+
+
+def crop_zoom(img: Image.Image, w: int, h: int, pan_x: float = 0.0, pan_y: float = 0.0,
+              zoom: float = 1.0) -> Image.Image:
+    """Cover-crop to w:h at `zoom` with the window offset by pan (-1..1 per axis);
+    pan_y=-0.35 anchors on the upper third so heads/eyes keep headroom."""
+    zoom = max(1.0, zoom)
+    tw, th = int(w * zoom), int(h * zoom)
+    scale = max(tw / img.width, th / img.height)
+    img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+    fx = min(1.0, max(0.0, 0.5 + pan_x / 2))
+    fy = min(1.0, max(0.0, 0.5 + pan_y / 2))
+    x, y = int((img.width - tw) * fx), int((img.height - th) * fy)
+    out = img.crop((x, y, x + tw, y + th))
+    return out.resize((w, h), Image.LANCZOS) if (tw, th) != (w, h) else out
+
+
 PAPER = (244, 240, 230)   # warm manga paper #F4F0E6
 INK = (20, 20, 24)        # G-pen ink #141418
-
-
-def _wrap_lines(draw: ImageDraw.ImageDraw, text: str, font, max_w: float) -> list[str]:
-    lines, cur = [], ""
-    for word in text.split():
-        if draw.textlength(f"{cur} {word}".strip(), font=font) > max_w and cur:
-            lines.append(cur); cur = word
-        else:
-            cur = f"{cur} {word}".strip()
-    if cur:
-        lines.append(cur)
-    return lines
 
 
 def _screen_mask(arr: np.ndarray) -> np.ndarray:
@@ -1228,7 +1250,7 @@ def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, i
         mid = margin + pw // 2
         hgt = top + int(Hd * 0.38)
         return [("page_left", (margin, top, mid - gutter // 2, hgt), 0),
-                ("page_right", (mid + gutter // 2, top, margin + pw, hgt), 0)]
+                ("page_right", (mid + gutter // 2, top, margin + pw, hgt), 1)]
     if i == n - 2 and n > 2:  # Page 5 climax: 3 rapid punchlines over a 3x3 contact-sheet burst
         cell_w, cell_h = (pw - 2 * gutter) // 3, (int(Hd * 0.51) - 2 * gutter) // 3
         out = []
@@ -1237,7 +1259,7 @@ def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, i
                 x0 = margin + c * (cell_w + gutter)
                 y0 = top + r * (cell_h + gutter)
                 out.append(("impact" if (r, c) == (0, 0) else "burst",
-                            (x0, y0, min(margin + pw, x0 + cell_w), y0 + cell_h), 0))
+                            (x0, y0, min(margin + pw, x0 + cell_w), y0 + cell_h), r * 3 + c))
         return out
     if p < 0.31:  # Page 2 progressive build: beat index within the segment picks the sub-step
         seg_len = max(1, int(round(0.31 * (n - 1))))
@@ -1247,42 +1269,42 @@ def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, i
             bw = int(pw * 0.48)
             by = top + hA + gutter
             return [("hero", (margin, top, margin + pw, top + hA), 0),
-                    ("slanted", (margin, by, margin + bw, by + int(Hd * 0.20)), 0),
+                    ("slanted", (margin, by, margin + bw, by + int(Hd * 0.20)), 1),
                     ("preview", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.20)), 0)]
         if step == 1:  # preview explodes into B2: mid pair
             bw = int(pw * 0.48)
             by = top + gutter
             return [("slanted", (margin, by, margin + bw, by + int(Hd * 0.24)), 0),
-                    ("hero", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.24)), 0)]
+                    ("hero", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.24)), 1)]
         # slide in C with the diagonal slanted gutter (drawn by caller)
         return [("hero", (margin, top, margin + pw, top + int(Hd * 0.20)), 0),
-                ("slanted", (margin, top + int(Hd * 0.20) + gutter, margin + pw, top + int(Hd * 0.44)), 0)]
+                ("slanted", (margin, top + int(Hd * 0.20) + gutter, margin + pw, top + int(Hd * 0.44)), 1)]
     if i == n // 2 and n > 2:  # Page 4 slam (checked before strip stack): top pair + eye strip
         pair_h = int(Hd * 0.17)
         bw = int(pw * 0.55)
         y = int(Hd * 0.34)
         return [("hero", (margin, top, margin + bw, top + pair_h), 0),
-                ("slanted", (margin + bw + gutter, top, margin + pw, top + pair_h + int(Hd * 0.04)), 0),
-                ("eyestrip", (margin, y, margin + pw, y + int(Hd * 0.20)), 0)]
+                ("slanted", (margin + bw + gutter, top, margin + pw, top + pair_h + int(Hd * 0.04)), 1),
+                ("eyestrip", (margin, y, margin + pw, y + int(Hd * 0.20)), 2)]
     if p < 0.58 and n > 3:  # Page 3 strip stack: strips accumulate, then a circular spotlight
         seg_i = i - int(0.31 * (n - 1))
         strips = min(3, 1 + max(0, seg_i))
         sh = int(Hd * 0.15)
-        out = [("hero", (margin, top + k * (sh + gutter), margin + pw, top + (k + 1) * sh + k * gutter), 0)
+        out = [("hero", (margin, top + k * (sh + gutter), margin + pw, top + (k + 1) * sh + k * gutter), k)
                for k in range(strips)]
         if seg_i >= 2:  # circular spotlight panel: swap the 3rd strip for a circle, stay above the divider
             out = out[:2]
             d = int(min(pw * 0.62, Hd * 0.20))
             cx = margin + pw // 2
             y0 = top + 2 * (sh + gutter) + gutter
-            out.append(("spotlight", (cx - d // 2, y0, cx + d // 2, y0 + d), 0))
+            out.append(("spotlight", (cx - d // 2, y0, cx + d // 2, y0 + d), 2))
         return out
     # Page 4 contact sheet: pre-climax beats build a 2x2 grid tile by tile (same image cropped per tile)
     cw, ch = pw // 2 - gutter // 2, int(Hd * 0.24)
     tiles = [("hero", (margin, top, margin + cw, top + ch), 0),
-             ("slanted", (margin + cw + gutter, top, margin + pw, top + ch), 0),
-             ("hero", (margin, top + ch + gutter, margin + cw, top + 2 * ch + gutter), 0),
-             ("slanted", (margin + cw + gutter, top + ch + gutter, margin + pw, top + 2 * ch + gutter), 0)]
+             ("slanted", (margin + cw + gutter, top, margin + pw, top + ch), 1),
+             ("hero", (margin, top + ch + gutter, margin + cw, top + 2 * ch + gutter), 2),
+             ("slanted", (margin + cw + gutter, top + ch + gutter, margin + pw, top + 2 * ch + gutter), 3)]
     shown = 2 + (i % 2)  # alternate 2-tile / 4-tile builds so successive beats differ
     if shown == 2:  # stretch the pair to fill the page instead of leaving a blank lower half
         tall = int(Hd * 0.40)
@@ -1321,31 +1343,26 @@ def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, f
             draw.ellipse([xx - rad, yy - rad, xx + rad, yy + rad], fill=spot)
 
 
-def _narration_box(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple | None = None,
-                   label: str = "") -> None:
-    """White manga narration box, ink border, black text, spot-color offset shadow
-    (UI only) — always above the safe-zone floor."""
-    x0, y0, x1, y1 = rect
-    if spot:
-        off = max(3, (x1 - x0) // 160)
-        draw.rectangle([x0 + off, y0 + off, x1 + off, y1 + off], fill=spot)
-    size_pt = max(24, (x1 - x0) // 22)
-    font = _font(size_pt)
-    lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
-    lh = (font.size + 10) if hasattr(font, "size") else 36
-    while len(lines) * lh > (y1 - y0) * 0.92 and size_pt > 14:  # shrink-to-fit: never spill below safe_bottom
-        size_pt -= 4; font = _font(size_pt)
-        lines = _wrap_lines(draw, text, font, (x1 - x0) * 0.88)
-        lh = (font.size + 10) if hasattr(font, "size") else 36
-    draw.rectangle(rect, fill=(255, 255, 255), outline=INK, width=max(3, (x1 - x0) // 180))
-    if label:  # diegetic corner tag pill ABOVE the box (never over narration text)
-        lw = draw.textlength(label, font=font) + 18
-        draw.rectangle([x0, y0 - lh, x0 + lw, y0], fill=INK)
-        draw.text((x0 + 9, y0 - lh + 3), label, font=font, fill=(255, 255, 255))
-    y = y0 + max(6, ((y1 - y0) - lh * len(lines)) // 2)
-    for line in lines:
-        draw.text(((x0 + x1 - draw.textlength(line, font=font)) / 2, y), line, font=font, fill=INK)
-        y += lh
+def _corner_tag_text(i: int, n: int) -> str:
+    """Short diegetic top-corner tag per beat group (2-3 words max)."""
+    if i == 0:
+        return "r/JUJUTSUSHI"
+    p = i / max(1, n - 1)
+    return "CLUE // 01" if p < 0.31 else "THEORY // 02" if p < 0.58 else "TWIST // 03" if p < 0.89 else "DEBATE // 04"
+
+
+def _corner_tag(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
+    """Small ink pill inside the panel's top-left corner — the ONLY in-panel label."""
+    x0, y0, x1, _y1 = rect
+    size = max(12, (x1 - x0) // 30)
+    font = _font(size)
+    while size > 9 and draw.textlength(text, font=font) > (x1 - x0) * 0.38:
+        size -= 2; font = _font(size)
+    tw = draw.textlength(text, font=font)
+    pad = size // 2
+    lh = (font.size if hasattr(font, "size") else size) + pad
+    draw.rectangle([x0 + 6, y0 + 6, x0 + 6 + tw + pad * 2, y0 + 6 + lh], fill=INK)
+    draw.text((x0 + 6 + pad, y0 + 6 + pad // 2), text, font=font, fill=(255, 255, 255))
 
 
 def _af_brackets(draw: ImageDraw.ImageDraw, rect: tuple, spot: tuple) -> None:
@@ -1369,11 +1386,6 @@ def _dashed_rect(draw: ImageDraw.ImageDraw, rect: tuple) -> None:
         draw.line([(x1, y), (x1, min(y + step, y1))], fill=INK, width=3)
 
 
-def _beat_label(i: int, n: int) -> str:
-    p = i / max(1, n - 1)
-    return "HOOK" if p == 0 else "CANON CLUE" if p < 0.31 else "THEORY" if p < 0.58 else "TWIST" if p < 0.89 else "DEBATE"
-
-
 def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: int) -> None:
     """Heavy white-stroked lower-third caption; final (punch) word in vermilion."""
     words = text.upper().strip(".,!?").split()[:6]
@@ -1393,18 +1405,46 @@ def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: i
     draw.text((px, y), punch, font=font, fill=VERMILION)
 
 
+def _wrap_bubble_text(text: str, max_chars: int = 14, max_lines: int = 3) -> list[str]:
+    """Greedy whole-word wrap: <=max_chars/line, <=max_lines lines; overflow words are
+    dropped whole (never a mid-word/mid-phrase cut). Overlong words chunk at max_chars."""
+    lines: list[str] = []
+    cur = ""
+    for word in (text or "").split():
+        chunks = [word[k:k + max_chars] for k in range(0, len(word), max_chars)] or [word]
+        for piece in chunks:
+            cand = f"{cur} {piece}".strip()
+            if len(cand) <= max_chars:
+                cur = cand
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = piece
+            if len(lines) >= max_lines:
+                return lines[:max_lines]
+    if cur and len(lines) < max_lines:
+        lines.append(cur)
+    return lines
+
+
 def _speech_bubble(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
     x0, y0, x1, y1 = rect
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
     rw, rh = max(30, (x1 - x0) // 3), max(18, (y1 - y0) // 5)
     draw.polygon([(cx - rw // 4, cy + rh), (cx + rw // 2, cy + rh + rh), (cx + rw // 5, cy + rh)], fill=(255, 255, 255), outline=INK)
     draw.ellipse([cx - rw, cy - rh, cx + rw, cy + rh], fill=(255, 255, 255), outline=INK, width=4)
-    size = max(12, rh // 2)
+    lines = _wrap_bubble_text(text) or ["?"]
+    size = max(10, min(rh // max(1, len(lines)), rw * 2 // 14))
     font = _font(size)
-    while size > 10 and draw.textlength(text, font=font) > rw * 1.7:
+    widest = max(draw.textlength(x, font=font) for x in lines)
+    while size > 9 and widest > rw * 1.7:
         size -= 2; font = _font(size)
-    tw = draw.textlength(text, font=font)
-    draw.text((cx - tw / 2, cy - rh // 3), text, font=font, fill=INK)
+        widest = max(draw.textlength(x, font=font) for x in lines)
+    lh = size + 4
+    y = cy - (lh * len(lines)) // 2
+    for line in lines:
+        draw.text((cx - draw.textlength(line, font=font) / 2, y), line, font=font, fill=INK)
+        y += lh
 
 
 def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -> None:
@@ -1446,7 +1486,6 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     margin = max(6, int(Wd * 36 / 1080))      # 32-40px outer paper margins at 1080p
     card_h = int(Hd * 70 / 1920)  # flash card sits ABOVE the panel, inside y230-300 safe zone
     hook_rect = (margin, safe_top, Wd - right_clear, safe_top + card_h)
-    narr_rect = (margin, int(Hd * 0.675), Wd - margin, min(safe_bottom, int(Hd * 0.75)))
     divider_y = int(Hd * 0.655)  # in the gutter below every layout's panel bottom
     bw = max(2, int(Wd * 4 / 1080))           # 4px ink border at 1080p
     hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
@@ -1462,11 +1501,12 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
             prepared = []
-            for kind, rect, off in _panel_layouts(i, len(plan.shots), Wd, Hd):
-                src = frames[min(i + off, len(frames) - 1)]  # intro second panel = NEXT shot's image
+            for pi_, (kind, rect, off) in enumerate(_panel_layouts(i, len(plan.shots), Wd, Hd)):
+                src = frames[(i + off) % len(frames)]  # layout offset cycles to a DIFFERENT generated image per tile
                 rw, rh = rect[2] - rect[0], rect[3] - rect[1]
                 zwc, zhc = int(rw * 1.08), int(rh * 1.08)
-                ink = halftone_manga_filter(_cover(Image.open(src).convert("RGB"), zwc, zhc))
+                px, py, zm = CROP_VARIANTS[0] if (i == 0 and pi_ == 0) else CROP_VARIANTS[(pi_ + i) % len(CROP_VARIANTS)]
+                ink = halftone_manga_filter(crop_zoom(Image.open(src).convert("RGB"), zwc, zhc, px, py, zm))
                 prepared.append((kind, rect, ink, zwc, zhc))
             n = max(1, round(dur * fps))
             for f in range(n):  # slow drift across the headroom, direction alternates per beat
@@ -1558,8 +1598,8 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     pfont = _font(max(14, int(Hd * 0.018)))
                     draw.text((main_rect[0] + 8, main_rect[3] - int(Hd * 0.028)), "12", font=pfont, fill=INK)
                     draw.text((pr[2] - 30, pr[3] - int(Hd * 0.028)), "13", font=pfont, fill=INK)
-                    _speech_bubble(draw, " ".join(shot.narration.split()[:3]).strip(".,!?") or "?", pr)
-                if prepared[0][0] == "page_left":  # end-card bar below the spread
+                    _speech_bubble(draw, shot.narration.strip(".,!?") or "?", pr)
+                if prepared[0][0] == "page_left" and f / fps >= max(0.0, dur - 0.8):  # end card AFTER the VO line
                     ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), pr[2] if len(prepared) > 1 else main_rect[2]
                     ey1 = ey0 + int(Hd * 0.055)
                     draw.rectangle([ex0, ey0, ex1, ey1], fill=spot, outline=INK, width=bw)
@@ -1575,7 +1615,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     _impact_caption(draw, plan.title, main_rect[3] - int(Hd * 0.055), Wd, Hd)
                 else:
                     _impact_caption(draw, shot.narration, int(Hd * 0.775), Wd, Hd)
-                _narration_box(draw, shot.narration, narr_rect, spot, label=_beat_label(i, len(plan.shots)))
+                _corner_tag(draw, _corner_tag_text(i, len(plan.shots)), main_rect)
                 if i == 0 and elapsed + f / fps < 1.8 and hook_text:  # frame-1 flash, 0.0-1.8s
                     _hook_card(draw, hook_text, hook_rect, spot)
                 proc.stdin.write(frame.tobytes())
