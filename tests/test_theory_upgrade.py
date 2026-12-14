@@ -389,6 +389,69 @@ class TestGeminiImageStage(unittest.TestCase):
         self.assertEqual(body["generationConfig"]["responseModalities"], ["IMAGE"])
 
 
+class TestCloudflareImageStage(unittest.TestCase):
+    def setUp(self):
+        factory._ag_quota_dead = False
+        factory._gemini_quota_dead = False
+
+    def _png(self):
+        import io as _io
+        buf = _io.BytesIO(); Image.new("RGB", (32, 32), (30, 30, 200)).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_cloudflare_used_when_antigravity_and_gemini_dead(self):
+        png = self._png()
+        cfg = factory.Config(gemini_key="k", cf_token="t", cf_account_id="acc123")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
+                unittest.mock.patch.object(factory, "_gemini_image", side_effect=RuntimeError("429 quota exceeded")), \
+                unittest.mock.patch.object(factory, "_cf_image", return_value=png) as cf, \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=b"agnes-no"):
+            name, data = factory._shot_image_named(cfg, "prompt", None)
+        self.assertEqual((name, data), ("cloudflare", png))
+        cf.assert_called_once()
+
+    def test_cloudflare_skipped_without_credentials(self):
+        png = self._png()
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=png):
+            self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
+
+    def test_gemini_quota_latches_off(self):
+        png = self._png()
+        calls = []
+        def fake_gemini(cfg, p, r):
+            calls.append(1)
+            raise RuntimeError("429 You exceeded your current quota")
+        cfg = factory.Config(gemini_key="k")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
+                unittest.mock.patch.object(factory, "_gemini_image", side_effect=fake_gemini), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=png):
+            for _ in range(3):
+                self.assertEqual(factory._shot_image(cfg, "p", None), png)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(factory._gemini_quota_dead)
+
+    def test_cf_image_request_shape_and_b64_response(self):
+        import base64 as _b64
+        captured = {}
+        class FakeResp:
+            status_code = 200
+            headers = {"content-type": "application/json"}
+            text = ""
+            def json(self):
+                return {"image": _b64.b64encode(TestCloudflareImageStage._png(self)).decode()}
+        def fake_post(url, **kw):
+            captured.update(url=url, kw=kw)
+            return FakeResp()
+        cfg = factory.Config(cf_token="tok", cf_account_id="acc9")
+        with unittest.mock.patch.object(factory.requests, "post", side_effect=fake_post):
+            data = factory._cf_image(cfg, "manga hero prompt", None)
+        self.assertEqual(data, self._png())
+        self.assertIn("/accounts/acc9/ai/run/@cf/black-forest-labs/flux-1-schnell", captured["url"])
+        self.assertEqual(captured["kw"]["headers"]["Authorization"], "Bearer tok")
+        self.assertEqual(captured["kw"]["json"]["prompt"], "manga hero prompt")
+
+
 class TestMalformedJsonTolerance(unittest.TestCase):
     def test_trailing_comma_plan_parses(self):
         # live failure (run 49265860054): Antigravity emitted a trailing comma ->

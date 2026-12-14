@@ -91,6 +91,9 @@ class Config:
     agnes_image_model: str = "agnes-image-2.5-flash"
     gemini_key: str = ""                # direct Gemini API key: same image model, separate quota bucket
     gemini_image_model: str = "gemini-3.1-flash-image"
+    cf_token: str = ""                  # Cloudflare Workers AI (free allocation): zero-budget image stage
+    cf_account_id: str = ""
+    cf_image_model: str = "@cf/black-forest-labs/flux-1-schnell"
     voice: str = "auto"  # auto = map from (genre, protagonist_gender); a named voice wins
     shots: int = 12
     plan_candidates: int = 3
@@ -131,6 +134,9 @@ def load_config() -> Config:
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
         gemini_key=g("GEMINI_API_KEY"),
         gemini_image_model=g("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
+        cf_token=g("CFAI_TOKEN") or g("CF_API_TOKEN"),
+        cf_account_id=g("CF_ACCOUNT_ID"),
+        cf_image_model=g("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell") or "@cf/black-forest-labs/flux-1-schnell",
         voice=g("KOKORO_VOICE", "auto") or "auto",
         shots=_int_env("SHOTS_PER_SHORT", 12, 3, 20),
         plan_candidates=_int_env("PLAN_CANDIDATES", 3, 1, 5),
@@ -737,6 +743,30 @@ def _gemini_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     raise RuntimeError("Gemini image returned no image part")
 
 
+def _cf_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    """Cloudflare Workers AI FLUX.1-schnell (free allocation, zero budget): txt2img only —
+    the reference frame is ignored (our only character shot generates it, never edits it).
+    REST returns {"image": <base64 jpeg>}; some bindings return binary — handle both."""
+    if not (cfg.cf_token and cfg.cf_account_id):
+        raise RuntimeError("CFAI_TOKEN/CF_ACCOUNT_ID not set")
+    r = requests.post(
+        f"https://api.cloudflare.com/client/v4/accounts/{cfg.cf_account_id}/ai/run/{cfg.cf_image_model}",
+        timeout=300, headers={"Authorization": f"Bearer {cfg.cf_token}",
+                              "Content-Type": "application/json"},
+        json={"prompt": (prompt or "")[:2000], "steps": 4})
+    if r.status_code != 200:
+        raise RuntimeError(f"Cloudflare image -> {r.status_code}: {r.text[:300]}")
+    if (r.headers.get("content-type") or "").startswith("image/"):
+        return r.content
+    body = r.json() or {}
+    b64 = body.get("image") or ((body.get("result") or {}).get("image") if isinstance(body.get("result"), dict) else None)
+    if not b64:
+        raise RuntimeError("Cloudflare image returned no image payload")
+    if "," in b64 and b64.startswith("data:"):  # strip data URI prefix
+        b64 = b64.split(",", 1)[1]
+    return base64.b64decode(b64)
+
+
 def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     if not cfg.agnes_key:
         raise RuntimeError("AGNES_API_KEY not set")
@@ -779,19 +809,22 @@ def _valid_image(data: bytes) -> bool:
 
 
 _ag_quota_dead = False  # latched on first Antigravity 429-quota; reset per make_images run
+_gemini_quota_dead = False  # same latch for the direct Gemini stage (zero-quota keys 429 per shot)
 
 
 def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                       exclude: tuple = ()) -> tuple[str, bytes]:
-    """Antigravity -> Gemini API (if keyed) -> Agnes for one shot; first *valid image* wins.
-    (OpenRouter removed from the image chain: it has no free image models,
-    and the account carries no credits — every call 402'd.)"""
-    global _ag_quota_dead
+    """Antigravity -> Gemini API -> Cloudflare Workers AI -> Agnes; first *valid image* wins.
+    Each stage is skipped when unkeyed or quota-latched. (OpenRouter removed from the image
+    chain: it has no free image models, and the account carries no credits — every call 402'd.)"""
+    global _ag_quota_dead, _gemini_quota_dead
     stages = []
     if not _ag_quota_dead:
         stages.append(("antigravity", lambda: _ag_image(cfg, prompt, reference)))
-    if cfg.gemini_key:
+    if cfg.gemini_key and not _gemini_quota_dead:
         stages.append(("gemini", lambda: _gemini_image(cfg, prompt, reference)))
+    if cfg.cf_token and cfg.cf_account_id:
+        stages.append(("cloudflare", lambda: _cf_image(cfg, prompt, reference)))
     stages.append(("agnes", lambda: _agnes_image(cfg, prompt, reference)))
     errors = []
     for name, fn in stages:
@@ -803,9 +836,12 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                 raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
             return name, data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
-            if name == "antigravity" and "quota" in str(e).lower():
-                _ag_quota_dead = True  # don't re-burn a failed call on every remaining shot
-                log.warning("Antigravity image quota exhausted — latching it off for this run")
+            if "quota" in str(e).lower() and name in ("antigravity", "gemini"):
+                if name == "antigravity":
+                    _ag_quota_dead = True  # don't re-burn a failed call on every remaining shot
+                else:
+                    _gemini_quota_dead = True
+                log.warning("%s image quota exhausted — latching it off for this run", name)
             errors.append(f"{name}: {e}")
             log.warning("image via %s failed (%s); trying next provider", name, e)
     raise RuntimeError("; ".join(errors) or "all providers excluded")
@@ -828,11 +864,11 @@ def _is_action_beat(shot: Shot) -> bool:
 
 def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     """First character shot becomes the reference; later character shots edit it where supported."""
-    if not (cfg.ag_refresh_token or cfg.gemini_key or cfg.agnes_key):
+    if not (cfg.ag_refresh_token or cfg.gemini_key or (cfg.cf_token and cfg.cf_account_id) or cfg.agnes_key):
         raise RuntimeError("no image provider credentials "
-                           "(ANTIGRAVITY_REFRESH_TOKEN / GEMINI_API_KEY / AGNES_API_KEY)")
-    global _ag_quota_dead
-    _ag_quota_dead = False  # fresh quota probe per run; first 429 re-latches it off
+                           "(ANTIGRAVITY_REFRESH_TOKEN / GEMINI_API_KEY / CFAI_TOKEN+CF_ACCOUNT_ID / AGNES_API_KEY)")
+    global _ag_quota_dead, _gemini_quota_dead
+    _ag_quota_dead = _gemini_quota_dead = False  # fresh quota probe per run; first 429 re-latches off
     out_dir.mkdir(parents=True, exist_ok=True)
     canon: bytes | None = None
     paths: list[Path] = []
