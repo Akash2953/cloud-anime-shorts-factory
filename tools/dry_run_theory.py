@@ -51,6 +51,12 @@ def _panel(i: int, path: Path) -> None:
         y = 120 + k * 90 + (i * 13) % 40
         d.line([(60, y), (660, y + 120)], fill=(10, 10, 10), width=5)
     d.ellipse([180 + (i * 47) % 300, 200, 380 + (i * 47) % 300, 400], outline=(15, 15, 15), width=8)
+    if i == 0:  # Beat-1 character figure: full head + hair in the upper third, clear headroom above
+        d.ellipse([270, 150, 450, 330], fill=(245, 245, 245), outline=(10, 10, 10), width=10)  # head
+        d.pieslice([255, 120, 465, 260], start=180, end=360, fill=(15, 15, 15))                # hair
+        d.ellipse([320, 225, 345, 250], fill=(10, 10, 10))                                     # eye L
+        d.ellipse([375, 225, 400, 250], fill=(10, 10, 10))                                     # eye R
+        d.rectangle([240, 330, 480, 520], fill=(30, 30, 30))                                   # shoulders
     img.save(path)
 
 
@@ -76,7 +82,10 @@ def main() -> int:
     frames_dir = a.out / "frames"; frames_dir.mkdir(exist_ok=True)
     shots = [factory.Shot(b, f"symbolic panel {i}", i == 0) for i, b in enumerate(BEATS)]
     plan = factory.Plan("Sukuna Was NEVER One Person", "original sorcerer silhouette, markings, dark coat",
-                        shots, genre="Mystery", hook_card="NEVER ONE PERSON", source_id="curated-sukuna-never-one")
+                        shots, genre="Mystery", hook_card="NEVER ONE PERSON", source_id="curated-sukuna-never-one",
+                        visual_subject={"anime_title": "Jujutsu Kaisen", "character_name": "Sukuna",
+                                        "character_visual_spec": "wild spiked hair, facial markings, dark high-collar coat"},
+                        tts_pronunciation_map={"Sukuna": "Soo-koo-nah", "Gege": "Geh-geh"})
     print("score:", json.dumps(factory.score_script(plan)["overall"]))
     frames = []
     for i in range(len(BEATS)):

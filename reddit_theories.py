@@ -16,7 +16,8 @@ import requests
 log = logging.getLogger(__name__)
 
 UA = "cloud-anime-shorts-factory/1.0 (reddit theory fetcher; +https://github.com/Akash2953/cloud-anime-shorts-factory)"
-SUBS = ("Jujutsushi", "JuJutsuKaisen")
+SUBREDDITS = ["Jujutsushi"]  # expandable: OnePiece, BlackClover, DrStone, ChainsawMan, ShingekiNoKyojin, Naruto, ...
+SUBS = tuple(SUBREDDITS)  # legacy alias
 MIN_SCORE = 250
 
 _BAD = re.compile(r"\b(meme|fanart|fan art|shipping|\bship\b|tier\s*list|power\s*scal\w*|"
@@ -121,8 +122,9 @@ def mark_used(theory: dict, path: Path) -> None:
 
 
 def select_theory(used_path: Path = Path("data/used_theories.json"), fetcher=fetch_reddit,
-                  subs: tuple = SUBS) -> dict | None:
+                  subs=None) -> dict | None:
     """First unused passing theory by score; curated bank when Reddit is down/empty/exhausted."""
+    subs = list(subs) if subs else list(SUBREDDITS)
     seen = _used_ids(Path(used_path))
     candidates: list[dict] = []
     for sub in subs:

@@ -42,9 +42,10 @@ W, H, FPS = 1080, 1920, 30
 VERMILION_HEX, VERMILION = "#DA291C", (218, 41, 28)   # flat unshaded spot, theory pivot spec
 INK_101012 = (16, 16, 18)                             # 1-bit G-pen ink after halftone snap
 PAPER_CREAM = (244, 240, 230)                         # #F4F0E6 warm cream
+HEADROOM_PHRASE = ("framed with generous headroom, full head, hair, and eyes completely inside "
+                   "the frame in the upper third, never cropped at the top edge")
 HERO_PANEL_STYLE = ("original heavily stylized seinen manga character illustration, recognizable iconic "
-                    "silhouette, markings, outfit and pose, framed with generous headroom, full head and "
-                    "eyes centered in upper third, never cropped at the top edge, crisp 1-bit black G-pen ink linework, dense "
+                    "silhouette, markings, outfit and pose, " + HEADROOM_PHRASE + ", crisp 1-bit black G-pen ink linework, dense "
                     "Ben-Day halftone dot screentones, warm cream paper #F4F0E6, flat unshaded vermilion "
                     "red #DA291C spot accents only, no soft airbrush glow, no gradients, no text, "
                     "no speech bubbles, no watermark, no panel borders, no screenshot, no manga scan")
@@ -53,7 +54,6 @@ SYMBOLIC_PANEL_STYLE = ("original symbolic evidence panel — objects, hands, ma
                         "cream paper #F4F0E6, flat unshaded vermilion red #DA291C spot accents only, "
                         "no soft airbrush glow, no gradients, no text, no speech bubbles, no watermark, "
                         "no panel borders, no screenshot, no manga scan")
-STYLE_SUFFIX = (HERO_PANEL_STYLE + ", vertical 9:16 composition filling the frame edge to edge")
 BPM = 124.0
 BED_DB = -19.5                                        # beat bed level under voice (theory mix)
 
@@ -98,6 +98,7 @@ class Config:
     yt_refresh_token: str = ""
     theory_fetch: bool = False          # load_config() enables from REDDIT_THEORY_FETCH (default on in prod)
     used_theories_path: str = "data/used_theories.json"
+    subreddits: tuple = ("Jujutsushi",)  # REDDIT_SUBREDDITS env overrides; expand per series
 
 
 def load_config() -> Config:
@@ -134,6 +135,7 @@ def load_config() -> Config:
         yt_refresh_token=g("YOUTUBE_REFRESH_TOKEN"),
         theory_fetch=g("REDDIT_THEORY_FETCH", "1").lower() not in ("0", "false", "off", "no"),
         used_theories_path=g("USED_THEORIES_PATH", "data/used_theories.json") or "data/used_theories.json",
+        subreddits=tuple(s.strip() for s in g("REDDIT_SUBREDDITS", "Jujutsushi").split(",") if s.strip()) or ("Jujutsushi",),
     )
 
 
@@ -154,6 +156,8 @@ class Plan:
     hook_card: str = ""   # 3-5 word UPPERCASE frame-1 flash card
     protagonist_gender: str = "neutral"  # male | female | neutral (drives narrator voice)
     source_id: str = ""   # reddit/curated theory id this plan was built from (deduped in data/used_theories.json)
+    visual_subject: dict | None = None       # {anime_title, character_name, character_visual_spec} (any-series lock)
+    tts_pronunciation_map: dict | None = None  # per-script TTS-only respellings {Name: "Phonetic"}
 
 
 # Top-10 famous anime genres (2026 Japan survey top genres, adapted: Horror/Sci-Fi retained,
@@ -244,12 +248,21 @@ _NAMED_IP = re.compile(
     re.I)
 
 
-def _safe_panel_prompt(prompt: str, hero: bool = False) -> str:
-    """Hybrid gate: panel 1 = original stylized character (silhouette, never a named face);
-    panels 2+ = symbolic objects only. Named IP and screenshot/scan wording always stripped."""
+def _safe_panel_prompt(prompt: str, hero: bool = False, visual_subject: dict | None = None) -> str:
+    """Visual lock: Beat 1 injects the structured subject (any series); later panels stay symbolic
+    with an explicit no-unrelated-faces clause. Screenshot/scan wording always stripped."""
     cleaned = re.sub(r"\s+", " ", _NAMED_IP.sub("", prompt or "")).strip(" .")
-    style = HERO_PANEL_STYLE if hero else SYMBOLIC_PANEL_STYLE
-    return f"{style}. {cleaned}" if cleaned else style
+    vs = visual_subject or {}
+    name = re.sub(r"\s+", " ", str(vs.get("character_name") or "")).strip()
+    title = re.sub(r"\s+", " ", str(vs.get("anime_title") or "")).strip()
+    spec = re.sub(r"\s+", " ", str(vs.get("character_visual_spec") or "")).strip()
+    if hero:
+        lock = (f"Original seinen manga illustration of {name} from {title}, {spec}. "
+                if name and title else "")
+        return f"{lock}{HERO_PANEL_STYLE}. {cleaned}" if cleaned else f"{lock}{HERO_PANEL_STYLE}"
+    guard = (f"NO unrelated characters or random human faces — focus strictly on the symbolic object, "
+             f"eyes, hands, seal, or environment from {title or 'the series'}.")
+    return f"{SYMBOLIC_PANEL_STYLE}. {guard} {cleaned}" if cleaned else f"{SYMBOLIC_PANEL_STYLE}. {guard}"
 
 
 def _derive_hook_card(beats: list) -> str:
@@ -267,8 +280,20 @@ def parse_plan(text: str) -> Plan:
                   s.get("character") is True)  # strict: JSON string "false" must not become a character shot
              for s in raw_shots]
     usable = [s for s in shots if s.narration and s.image_prompt and len(s.narration.split()) <= 20]
-    # hybrid visuals: shot 1 is the stylized character panel, every later panel symbolic evidence
-    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt, hero=(i == 0)), i == 0)
+    # structured visual lock (any series): sanitized, length-capped, dict-only
+    vs_raw = data.get("visual_subject") if isinstance(data.get("visual_subject"), dict) else {}
+    visual_subject = {
+        "anime_title": str(vs_raw.get("anime_title") or "").strip()[:60],
+        "character_name": str(vs_raw.get("character_name") or "").strip()[:60],
+        "character_visual_spec": str(vs_raw.get("character_visual_spec") or "").strip()[:220],
+    }
+    if not any(visual_subject.values()):
+        visual_subject = None
+    pron_raw = data.get("tts_pronunciation_map") if isinstance(data.get("tts_pronunciation_map"), dict) else {}
+    pronunciation = {str(k).strip()[:30]: str(v).strip()[:40] for k, v in list(pron_raw.items())[:20]
+                     if str(k).strip() and str(v).strip()}
+    # hybrid visuals: ALWAYS shot 1 (Beat 1, 0-3.2s) as the character hook panel, later panels symbolic
+    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt, hero=(i == 0), visual_subject=visual_subject), i == 0)
               for i, s in enumerate(usable)]
     if len(usable) != len(raw_shots):
         log.warning("parse_plan dropped %d/%d unusable shot(s)", len(raw_shots) - len(usable), len(raw_shots))
@@ -286,12 +311,16 @@ def parse_plan(text: str) -> Plan:
     gender = str(data.get("protagonist_gender", "")).strip().lower()
     if gender not in ("male", "female", "neutral"):
         gender = "neutral"
-    return Plan(title, str(data.get("character", "")).strip(), shots, genre, hook_card, gender,
-                str(data.get("source_id") or data.get("theory_id") or "").strip())
+    character = (str(data.get("character", "")).strip()
+                 or ((visual_subject or {}).get("character_visual_spec") or ""))
+    return Plan(title, character, shots, genre, hook_card, gender,
+                str(data.get("source_id") or data.get("theory_id") or "").strip(),
+                visual_subject, pronunciation or None)
 
 
 PROMPT = """\
-Write one 40-45 second Jujutsu Kaisen Canon-Contradiction theory Short (95-115 spoken words)
+Write one 40-45 second Canon-Contradiction theory Short (95-115 spoken words) about the anime and
+character in the THEORY SOURCE block (any series: Jujutsu Kaisen, One Piece, Dr. Stone, ...)
 as JSON only, no prose outside the JSON. NOT What-If fanfic, NOT shipping, NOT a power-scaling list.
 Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 "Why Did [Character] [Contradict Canon Detail]?", or
@@ -308,18 +337,25 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 {{"title": "...", "genre": "Mystery", "protagonist_gender": "<male|female|neutral>",
   "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. NEVER ONE PERSON>",
   "character": "<one-line original appearance: iconic silhouette, markings, outfit, pose>",
+  "visual_subject": {{"anime_title": "<exact series name, e.g. Jujutsu Kaisen>",
+                     "character_name": "<primary character, e.g. Monkey D. Luffy>",
+                     "character_visual_spec": "<1 concise line: exact hairstyle/color, iconic eyes or accessory, scars/markings, signature outfit/weapon>"}},
+  "tts_pronunciation_map": {{"<Japanese proper noun used in narration>": "<hyphenated respelling, e.g. Geh-geh>"}},
   "source_id": "<reddit/curated theory id from the THEORY SOURCE block, or empty>",
   "shots": [{{"narration": "<1-2 short spoken sentences>",
                "image_prompt": "<scene>",
                "character": true/false}}]}}
-Hybrid images: shot 1 ONLY = original heavily stylized seinen manga character illustration
-(iconic silhouette/markings/outfit/pose from the character line, 1-bit G-pen ink, dense Ben-Day
+Visual lock (any series): shot 1 (Beat 1, 0-3.2s) is ALWAYS the character hook panel — its prompt
+must read "Original seinen manga illustration of {{character_name}} from {{anime_title}},
+{{character_visual_spec}}", framed with generous headroom, full head, hair, and eyes completely
+inside the frame in the upper third (character=true only there). Every later shot is a symbolic
+evidence panel (objects, hands, masks, seals, architecture, diagrams, one wide eye strip) ending
+with "NO unrelated characters or random human faces — focus strictly on the symbolic object, eyes,
+hands, seal, or environment from {{anime_title}}." Style for all: 1-bit G-pen ink, dense Ben-Day
 halftone, warm cream #F4F0E6, flat vermilion #DA291C spot accents only, no airbrush glow,
-no gradients, no text, no speech bubbles, never a screenshot or scan, character=true).
-Every later shot = symbolic evidence panel (objects, hands, masks, architecture, diagrams,
-one wide eye strip), same style, character=false. Never name copyrighted characters in
-image_prompt; describe silhouettes, clothing and markings instead. Every image_prompt is a
-DISTINCT composition — never repeat portrait framing.
+no gradients, no text, no speech bubbles, never a screenshot or scan. Every image_prompt is a
+DISTINCT composition. tts_pronunciation_map: return a hyphenated respelling for EVERY Japanese
+proper noun spoken in the narration (TTS only; on-screen text keeps normal spelling).
 Exactly {n} shots, every beat directly causing the next (because/then) — NEVER insert
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.") to vary length.
 HARD RULE: every beat is 4-12 words, no exceptions, and shot 1 is <=10 words.
@@ -566,7 +602,7 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
     if theory is None and cfg.theory_fetch:
         try:
             from reddit_theories import select_theory, theory_prompt_block
-            theory = select_theory(Path(cfg.used_theories_path))
+            theory = select_theory(Path(cfg.used_theories_path), subs=list(cfg.subreddits) or None)
             log.info("theory source: r/%s %r", theory.get("subreddit"), theory.get("title"))
         except Exception as e:  # noqa: BLE001 — source failure must never block planning
             log.warning("theory fetch failed (%s); planning ungrounded", e)
@@ -754,9 +790,11 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
     fingerprints: list[np.ndarray] = []
     for i, shot in enumerate(plan.shots):
         prompt = shot.image_prompt
-        if shot.character and plan.character:
+        if shot.character and plan.character and plan.character not in prompt:
             prompt += f". Character: {plan.character}"
-        full = f"{prompt}. {STYLE_SUFFIX}"
+        suffix = (HERO_PANEL_STYLE if shot.character else SYMBOLIC_PANEL_STYLE) \
+            + ", vertical 9:16 composition filling the frame edge to edge"
+        full = f"{prompt}. {suffix}"
         data, provider, last = None, "", None
         action = _is_action_beat(shot)
         # shortcut: retry the whole sequence once with the bare scene prompt —
@@ -871,17 +909,28 @@ def _ensure_kokoro(voice: str) -> tuple[Path, Path]:
     return model, voices
 
 
-PRONUNCIATION = {"Gege": "Geh-geh", "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah"}
+BASE_PRONUNCIATION = {
+    "Gege": "Geh-geh", "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah",
+    "Gojo": "Goh-joh", "Megumi": "Meh-goo-mee", "Nobara": "Noh-bah-rah", "Kenjaku": "Ken-jah-koo",
+    "Luffy": "Loo-fee", "Zoro": "Zoh-roh", "Nami": "Nah-mee", "Sanji": "Sahn-jee",
+    "Naruto": "Nah-roo-toh", "Sasuke": "Sah-soo-keh", "Sakura": "Sah-koo-rah",
+    "Asta": "Ah-stah", "Yuno": "Yoo-noh", "Denji": "Den-jee", "Makima": "Mah-kee-mah",
+    "Eren": "Eh-ren", "Mikasa": "Mee-kah-sah", "Levi": "Leh-vee", "Senku": "Sen-koo",
+    "Byakuya": "Byah-koo-yah",
+}
+PRONUNCIATION = BASE_PRONUNCIATION  # legacy alias
 
 
-def _phonetic(text: str) -> str:
-    """TTS-only pronunciation respelling; display captions keep the original spelling."""
-    for name, phon in PRONUNCIATION.items():
-        text = re.sub(rf"\b{name}\b", phon, text or "", flags=re.I)
+def _phonetic(text: str, pronunciation_map: dict | None = None) -> str:
+    """TTS-only respelling: per-script map (from the plan LLM) overrides the base dictionary.
+    Display captions/titles keep the original spelling — this sees only the TTS input string."""
+    merged = {**BASE_PRONUNCIATION, **{str(k): str(v) for k, v in (pronunciation_map or {}).items() if str(k).strip()}}
+    for name in sorted(merged, key=len, reverse=True):  # longest names first ("Monkey D. Luffy" safe)
+        text = re.sub(rf"\b{re.escape(name)}\b", merged[name], text or "", flags=re.I)
     return text
 
 
-def narrate(texts: list[str], voice: str) -> list[np.ndarray]:
+def narrate(texts: list[str], voice: str, pronunciation_map: dict | None = None) -> list[np.ndarray]:
     """One waveform per line, retried; silence raises instead of shipping a hole."""
     from kokoro_onnx import Kokoro
     model, voices = _ensure_kokoro(voice)
@@ -892,7 +941,7 @@ def narrate(texts: list[str], voice: str) -> list[np.ndarray]:
         last = ""
         for _ in range(3):
             try:
-                audio, sr = k.create(_phonetic(text), voice=voice, speed=1.0, lang=lang)
+                audio, sr = k.create(_phonetic(text, pronunciation_map), voice=voice, speed=1.0, lang=lang)
                 audio = np.asarray(audio, dtype=np.float32)
                 if sr == SAMPLE_RATE and audio.size > SAMPLE_RATE * 0.15 and float(np.abs(audio).max()) > 1e-3:
                     break
@@ -1102,9 +1151,12 @@ def _cover(img: Image.Image, w: int, h: int) -> Image.Image:
 # (pan_x, pan_y, zoom) — pan_y -0.35 biases the window to the upper third (faces/eyes).
 CROP_VARIANTS = [(0.0, -0.35, 1.12), (-0.3, -0.1, 1.28), (0.3, 0.08, 1.22),
                  (0.0, 0.22, 1.4), (-0.35, 0.3, 1.18), (0.35, -0.28, 1.3)]
+# Character frame: much stronger top bias — landscape hero panels crop most of a portrait
+# source's height, so -0.35 still slices hair; -0.85 keeps the full head + headroom inside.
+CHARACTER_CROP = (0.0, -0.85, 1.05)
 
 
-def crop_zoom(img: Image.Image, w: int, h: int, pan_x: float = 0.0, pan_y: float = 0.0,
+def crop_zoom(img: Image.Image, w: int, h: int, pan_x: float = 0.0, pan_y: float = -0.35,
               zoom: float = 1.0) -> Image.Image:
     """Cover-crop to w:h at `zoom` with the window offset by pan (-1..1 per axis);
     pan_y=-0.35 anchors on the upper third so heads/eyes keep headroom."""
@@ -1427,13 +1479,26 @@ def _wrap_bubble_text(text: str, max_chars: int = 14, max_lines: int = 3) -> lis
     return lines
 
 
+def _bubble_text(text: str) -> str:
+    """Clamp bubble copy to 2-5 whole words: final clause when the line has clauses
+    ('or is this a reach?'), last 5 words for long questions, else opening words.
+    Never a full sentence, never a partial word."""
+    raw = (text or "").strip()
+    clauses = [c.strip() for c in re.split(r"[,;]", raw) if c.strip()]
+    clause = clauses[-1] if len(clauses) > 1 else (clauses[0] if clauses else "")
+    words = clause.split()
+    if len(words) > 5:
+        words = words[-5:] if "?" in raw else words[:5]
+    return " ".join(words)
+
+
 def _speech_bubble(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
     x0, y0, x1, y1 = rect
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
     rw, rh = max(30, (x1 - x0) // 3), max(18, (y1 - y0) // 5)
     draw.polygon([(cx - rw // 4, cy + rh), (cx + rw // 2, cy + rh + rh), (cx + rw // 5, cy + rh)], fill=(255, 255, 255), outline=INK)
     draw.ellipse([cx - rw, cy - rh, cx + rw, cy + rh], fill=(255, 255, 255), outline=INK, width=4)
-    lines = _wrap_bubble_text(text) or ["?"]
+    lines = _wrap_bubble_text(_bubble_text(text)) or ["?"]
     size = max(10, min(rh // max(1, len(lines)), rw * 2 // 14))
     font = _font(size)
     widest = max(draw.textlength(x, font=font) for x in lines)
@@ -1502,10 +1567,12 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
             prepared = []
             for pi_, (kind, rect, off) in enumerate(_panel_layouts(i, len(plan.shots), Wd, Hd)):
-                src = frames[(i + off) % len(frames)]  # layout offset cycles to a DIFFERENT generated image per tile
+                src_idx = (i + off) % len(frames)
+                src = frames[src_idx]  # layout offset cycles to a DIFFERENT generated image per tile
                 rw, rh = rect[2] - rect[0], rect[3] - rect[1]
                 zwc, zhc = int(rw * 1.08), int(rh * 1.08)
-                px, py, zm = CROP_VARIANTS[0] if (i == 0 and pi_ == 0) else CROP_VARIANTS[(pi_ + i) % len(CROP_VARIANTS)]
+                # the character frame (shot 1) always gets the upper-third variant wherever it tiles
+                px, py, zm = CHARACTER_CROP if src_idx == 0 else CROP_VARIANTS[(pi_ + i) % len(CROP_VARIANTS)]
                 ink = halftone_manga_filter(crop_zoom(Image.open(src).convert("RGB"), zwc, zhc, px, py, zm))
                 prepared.append((kind, rect, ink, zwc, zhc))
             n = max(1, round(dur * fps))
@@ -1598,7 +1665,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     pfont = _font(max(14, int(Hd * 0.018)))
                     draw.text((main_rect[0] + 8, main_rect[3] - int(Hd * 0.028)), "12", font=pfont, fill=INK)
                     draw.text((pr[2] - 30, pr[3] - int(Hd * 0.028)), "13", font=pfont, fill=INK)
-                    _speech_bubble(draw, shot.narration.strip(".,!?") or "?", pr)
+                    _speech_bubble(draw, shot.narration.strip() or "?", pr)
                 if prepared[0][0] == "page_left" and f / fps >= max(0.0, dur - 0.8):  # end card AFTER the VO line
                     ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), pr[2] if len(prepared) > 1 else main_rect[2]
                     ey1 = ey0 + int(Hd * 0.055)
@@ -1757,8 +1824,9 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
     frames = image_fn(plan, cfg, frames_dir)
     voice = voice_for_plan(plan, cfg)
     log.info("narrator voice %s (genre=%s protagonist=%s)", voice, plan.genre, plan.protagonist_gender)
-    clips = (tts_fn or (lambda texts, v: narrate(texts, v)))(
-        [s.narration for s in plan.shots], voice)
+    texts = [s.narration for s in plan.shots]
+    # default path forwards the per-script map; injected 2-arg test doubles keep working
+    clips = tts_fn(texts, voice) if tts_fn else narrate(texts, voice, plan.tts_pronunciation_map)
     preset = genre_preset(plan.genre, plan.title)
     track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked bed + foley
     log.info("mix: genre=%s spot=%s particles=%s mood=%s (+ foley)",

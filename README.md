@@ -51,8 +51,12 @@ SFX stamps (ドンッ/ゴゴゴ/ドクン/バシッ/ギロッ/ピピッ, Latin f
 share image+crop (layout offsets cycle generated images; `crop_zoom` variants bias character
 panels to the upper third). Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows
 0–1.8s in the safe zone (`y 230–1440`, right margin ≥230px on 1080×1920); captions stay above
-`y=1440`. TTS respells names phonetically (`Gege`→`Geh-geh`, `Sukuna`→`Soo-koo-nah`, …) —
-captions keep normal spelling; the scorer penalizes essay-outline filler ("Step one:", …).
+`y=1440`. Speech bubbles clamp to 2–5 words, wrapped. TTS respells names phonetically from the
+plan's per-script `tts_pronunciation_map` over a base dictionary (`Gege`→`Geh-geh`,
+`Sukuna`→`Soo-koo-nah`, `Luffy`→`Loo-fee`, …) — captions keep normal spelling; the scorer
+penalizes essay-outline filler ("Step one:", …). Any series: `SUBREDDITS`/`REDDIT_SUBREDDITS`
+configures sources and the LLM's structured `visual_subject` locks Beat 1's character panel
+(`crop_zoom` defaults `pan_y=-0.35`, upper-third framing).
 Audio is never dry VO: 124 BPM dark synth/taiko bed (legacy moods keep their pads under the same
 grid; sub-150Hz-only beds are inaudible on phones) at −19.5dB under speech with envelope
 sidechain ducking, synthesized panel-snap/shutter-click/taiko foley per reveal, soft limiter.

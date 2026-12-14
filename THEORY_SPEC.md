@@ -2,9 +2,17 @@
 
 ## Target Niche
 - Primary Fandom (first 10 uploads): Jujutsu Kaisen (source threads: r/Jujutsushi, r/JuJutsuKaisen)
-- Source: `reddit_theories.py` fetches `r/Jujutsushi/top.json?t=month&limit=25` (proper User-Agent),
-  filters high-upvote canon-contradiction lore (skips memes, fanart, shipping, tier-lists, what-ifs),
-  dedupes via `data/used_theories.json`, falls back to a curated theory bank when Reddit is down/403.
+- Source: `reddit_theories.py` fetches the configured subreddits (`SUBREDDITS = ["Jujutsushi"]`,
+  expandable — OnePiece, BlackClover, DrStone, ChainsawMan, ShingekiNoKyojin, Naruto, …; override
+  with `REDDIT_SUBREDDITS`) via public top.json with proper User-Agent, filters high-upvote
+  canon-contradiction lore (skips memes, fanart, shipping, tier-lists, what-ifs), dedupes via
+  `data/used_theories.json`, falls back to a curated theory bank when Reddit is down/403.
+- The script LLM returns a structured `visual_subject` {anime_title, character_name,
+  character_visual_spec} for ANY series; Beat 1 is injected as
+  "Original seinen manga illustration of {character_name} from {anime_title}, {character_visual_spec}"
+  framed with generous headroom (full head/hair/eyes in the upper third; `crop_zoom` defaults
+  `pan_y=-0.35`). Beats 2–4 append "NO unrelated characters or random human faces — focus strictly
+  on the symbolic object, eyes, hands, seal, or environment from {anime_title}."
 - Runtime: 40–45 seconds (95–115 spoken words)
 - Core Angle: Canon-Contradiction Theory (NOT "What If" fanfic, NOT shipping, NOT power-scaling lists)
 
@@ -50,9 +58,11 @@
   `ドクン`, `バシッ`, `ギロッ`, `ピピッ`) on cut timestamps.
 - No two tiles share image+crop: layout offsets cycle through generated images and crop variants
   (upper-third face bias for character panels, zoomed/off-center details for the rest).
-- Speech bubbles wrap to ≤3 lines of ≤14 chars, whole words only. `つづく TO BE CONTINUED`
+- Speech bubbles are clamped to 2–5 words max (e.g. "CHAPTER 1 PLAN?", "OR A REACH?"), wrapped
+  to ≤3 lines of ≤14 chars, whole words only — never a full sentence. `つづく TO BE CONTINUED`
   appears only in the final ~0.8s, after the last voiceover line.
-- TTS pronunciation map (audio only, captions unchanged): Gege→Geh-geh, Yuji→Yoo-jee,
-  Ryomen→Ree-oh-men, Sukuna→Soo-koo-nah.
+- TTS pronunciation (audio only, captions unchanged): the script LLM returns a per-script
+  `tts_pronunciation_map` for its proper nouns, merged over the base dictionary
+  (Gege→Geh-geh, Yuji→Yoo-jee, Ryomen→Ree-oh-men, Sukuna→Soo-koo-nah, Luffy→Loo-fee, …).
 - Audio: rhythmic 124 BPM dark synth/taiko bed at −19.5 dB under voice RMS with envelope sidechain
   ducking, synthesized panel-snap/shutter-click/taiko-thud SFX on every reveal, soft limiter.

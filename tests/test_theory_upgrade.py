@@ -327,6 +327,92 @@ class TestAuditRender(unittest.TestCase):
             self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card
 
 
+class TestGenericAnimeLock(unittest.TestCase):
+    def _generic_plan(self):
+        return factory.parse_plan(json.dumps({
+            "title": "Luffy Was NEVER Conquering The Sea Before Chapter 1",
+            "genre": "Adventure", "hook_card": "NEVER BEFORE CHAPTER 1",
+            "character": "ignored legacy field",
+            "visual_subject": {
+                "anime_title": "One Piece",
+                "character_name": "Monkey D. Luffy",
+                "character_visual_spec": "wild black spiky hair, round scar under left eye, straw hat, unbuttoned red vest"},
+            "tts_pronunciation_map": {"Luffy": "Loo-fee", "Megumi": "Meh-goo-mee"},
+            "shots": [
+                {"narration": "Luffy was never just a pirate in Chapter 1.",
+                 "image_prompt": "hero portrait standing on a ship deck", "character": False},
+                {"narration": "Chapter 1 hides the scar clue in plain sight.",
+                 "image_prompt": "a random smiling sailor face close-up", "character": True},
+                {"narration": "The straw hat carries the whole promise.",
+                 "image_prompt": "straw hat on a wooden post", "character": False},
+            ]}))
+
+    def test_subreddits_configurable_list(self):
+        self.assertEqual(rt.SUBREDDITS, ["Jujutsushi"])
+        seen = []
+        def fake(sub):
+            seen.append(sub)
+            return [_post("A canon clue in Chapter 1 changes everything", pid="op1")]
+        th = rt.select_theory(used_path=Path(tempfile.mkdtemp()) / "u.json",
+                              fetcher=fake, subs=["OnePiece"])
+        self.assertEqual(seen, ["OnePiece"])
+        self.assertEqual(th["id"], "op1")
+        self.assertEqual(factory.Config().subreddits, ("Jujutsushi",))
+
+    def test_visual_lock_injected_on_beat1_only(self):
+        p = self._generic_plan()
+        hero = p.shots[0].image_prompt
+        self.assertIn("Original seinen manga illustration of Monkey D. Luffy from One Piece", hero)
+        self.assertIn("straw hat", hero)
+        self.assertIn("full head, hair, and eyes completely inside the frame in the upper third", hero)
+        self.assertTrue(p.shots[0].character)  # Beat 1 placement enforced regardless of LLM flags
+        for s in p.shots[1:]:
+            self.assertFalse(s.character)
+            self.assertIn("NO unrelated characters or random human faces", s.image_prompt)
+            self.assertIn("environment from One Piece", s.image_prompt)
+            self.assertNotIn("Monkey D. Luffy from One Piece, wild", s.image_prompt)
+
+    def test_crop_zoom_defaults_to_upper_third(self):
+        import inspect
+        self.assertEqual(inspect.signature(factory.crop_zoom).parameters["pan_y"].default, -0.35)
+        arr = np.full((200, 100, 3), 255, np.uint8); arr[:60] = (255, 0, 0)
+        img = Image.fromarray(arr)
+        dflt = np.asarray(factory.crop_zoom(img, 100, 100)).astype(int)
+        expl = np.asarray(factory.crop_zoom(img, 100, 100, pan_y=-0.35)).astype(int)
+        self.assertTrue(np.array_equal(dflt, expl))
+
+    def test_character_crop_keeps_full_head(self):
+        self.assertLessEqual(factory.CHARACTER_CROP[1], -0.8)
+        arr = np.full((200, 100, 3), 255, np.uint8); arr[:40] = (255, 0, 0)  # hair band at very top
+        img = Image.fromarray(arr)
+        out = np.asarray(factory.crop_zoom(img, 100, 60, *factory.CHARACTER_CROP)).astype(int)
+        red_top = float(((out[:5, :, 0] > 200) & (out[:5, :, 1] < 100)).mean())
+        self.assertGreater(red_top, 0.5)  # head/hair zone survives the landscape hero crop
+
+    def test_bubble_clamped_to_2_to_5_words(self):
+        t = factory._bubble_text("Did Gege plan Sukuna from Chapter 1, or is this a reach?")
+        self.assertEqual(t, "or is this a reach?")
+        t_no_q = factory._bubble_text("Did Gege plan Sukuna from Chapter 1, or is this a reach")
+        self.assertEqual(t_no_q, "or is this a reach")  # punctuation-stripped input still picks final clause
+        self.assertTrue(2 <= len(t.split()) <= 5)
+        t2 = factory._bubble_text("Sukuna was never one person in Chapter 1 at all today")
+        self.assertLessEqual(len(t2.split()), 5)
+        lines = factory._wrap_bubble_text(t)
+        self.assertTrue(all(len(x) <= 14 for x in lines))
+
+    def test_dynamic_pronunciation_map_tts_only(self):
+        p = self._generic_plan()
+        self.assertEqual(p.tts_pronunciation_map["Megumi"], "Meh-goo-mee")
+        out = factory._phonetic("Megumi met Luffy, then Sukuna laughed.", p.tts_pronunciation_map)
+        self.assertIn("Meh-goo-mee", out); self.assertIn("Loo-fee", out); self.assertIn("Soo-koo-nah", out)
+        self.assertEqual(p.shots[0].narration, "Luffy was never just a pirate in Chapter 1.")
+
+    def test_prompt_asks_for_visual_subject_and_pronunciation(self):
+        self.assertIn("visual_subject", factory.PROMPT)
+        self.assertIn("tts_pronunciation_map", factory.PROMPT)
+        self.assertIn("Original seinen manga illustration of", factory.PROMPT)
+
+
 def _rms(x):
     return float(np.sqrt(np.mean(np.asarray(x, dtype=np.float64) ** 2))) if len(x) else 0.0
 
