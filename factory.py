@@ -94,6 +94,9 @@ class Config:
     cf_token: str = ""                  # Cloudflare Workers AI (free allocation): zero-budget image stage
     cf_account_id: str = ""
     cf_image_model: str = "@cf/black-forest-labs/flux-1-schnell"
+    image_api_key: str = ""             # OpenAI-compatible image endpoint (SiliconFlow Kolors free tier)
+    image_api_base: str = "https://api.siliconflow.cn/v1"
+    image_api_model: str = "Kwai-Kolors/Kolors"
     voice: str = "auto"  # auto = map from (genre, protagonist_gender); a named voice wins
     shots: int = 12
     plan_candidates: int = 3
@@ -137,6 +140,9 @@ def load_config() -> Config:
         cf_token=g("CFAI_TOKEN") or g("CF_API_TOKEN"),
         cf_account_id=g("CF_ACCOUNT_ID"),
         cf_image_model=g("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell") or "@cf/black-forest-labs/flux-1-schnell",
+        image_api_key=g("SILICONFLOW_API_KEY") or g("IMAGE_API_KEY"),
+        image_api_base=(g("IMAGE_API_BASE") or "https://api.siliconflow.cn/v1").rstrip("/"),
+        image_api_model=g("IMAGE_API_MODEL") or "Kwai-Kolors/Kolors",
         voice=g("KOKORO_VOICE", "auto") or "auto",
         shots=_int_env("SHOTS_PER_SHORT", 12, 3, 20),
         plan_candidates=_int_env("PLAN_CANDIDATES", 3, 1, 5),
@@ -767,6 +773,25 @@ def _cf_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     return base64.b64decode(b64)
 
 
+def _openai_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    """OpenAI-compatible image stage (default SiliconFlow Kolors, listed free per image):
+    POST {base}/images/generations, b64_json or URL response (URLs expire fast — fetch now)."""
+    if not cfg.image_api_key:
+        raise RuntimeError("SILICONFLOW_API_KEY/IMAGE_API_KEY not set")
+    r = requests.post(f"{cfg.image_api_base}/images/generations", timeout=300,
+                      headers={"Authorization": f"Bearer {cfg.image_api_key}",
+                               "Content-Type": "application/json"},
+                      json={"model": cfg.image_api_model, "prompt": (prompt or "")[:2000]})
+    if r.status_code != 200:
+        raise RuntimeError(f"OpenAI-compat image -> {r.status_code}: {r.text[:300]}")
+    first = ((r.json() or {}).get("data") or [{}])[0]
+    if first.get("b64_json"):
+        return base64.b64decode(first["b64_json"])
+    if first.get("url"):
+        return _fetch_image_url(first["url"])
+    raise RuntimeError("OpenAI-compat image returned no image payload")
+
+
 def _agnes_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     if not cfg.agnes_key:
         raise RuntimeError("AGNES_API_KEY not set")
@@ -814,7 +839,7 @@ _gemini_quota_dead = False  # same latch for the direct Gemini stage (zero-quota
 
 def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                       exclude: tuple = ()) -> tuple[str, bytes]:
-    """Antigravity -> Gemini API -> Cloudflare Workers AI -> Agnes; first *valid image* wins.
+    """Antigravity -> Gemini -> Cloudflare -> OpenAI-compat (SiliconFlow) -> Agnes; first valid wins.
     Each stage is skipped when unkeyed or quota-latched. (OpenRouter removed from the image
     chain: it has no free image models, and the account carries no credits — every call 402'd.)"""
     global _ag_quota_dead, _gemini_quota_dead
@@ -825,6 +850,8 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
         stages.append(("gemini", lambda: _gemini_image(cfg, prompt, reference)))
     if cfg.cf_token and cfg.cf_account_id:
         stages.append(("cloudflare", lambda: _cf_image(cfg, prompt, reference)))
+    if cfg.image_api_key:
+        stages.append(("openai", lambda: _openai_image(cfg, prompt, reference)))
     stages.append(("agnes", lambda: _agnes_image(cfg, prompt, reference)))
     errors = []
     for name, fn in stages:
