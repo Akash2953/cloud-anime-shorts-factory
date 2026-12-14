@@ -751,23 +751,15 @@ def _gemini_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     raise RuntimeError("Gemini image returned no image part")
 
 
-def _cf_image(cfg: Config, prompt: str, reference: bytes | None, hero: bool = False) -> bytes:
-    """Cloudflare Workers AI (free 10k Neurons/day): FLUX.2-klein-4b for symbolic panels
-    (portrait 768x1344, ~156 neurons/img) and FLUX.2-dev for the Beat-1 hero only
-    (1024x1024 @20 steps, ~3k neurons) — a full run costs ~4.7k of the daily allocation.
-    FLUX.2 models take multipart form fields; legacy schnell took JSON. Txt2img only:
-    the reference frame is ignored (our only character shot generates it, never edits it).
-    Responses are {"image": <base64>} JSON or binary — handle both."""
-    if not (cfg.cf_token and cfg.cf_account_id):
-        raise RuntimeError("CFAI_TOKEN/CF_ACCOUNT_ID not set")
-    model = cfg.cf_hero_image_model if hero else cfg.cf_image_model
+def _cf_attempt(cfg: Config, model: str, prompt: str) -> bytes:
     url = f"https://api.cloudflare.com/client/v4/accounts/{cfg.cf_account_id}/ai/run/{model}"
     headers = {"Authorization": f"Bearer {cfg.cf_token}"}
     if "flux-2" in model:  # multipart form (dev changelog shape); files=(None,val) = plain fields
+        dev = "dev" in model
         fields = {"prompt": (None, (prompt or "")[:2000]),
-                  "width": (None, "1024" if hero else "768"),
-                  "height": (None, "1024" if hero else "1344")}
-        if "dev" in model:
+                  "width": (None, "1024" if dev else "768"),
+                  "height": (None, "1024" if dev else "1344")}
+        if dev:
             fields["steps"] = (None, "20")
         r = requests.post(url, timeout=300, headers=headers, files=fields)
     else:
@@ -784,6 +776,33 @@ def _cf_image(cfg: Config, prompt: str, reference: bytes | None, hero: bool = Fa
     if "," in b64 and b64.startswith("data:"):  # strip data URI prefix
         b64 = b64.split(",", 1)[1]
     return base64.b64decode(b64)
+
+
+def _cf_image(cfg: Config, prompt: str, reference: bytes | None, hero: bool = False) -> bytes:
+    """Cloudflare Workers AI (free 10k Neurons/day): FLUX.2-klein-4b for symbolic panels
+    (portrait 768x1344, ~156 neurons/img) and FLUX.2-dev for the Beat-1 hero only
+    (1024x1024 @20 steps, ~3k neurons) — a full run costs ~4.7k of the daily allocation.
+    FLUX.2-dev safety-flags named-character prompts (400/3030, live run 49273591423), so a
+    flagged attempt retries the next Cloudflare model down (dev -> klein-4b -> schnell)
+    instead of falling out of the stage to Agnes. Txt2img only; reference ignored.
+    Responses are {"image": <base64>} JSON or binary — handle both."""
+    if not (cfg.cf_token and cfg.cf_account_id):
+        raise RuntimeError("CFAI_TOKEN/CF_ACCOUNT_ID not set")
+    models = [cfg.cf_hero_image_model if hero else cfg.cf_image_model,
+              cfg.cf_image_model,
+              "@cf/black-forest-labs/flux-1-schnell"]
+    seen: list[str] = []
+    last: Exception | None = None
+    for model in models:
+        if model in seen:
+            continue
+        seen.append(model)
+        try:
+            return _cf_attempt(cfg, model, prompt)
+        except Exception as e:  # noqa: BLE001 — flagged/failed attempt: next CF model down
+            last = e
+            log.warning("cloudflare %s failed (%s); trying next CF model", model, e)
+    raise RuntimeError(f"all Cloudflare image models failed: {last}")
 
 
 def _openai_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
@@ -876,12 +895,13 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                 raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
             return name, data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
-            if "quota" in str(e).lower() and name in ("antigravity", "gemini"):
+            if name in ("antigravity", "gemini") and ("quota" in str(e).lower()
+                                                      or (name == "gemini" and ("401" in str(e) or "403" in str(e)))):
                 if name == "antigravity":
                     _ag_quota_dead = True  # don't re-burn a failed call on every remaining shot
                 else:
                     _gemini_quota_dead = True
-                log.warning("%s image quota exhausted — latching it off for this run", name)
+                log.warning("%s image unavailable (quota/auth) — latching it off for this run", name)
             errors.append(f"{name}: {e}")
             log.warning("image via %s failed (%s); trying next provider", name, e)
     raise RuntimeError("; ".join(errors) or "all providers excluded")

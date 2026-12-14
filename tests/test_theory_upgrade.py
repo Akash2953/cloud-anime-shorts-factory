@@ -474,6 +474,61 @@ class TestCloudflareImageStage(unittest.TestCase):
         fields = {k: v[1] for k, v in captured["kw"]["files"].items()}
         self.assertEqual((fields["width"], fields["height"], fields["steps"]), ("1024", "1024", "20"))
 
+    def test_cf_hero_falls_back_to_klein_when_dev_flags_prompt(self):
+        # live failure (run 49273591423): FLUX.2-dev 400/3030 "output flagged" on the named
+        # hero prompt -> hero fell all the way to Agnes. Stay on Cloudflare: retry klein-4b.
+        import base64 as _b64
+        png = self._png()
+        class Resp:
+            def __init__(self, code):
+                self.status_code = code
+                self.headers = {"content-type": "application/json"}
+                self.text = "flagged" if code != 200 else ""
+                self.content = b""
+            def json(self):
+                return {"image": _b64.b64encode(png).decode()}
+        seen = []
+        def fake_post(url, **kw):
+            seen.append(url)
+            return Resp(400 if "flux-2-dev" in url else 200)
+        cfg = factory.Config(cf_token="tok", cf_account_id="acc9")
+        with unittest.mock.patch.object(factory.requests, "post", side_effect=fake_post):
+            data = factory._cf_image(cfg, "hero prompt", None, hero=True)
+        self.assertEqual(data, png)
+        self.assertEqual(len(seen), 2)
+        self.assertIn("flux-2-klein-4b", seen[1])
+
+    def test_cf_symbolic_falls_back_to_schnell_when_klein_flags(self):
+        import base64 as _b64
+        png = self._png()
+        class Resp:
+            def __init__(self, code):
+                self.status_code = code
+                self.headers = {"content-type": "application/json"}
+                self.text = "flagged" if code != 200 else ""
+                self.content = b""
+            def json(self):
+                return {"image": _b64.b64encode(png).decode()}
+        def fake_post(url, **kw):
+            return Resp(400 if "klein" in url else 200)
+        cfg = factory.Config(cf_token="tok", cf_account_id="acc9")
+        with unittest.mock.patch.object(factory.requests, "post", side_effect=fake_post):
+            self.assertEqual(factory._cf_image(cfg, "symbolic prompt", None), png)
+
+    def test_gemini_auth_failure_latches_off(self):
+        png = self._png()
+        calls = []
+        def fake_gemini(cfg, p, r):
+            calls.append(1)
+            raise RuntimeError("Gemini image -> 401: API key not valid")
+        cfg = factory.Config(gemini_key="k")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=RuntimeError("ag down")), \
+                unittest.mock.patch.object(factory, "_gemini_image", side_effect=fake_gemini), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=png):
+            for _ in range(3):
+                factory._shot_image(cfg, "p", None)
+        self.assertEqual(len(calls), 1)
+
     def test_cf_defaults_are_higher_quality_models(self):
         cfg = factory.Config()
         self.assertEqual(cfg.cf_image_model, "@cf/black-forest-labs/flux-2-klein-4b")
