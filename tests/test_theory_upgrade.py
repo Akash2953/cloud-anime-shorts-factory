@@ -582,6 +582,56 @@ class TestOpenAiCompatImageStage(unittest.TestCase):
         self.assertEqual(captured["kw"]["json"]["model"], "Kwai-Kolors/Kolors")
 
 
+class TestAntigravityEconomy(unittest.TestCase):
+    def setUp(self):
+        factory._ag_quota_dead = False
+        factory._gemini_quota_dead = False
+
+    def _png(self, color=(30, 30, 200)):
+        import io as _io
+        buf = _io.BytesIO(); Image.new("RGB", (32, 32), color).save(buf, "PNG")
+        return buf.getvalue()
+
+    def test_ag_image_requests_1k_not_2k(self):
+        captured = {}
+        def fake_stream(cfg, model, body, req_type, timeout=300):
+            captured["body"] = body
+            return {"candidates": [{"content": {"parts": [
+                {"inlineData": {"data": __import__("base64").b64encode(self._png()).decode()}}]}}]}
+        with unittest.mock.patch.object(factory, "_ag_stream", side_effect=fake_stream):
+            factory._ag_image(factory.Config(), "prompt", None)
+        self.assertEqual(captured["body"]["generationConfig"]["imageConfig"]["imageSize"], "1K")
+
+    def test_symbolic_prefers_cloudflare_hero_prefers_antigravity(self):
+        cfg = factory.Config(cf_token="t", cf_account_id="a")
+        with unittest.mock.patch.object(factory, "_ag_image", return_value=self._png((200, 0, 0))), \
+                unittest.mock.patch.object(factory, "_cf_image", return_value=self._png((0, 0, 200))):
+            self.assertEqual(factory._shot_image_named(cfg, "symbolic", None)[0], "cloudflare")
+            self.assertEqual(factory._shot_image_named(cfg, "hero", None, hero=True)[0], "antigravity")
+
+    def test_short_window_429_does_not_latch(self):
+        calls = []
+        def fake_ag(cfg, p, r):
+            calls.append(1)
+            raise RuntimeError("429 exhausted your capacity reset after 42m35s")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()):
+            for _ in range(3):
+                factory._shot_image(factory.Config(), "p", None)
+        self.assertEqual(len(calls), 3)  # re-probed every shot: refill windows get caught
+
+    def test_long_window_429_latches(self):
+        calls = []
+        def fake_ag(cfg, p, r):
+            calls.append(1)
+            raise RuntimeError("429 exhausted your capacity reset after 69h15m40s")
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()):
+            for _ in range(3):
+                factory._shot_image(factory.Config(), "p", None)
+        self.assertEqual(len(calls), 1)
+
+
 class TestMalformedJsonTolerance(unittest.TestCase):
     def test_trailing_comma_plan_parses(self):
         # live failure (run 49265860054): Antigravity emitted a trailing comma ->

@@ -716,7 +716,7 @@ def _ag_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
     body = _ag_stream(cfg, cfg.ag_image_model, {
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"responseModalities": ["IMAGE"],
-                             "imageConfig": {"aspectRatio": "9:16", "imageSize": "2K"}}},
+                             "imageConfig": {"aspectRatio": "9:16", "imageSize": "1K"}}},
         "image_gen", timeout=300)
     for part in (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []):
         inline = (part.get("inlineData") or {}) if isinstance(part, dict) else {}
@@ -741,7 +741,7 @@ def _gemini_image(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
         timeout=300, headers={"x-goog-api-key": cfg.gemini_key, "Content-Type": "application/json"},
         json={"contents": [{"role": "user", "parts": parts}],
               "generationConfig": {"responseModalities": ["IMAGE"],
-                                   "imageConfig": {"aspectRatio": "9:16", "imageSize": "2K"}}})
+                                   "imageConfig": {"aspectRatio": "9:16", "imageSize": "1K"}}})
     if r.status_code != 200:
         raise RuntimeError(f"Gemini image -> {r.status_code}: {r.text[:300]}")
     for part in (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []):
@@ -865,6 +865,14 @@ def _valid_image(data: bytes) -> bool:
         return False
 
 
+def _reset_minutes(msg: str) -> int | None:
+    """Parse 'reset after 69h15m40s' / '42m35s' from a quota error; None if unparseable."""
+    m = re.search(r"reset after\s+(?:(\d+)h)?\s*(?:(\d+)m)?", msg or "")
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    return int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+
+
 _ag_quota_dead = False  # latched on first Antigravity 429-quota; reset per make_images run
 _gemini_quota_dead = False  # same latch for the direct Gemini stage (zero-quota keys 429 per shot)
 
@@ -875,16 +883,17 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
     Each stage is skipped when unkeyed or quota-latched. (OpenRouter removed from the image
     chain: it has no free image models, and the account carries no credits — every call 402'd.)"""
     global _ag_quota_dead, _gemini_quota_dead
-    stages = []
-    if not _ag_quota_dead:
-        stages.append(("antigravity", lambda: _ag_image(cfg, prompt, reference)))
-    if cfg.gemini_key and not _gemini_quota_dead:
-        stages.append(("gemini", lambda: _gemini_image(cfg, prompt, reference)))
-    if cfg.cf_token and cfg.cf_account_id:
-        stages.append(("cloudflare", lambda: _cf_image(cfg, prompt, reference, hero=hero)))
-    if cfg.image_api_key:
-        stages.append(("openai", lambda: _openai_image(cfg, prompt, reference)))
-    stages.append(("agnes", lambda: _agnes_image(cfg, prompt, reference)))
+    # Spend the scarce Antigravity bucket where it matters: hero first, symbolic panels
+    # go to Cloudflare first with Antigravity as their fallback (see module history:
+    # AG capacity is a refilling bucket exhausted within days at 12 images/run).
+    ag = ("antigravity", lambda: _ag_image(cfg, prompt, reference)) if not _ag_quota_dead else None
+    gem = ("gemini", lambda: _gemini_image(cfg, prompt, reference)) \
+        if (cfg.gemini_key and not _gemini_quota_dead) else None
+    cf = ("cloudflare", lambda: _cf_image(cfg, prompt, reference, hero=hero)) \
+        if (cfg.cf_token and cfg.cf_account_id) else None
+    oai = ("openai", lambda: _openai_image(cfg, prompt, reference)) if cfg.image_api_key else None
+    ordered = [ag, gem, cf, oai] if hero else [cf, ag, gem, oai]
+    stages = [s for s in ordered if s] + [("agnes", lambda: _agnes_image(cfg, prompt, reference))]
     errors = []
     for name, fn in stages:
         if name in exclude:
@@ -895,13 +904,18 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
                 raise RuntimeError(f"{name} returned non-image bytes ({len(data)}B)")
             return name, data
         except Exception as e:  # noqa: BLE001 — fall through the provider sequence
-            if name in ("antigravity", "gemini") and ("quota" in str(e).lower()
-                                                      or (name == "gemini" and ("401" in str(e) or "403" in str(e)))):
-                if name == "antigravity":
-                    _ag_quota_dead = True  # don't re-burn a failed call on every remaining shot
+            low = str(e).lower()
+            hard = "quota" in low or "exhausted your capacity" in low
+            if name == "antigravity" and hard:
+                mins = _reset_minutes(low)
+                if mins is None or mins > 60:  # long-window exhaustion: latch; short windows re-probe next shot
+                    _ag_quota_dead = True
+                    log.warning("antigravity image unavailable (reset ~%s min) — latching it off for this run", mins)
                 else:
-                    _gemini_quota_dead = True
-                log.warning("%s image unavailable (quota/auth) — latching it off for this run", name)
+                    log.info("antigravity short-window limit (reset ~%s min) — will re-probe next shot", mins)
+            elif name == "gemini" and (hard or "401" in str(e) or "403" in str(e)):
+                _gemini_quota_dead = True
+                log.warning("gemini image unavailable (quota/auth) — latching it off for this run")
             errors.append(f"{name}: {e}")
             log.warning("image via %s failed (%s); trying next provider", name, e)
     raise RuntimeError("; ".join(errors) or "all providers excluded")
@@ -937,8 +951,10 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
         prompt = shot.image_prompt
         if shot.character and plan.character and plan.character not in prompt:
             prompt += f". Character: {plan.character}"
-        suffix = (HERO_PANEL_STYLE if shot.character else SYMBOLIC_PANEL_STYLE) \
-            + ", vertical 9:16 composition filling the frame edge to edge"
+        # parse_plan already embeds the style block; appending it again doubles input tokens per call
+        suffix = (", vertical 9:16 composition filling the frame edge to edge" if "G-pen" in prompt
+                  else (HERO_PANEL_STYLE if shot.character else SYMBOLIC_PANEL_STYLE)
+                  + ", vertical 9:16 composition filling the frame edge to edge")
         full = f"{prompt}. {suffix}"
         data, provider, last = None, "", None
         action = _is_action_beat(shot)
