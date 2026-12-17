@@ -366,7 +366,7 @@ class TestGeminiImageStage(unittest.TestCase):
                 unittest.mock.patch.object(factory, "_agnes_image", return_value=png):
             for _ in range(3):
                 self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
-        self.assertEqual(len(calls), 1)  # one 429 latches Antigravity off for the rest of the run
+        self.assertEqual(len(calls), 2)  # both default AG image models tried once, then latched off
         self.assertTrue(factory._ag_quota_dead)
 
     def test_gemini_image_request_shape(self):
@@ -623,7 +623,7 @@ class TestAntigravityEconomy(unittest.TestCase):
                 unittest.mock.patch.object(factory, "_sleep", lambda s: None):
             for _ in range(3):
                 factory._shot_image(factory.Config(), "p", None)
-        self.assertEqual(len(calls), 9)  # 3 backoff attempts/shot, never latched: refill windows get caught
+        self.assertEqual(len(calls), 18)  # 3 backoff attempts x 2 AG models per shot, never latched: refill windows get caught
 
     def test_long_window_429_latches(self):
         calls = []
@@ -634,7 +634,7 @@ class TestAntigravityEconomy(unittest.TestCase):
                 unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()):
             for _ in range(3):
                 factory._shot_image(factory.Config(), "p", None)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)  # both AG models tried once, then latched
 
 
 class TestMaxAgOutput(unittest.TestCase):
@@ -671,7 +671,7 @@ class TestMaxAgOutput(unittest.TestCase):
                 unittest.mock.patch.object(factory, "_agnes_image", return_value=self._png()), \
                 unittest.mock.patch.object(factory, "_sleep", lambda s: None):
             factory._shot_image(factory.Config(), "p", None)
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)  # one try per AG image model, no retries
 
     def test_image_cache_hit_skips_generation(self):
         plan = factory.Plan("T Title Here", "char", [

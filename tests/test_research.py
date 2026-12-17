@@ -246,6 +246,28 @@ class TestAgModelListing(unittest.TestCase):
                 factory._ag_image_chain(cfg, "p", None)
         self.assertEqual(seen, ["gemini-nano-banana-3"] * 3 + ["gemini-3.1-flash-image"] * 3)
 
+    def test_ag_chain_tries_every_image_model_in_order(self):
+        import io as _io
+        import unittest.mock as mock
+        from PIL import Image as _Image
+        buf = _io.BytesIO(); _Image.new("RGB", (8, 8)).save(buf, "PNG")
+        png = buf.getvalue()
+        seen = []
+
+        def fake_ag(cfg, prompt, ref):
+            seen.append(cfg.ag_image_model)
+            if cfg.ag_image_model != "gemini-3-pro-image":
+                raise RuntimeError("429 exhausted your capacity on this model; reset after 2h")
+            return png
+
+        cfg = factory.Config(ag_image_model="gemini-nano-banana-3",
+                             ag_image_models=("gemini-nano-banana-3", "gemini-3.1-flash-image",
+                                              "gemini-3-pro-image"))
+        with mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                mock.patch.object(factory, "_sleep", lambda s: None):
+            self.assertEqual(factory._ag_image_chain(cfg, "p", None), png)
+        self.assertEqual(seen, ["gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-3-pro-image"])
+
 
 if __name__ == "__main__":
     unittest.main()

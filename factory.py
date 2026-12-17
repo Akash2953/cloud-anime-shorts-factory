@@ -75,6 +75,8 @@ DEFAULT_OPENROUTER_MODELS = ("nvidia/nemotron-3-ultra-550b-a55b:free",
                              "nvidia/nemotron-3.5-super-vl:free",
                              "meta/muse-ember-1.1:free",
                              "google/gemma-4-31b-it:free")  # top free models, verified vs live catalog 2026-12-13
+# every AG image model the account is entitled to (live retrieveUserQuota 2026-12-17); quota is per-model
+DEFAULT_AG_IMAGE_MODELS = ("gemini-nano-banana-3", "gemini-3.1-flash-image")
 
 
 @dataclass(frozen=True)
@@ -86,7 +88,8 @@ class Config:
     ag_project_id: str = ""
     ag_text_model: str = "gemini-3-flash"
     ag_image_model: str = "gemini-3.1-flash-image"
-    ag_image_fallback_model: str = "gemini-3.1-flash-image"  # AG-internal fallback; quota is per-model so it rescues a 429 primary
+    ag_image_fallback_model: str = "gemini-3.1-flash-image"  # env compat; chain tries all ag_image_models
+    ag_image_models: tuple = DEFAULT_AG_IMAGE_MODELS         # all AG image models tried in order (per-model quota)
     openrouter_key: str = ""
     openrouter_models: tuple = DEFAULT_OPENROUTER_MODELS
     agnes_key: str = ""
@@ -128,6 +131,7 @@ def load_config() -> Config:
         log.warning("invalid PUBLISH_PRIVACY=%r; failing safe to private", privacy)
         privacy = "private"
     models = tuple(m.strip() for m in g("OPENROUTER_MODELS").split(",") if m.strip())
+    ag_models = tuple(m.strip() for m in g("ANTIGRAVITY_IMAGE_MODELS").split(",") if m.strip())
     return Config(
         openrouter_key=g("OPENROUTER_API_KEY"),
         openrouter_models=models or DEFAULT_OPENROUTER_MODELS,
@@ -138,6 +142,7 @@ def load_config() -> Config:
         ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-3-flash") or "gemini-3-flash",
         ag_image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         ag_image_fallback_model=g("ANTIGRAVITY_IMAGE_FALLBACK_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
+        ag_image_models=ag_models or DEFAULT_AG_IMAGE_MODELS,
         agnes_key=g("AGNES_API_KEY"),
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
@@ -975,17 +980,20 @@ def _ag_image_retry(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
 
 
 def _ag_image_chain(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    """Primary AG image model, then the configured AG fallback model. Quota is per-model
-    (429 says "on this model" — gemini-3.1-flash-image still generates while
-    gemini-nano-banana-3 is exhausted), so the fallback is tried on quota errors too."""
-    try:
-        return _ag_image_retry(cfg, prompt, reference)
-    except Exception as e:  # noqa: BLE001
-        fb = (cfg.ag_image_fallback_model or "").strip()
-        if not fb or fb == cfg.ag_image_model:
-            raise
-        log.warning("antigravity %s failed (%s); falling back to %s", cfg.ag_image_model, e, fb)
-        return _ag_image_retry(replace(cfg, ag_image_model=fb), prompt, reference)
+    """Try every AG image model in order (primary, then all ag_image_models, then the legacy
+    fallback): quota is per-model (429 says "on this model"), so each is its own bucket."""
+    models: list[str] = []
+    for m in (cfg.ag_image_model, *cfg.ag_image_models, cfg.ag_image_fallback_model):
+        m = (m or "").strip()
+        if m and m not in models:
+            models.append(m)
+    for i, model in enumerate(models):
+        try:
+            return _ag_image_retry(replace(cfg, ag_image_model=model), prompt, reference)
+        except Exception as e:  # noqa: BLE001
+            if i == len(models) - 1:
+                raise
+            log.warning("antigravity %s failed (%s); falling back to %s", model, e, models[i + 1])
 
 
 def _reset_minutes(msg: str) -> int | None:
@@ -2130,7 +2138,8 @@ def _log_quotas(cfg: Config) -> None:
         if r.status_code != 200:
             log.warning("quota check -> %d", r.status_code)
             return
-        watch = {cfg.ag_text_model, cfg.ag_image_model, "gemini-nano-banana-3"}
+        watch = {cfg.ag_text_model, cfg.ag_image_model, cfg.ag_image_fallback_model,
+                 *cfg.ag_image_models}
         for b in (r.json() or {}).get("buckets") or []:
             if b.get("modelId") in watch:
                 log.info("quota %s remaining=%.2f reset=%s", b.get("modelId"),
