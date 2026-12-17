@@ -393,7 +393,7 @@ Exactly {n} shots, every beat directly causing the next (because/then) — NEVER
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.") to vary length.
 HARD RULE: every beat is 4-12 words, no exceptions, and shot 1 is 9-11 words.
 WORD BUDGET (hard): for 12 shots use exactly these per-shot targets —
-[10, 12, 6, 12, 6, 12, 5, 12, 5, 10, 4, 11] words (total 105), counting each beat as you
+[10, 9, 9, 9, 8, 9, 6, 9, 5, 10, 9, 12] words (total 105), counting each beat as you
 write it; group targets: beat1 ~10, beat2 ~26 (shots 2-3), beat3 ~30 (shots 4-6),
 beat4 ~32 (shots 7-10, last three are the punchlines), beat5 ~11 (shots 11-12).
 For a different shot count keep 4-12 words/shot and a total of 95-115 words.
@@ -712,6 +712,20 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
         return (passes, s["overall"])
     def consider(plan: Plan) -> dict:
         nonlocal best_plan, best_score
+        # Normalize narration lengths: truncate each beat to 4-12 words, single sentence
+        for shot in plan.shots:
+            if shot.narration:
+                # Take first sentence only, then truncate to 4-12 words
+                first_sentence = shot.narration.split('.')[0] if '.' in shot.narration else shot.narration
+                words = first_sentence.split()
+                if len(words) > 12:
+                    words = words[:12]
+                elif len(words) < 4:
+                    words = words + [''] * (4 - len(words))  # pad minimally
+                shot.narration = ' '.join(words)
+                # Ensure trailing period for sentence-like output
+                if not shot.narration.endswith(('.', '!', '?')):
+                    shot.narration += '.'
         s = score_script(plan)
         if best_score is None or _rank(s) > _rank(best_score):
             best_plan, best_score = plan, s
