@@ -744,6 +744,14 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
             consider(plan)
         log.info("repair %d: %s %.1f (%s), weakest %s", repairs, best_plan.title,
                  best_score["overall"], best_score["verdict"], best_score["weakest"])
+    if best_plan is not None:  # per-dimension + yt-script hookscore verdict for the shipped plan
+        from story_scorer import hook_score as _hook_score
+        _hs = _hook_score(best_plan.shots[0].narration if best_plan.shots else "")
+        log.info("scorecard %s: %s | HOOK-dim %s | hookscore %s %s (weakest %s, formula %s)",
+                 best_plan.title,
+                 " ".join(f"{k}={v['score']}" for k, v in best_score["dimensions"].items()),
+                 best_score["dimensions"]["HOOK"]["score"], _hs["verdict"], _hs["band"],
+                 _hs["weakest"], _hs["formula"] or "none")
     if theory and best_plan is not None and not best_plan.source_id:
         best_plan.source_id = str(theory.get("id") or "")  # run() marks it used after a good render
     return best_plan, best_score
