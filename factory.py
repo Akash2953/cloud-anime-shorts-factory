@@ -1193,8 +1193,74 @@ def _phonetic(text: str, pronunciation_map: dict | None = None) -> str:
     return text
 
 
+EDGE_RATE_PCT = 35  # measured live: Edge default ~112 WPM, +20% = ~135 WPM; +35% ≈ 150-160 WPM, still natural
+
+EDGE_VOICE_MAP = {  # Kokoro voice -> Microsoft Edge neural voice (same character: locale + gender)
+    "bm_george": "en-GB-RyanNeural", "am_michael": "en-US-ChristopherNeural",
+    "am_adam": "en-US-EricNeural", "am_fenrir": "en-US-GuyNeural",
+    "af_bella": "en-US-AriaNeural", "af_sky": "en-US-JennyNeural",
+    "af_nicole": "en-GB-SoniaNeural", "af_heart": "en-US-EmmaNeural",
+}
+
+
+def _edge_voice(voice: str) -> str:
+    """Kokoro name -> Edge neural name; an explicit Edge name (en-GB-RyanNeural) passes through."""
+    if re.match(r"[a-z]{2}-[A-Z]{2}-", voice or ""):
+        return voice
+    return EDGE_VOICE_MAP.get(voice, "en-US-ChristopherNeural")
+
+
+def _narrate_edge(texts: list[str], voice: str, pronunciation_map: dict | None = None) -> list[np.ndarray]:
+    """Edge TTS (free Microsoft neural voices via edge-tts; unofficial endpoint, may throttle).
+    Same contract as Kokoro path: one waveform per line at SAMPLE_RATE, silence retries then raises."""
+    import asyncio
+    import edge_tts
+    import soundfile as sf
+    edge_voice = _edge_voice(voice)
+    rate = f"+{EDGE_RATE_PCT}%"
+
+    async def _synth(text: str, out: Path) -> None:
+        await edge_tts.Communicate(text, edge_voice, rate=rate).save(str(out))
+
+    clips: list[np.ndarray] = []
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for i, text in enumerate(texts):
+            last = ""
+            for _ in range(3):
+                try:
+                    mp3, wav = tmp / f"c{i}.mp3", tmp / f"c{i}.wav"
+                    asyncio.run(_synth(_phonetic(text, pronunciation_map), mp3))
+                    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(mp3),
+                                    "-ar", str(SAMPLE_RATE), "-ac", "1", str(wav)],
+                                   check=True, capture_output=True, timeout=60)
+                    audio, sr = sf.read(str(wav), dtype="float32")
+                    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+                    if sr == SAMPLE_RATE and audio.size > SAMPLE_RATE * 0.15 and float(np.abs(audio).max()) > 1e-3:
+                        break
+                    last = "empty/silent audio"
+                except Exception as e:  # noqa: BLE001 — network/endpoint errors retry like Kokoro's
+                    last = str(e)
+            else:
+                raise RuntimeError(f"edge narration failed for {text[:40]!r}: {last}")
+            clips.append(audio)
+    return clips
+
+
 def narrate(texts: list[str], voice: str, pronunciation_map: dict | None = None) -> list[np.ndarray]:
-    """One waveform per line, retried; silence raises instead of shipping a hole."""
+    """TTS dispatch: TTS_BACKEND=edge uses Edge neural voices (automatic Kokoro fallback);
+    default is local Kokoro. One waveform per line, retried; silence raises."""
+    if os.environ.get("TTS_BACKEND", "").strip().lower() == "edge":
+        try:
+            return _narrate_edge(texts, voice, pronunciation_map)
+        except Exception as e:  # noqa: BLE001 — unofficial endpoint throttling must not kill a render
+            kokoro_voice = "bm_george" if "Neural" in voice else voice
+            log.warning("edge-tts failed (%s); falling back to Kokoro (%s)", e, kokoro_voice)
+            return _narrate_kokoro(texts, kokoro_voice, pronunciation_map)
+    return _narrate_kokoro(texts, voice, pronunciation_map)
+
+
+def _narrate_kokoro(texts: list[str], voice: str, pronunciation_map: dict | None = None) -> list[np.ndarray]:
     from kokoro_onnx import Kokoro
     model, voices = _ensure_kokoro(voice)
     k = Kokoro(str(model), str(voices))

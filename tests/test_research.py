@@ -118,5 +118,56 @@ class TestResearchTool(unittest.TestCase):
             self.assertTrue(any("Question" in g for g in guidance))
 
 
+class TestEdgeTts(unittest.TestCase):
+    def _fake_edge(self, captured, fail=False):
+        import types
+        import numpy as np
+        import soundfile as sf
+
+        class Communicate:
+            def __init__(self, text, voice, rate=None, **kw):
+                captured.update(text=text, voice=voice, rate=rate)
+
+            async def save(self, path):
+                if fail:
+                    raise RuntimeError("throttled")
+                t = np.arange(factory.SAMPLE_RATE // 2) / factory.SAMPLE_RATE
+                sf.write(path, (0.2 * np.sin(2 * np.pi * 220 * t)).astype("float32"), factory.SAMPLE_RATE)
+
+        fake = types.ModuleType("edge_tts")
+        fake.Communicate = Communicate
+        return fake
+
+    def test_edge_voice_mapping_and_passthrough(self):
+        self.assertEqual(factory._edge_voice("bm_george"), "en-GB-RyanNeural")
+        self.assertEqual(factory._edge_voice("af_heart"), "en-US-EmmaNeural")
+        self.assertEqual(factory._edge_voice("en-GB-SoniaNeural"), "en-GB-SoniaNeural")
+        self.assertEqual(factory._edge_voice("unknown"), "en-US-ChristopherNeural")
+
+    def test_narrate_edge_sends_phonetic_text_and_rate(self):
+        import os
+        import unittest.mock as mock
+        captured = {}
+        with mock.patch.dict(sys.modules, {"edge_tts": self._fake_edge(captured)}), \
+                mock.patch.dict(os.environ, {"TTS_BACKEND": "edge"}):
+            clips = factory.narrate(["Never believe Mahito healed Mechamaru in Chapter 79."], "bm_george")
+        self.assertEqual(captured["voice"], "en-GB-RyanNeural")
+        self.assertEqual(captured["rate"], f"+{factory.EDGE_RATE_PCT}%")
+        self.assertIn("Mah-hee-toh", captured["text"])
+        self.assertGreaterEqual(len(clips[0]), factory.SAMPLE_RATE // 2)
+
+    def test_narrate_edge_falls_back_to_kokoro(self):
+        import os
+        import unittest.mock as mock
+        import numpy as np
+        sentinel = [np.zeros(factory.SAMPLE_RATE, dtype=np.float32)]
+        with mock.patch.dict(sys.modules, {"edge_tts": self._fake_edge({}, fail=True)}), \
+                mock.patch.dict(os.environ, {"TTS_BACKEND": "edge"}), \
+                mock.patch.object(factory, "_narrate_kokoro", return_value=sentinel) as kok:
+            out = factory.narrate(["Never believe Mahito healed him."], "en-GB-RyanNeural")
+        self.assertIs(out, sentinel)
+        self.assertEqual(kok.call_args[0][1], "bm_george")  # Edge name mapped back for Kokoro
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,9 @@ Smallest version that does the core job, mapped with graphify from the original
 ```
 Text: Antigravity → OpenRouter → Agnes · Images: Antigravity → Agnes (first success wins per stage):
 plan_story() JSON title+character+shots · make_images() first character shot = canon, later ones edit it where supported
-Kokoro (local)  → narrate()      one waveform per shot, silence raises (no hole in the story)
+TTS             → narrate()      local Kokoro (default) or TTS_BACKEND=edge (free Microsoft
+                                  Edge neural voices, ~human prosody, Kokoro auto-fallback);
+                                  one waveform per shot, silence raises (no hole in the story)
 Pillow+ffmpeg   → render_video() Ken Burns, burned-in caption, 1080x1920/24fps + AAC → output_short.mp4
 YouTube API     → upload_video() resumable init + single PUT (skipped with --render-only)
 state.json      → same-day guard only: refuses a second publish the same day
