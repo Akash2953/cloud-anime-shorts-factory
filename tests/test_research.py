@@ -26,6 +26,15 @@ class TestHookscoreIntegration(unittest.TestCase):
         self.assertIn(strong["band"], ("STRONG", "WORKABLE", "WEAK"))
         self.assertTrue(strong["weakest"])
 
+    def test_beat1_template_clears_weak_band(self):
+        # The shipped video's declarative hook scored 36 WEAK (ADDRESS/CURIOSITY floors);
+        # the PROMPT's new direct-address shape must score WORKABLE.
+        old = hook_score("Sukuna was never just one single cursed sorcerer.")
+        new = hook_score("You missed why Sukuna was never one person in Chapter 1?")
+        self.assertEqual(old["verdict"], 36)
+        self.assertGreaterEqual(new["verdict"], 55)
+        self.assertIn("You missed why", factory.PROMPT)
+
     def test_hooksscore_panel_shows_in_hook_detail(self):
         r = score_plan("Mahito Was NEVER Healing Souls",
                        ["Never believe Mahito healed Mechamaru in Chapter 79.",

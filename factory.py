@@ -355,7 +355,11 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 "Why Did [Character] [Contradict Canon Detail]?", or
 "What Was [Character]'s Real [Power/Identity] Before [Event]?".
 5 spoken groups mapped onto exactly {n} shots in this order:
-  Beat 1 (0-3.2s): blunt canon contradiction in <=10 words, naming the title subject.
+  Beat 1 (0-3.5s): direct-address open loop in 9-11 words, exactly this shape:
+  "You missed why [Subject] was never [Canon Assumption] in Chapter [N]?" (drop the
+  "in Chapter [N]" only when the source names no chapter; always keep the "?" and a
+  why/how curiosity word). NEVER a bare declarative claim ("Sukuna was never one
+  person.") — those score WEAK on ADDRESS/CURIOSITY floors in the yt hook scorer.
   Beat 2 (3.2-13s): the specific canon evidence everyone missed (digit chapter, named place/scene).
   Beat 3 (13-24.5s): the Reddit theory's core deduction as punchy spoken lore grounded in the
   thread's actual chapter facts — never essay-outline filler (ban "Step one:", "Step two:",
@@ -387,19 +391,21 @@ DISTINCT composition. tts_pronunciation_map: return a hyphenated respelling for 
 proper noun spoken in the narration (TTS only; on-screen text keeps normal spelling).
 Exactly {n} shots, every beat directly causing the next (because/then) — NEVER insert
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.") to vary length.
-HARD RULE: every beat is 4-12 words, no exceptions, and shot 1 is <=10 words.
+HARD RULE: every beat is 4-12 words, no exceptions, and shot 1 is 9-11 words.
 WORD BUDGET (hard): for 12 shots use exactly these per-shot targets —
-[8, 12, 6, 12, 6, 12, 5, 12, 5, 12, 4, 11] words (total 105), counting each beat as you
-write it; group targets: beat1 ~8, beat2 ~26 (shots 2-3), beat3 ~30 (shots 4-6),
-beat4 ~34 (shots 7-10, last three are the punchlines), beat5 ~11 (shots 11-12).
+[10, 12, 6, 12, 6, 12, 5, 12, 5, 10, 4, 11] words (total 105), counting each beat as you
+write it; group targets: beat1 ~10, beat2 ~26 (shots 2-3), beat3 ~30 (shots 4-6),
+beat4 ~32 (shots 7-10, last three are the punchlines), beat5 ~11 (shots 11-12).
 For a different shot count keep 4-12 words/shot and a total of 95-115 words.
 Beat 4's three punchlines are 4-6 words each but still carry subject+action.
 Include at least 5 concrete markers in total:
 digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named places.
-Shot 1 (<=10 words) states the contradiction bluntly with a tension word (never, missing,
-wrong, impossible...) in its first 5 words, names the title subject, and never opens with
+Shot 1 (9-11 words) uses the "You missed why...?" shape: "you" + a why/how curiosity word
+in its first 4 words, a tension word (never, missing, wrong, impossible...) or digit chapter
+within its first 8 words, names the title subject, ends with "?", and never opens with
 weather, scenery or "once upon a time". The final beat repeats a content word from beat 1.
-Lock ONE point of view (all I/my or all she/he) across every beat. End on the debate trigger.
+Lock ONE point of view (all I/my or all she/he) across every beat — the Beat-1 "You missed
+why...?" address is not a POV switch. End on the debate trigger.
 Use natural contractions (don't, can't, didn't, couldn't, won't, I'd)
 at least 2-3 times across the script so narration sounds spoken, not formal prose.
 CONSISTENCY CHECK before answering: verify physical and plot consistency across beats —

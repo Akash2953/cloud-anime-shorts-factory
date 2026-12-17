@@ -145,8 +145,8 @@ def _hook(title: str, beats: list[str]) -> tuple[int, str, str]:
     elif len(w) > 11:
         score -= (len(w) - 11) * 12; notes.append(f"beat 1 is {len(w)} words (max ~11 / 3s)")
         hints.append("cut beat 1 to 5-11 words so the hook lands in the first 3 seconds")
-    if not (set(w[:5]) & TENSION) and not any(ch.isdigit() for ch in b1):
-        score -= 25; notes.append("no tension/anomaly word in the first 5 words"); hints.append("put a tension word (never, gone, sold, locked...) in the first 5 words")
+    if not (set(w[:8]) & TENSION) and not any(ch.isdigit() for ch in b1):
+        score -= 25; notes.append("no tension/anomaly word in the first 8 words"); hints.append("put a tension word (never, gone, sold, locked...) in the first 8 words")
     if not (_content_words(title) & _content_words(b1)):
         score -= 20; notes.append("beat 1 does not confirm the title subject"); hints.append("name the title's subject in beat 1")
     low = b1.lower()

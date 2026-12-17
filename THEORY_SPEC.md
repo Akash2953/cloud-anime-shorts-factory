@@ -27,7 +27,7 @@
 
 
 ## 5-Beat Script Structure (42s target)
-- Beat 1 (0–3.2s, Frame-1 Flash): State the canon contradiction bluntly in <= 10 words.
+- Beat 1 (0–3.5s, Frame-1 Flash): Direct-address open loop in 9–11 words — "You missed why [Subject] was never [Assumption] in Chapter [N]?" (bare declaratives score WEAK in the yt hook scorer: ADDRESS/CURIOSITY floors).
 - Beat 2 (3.2–13s): Give the exact canon detail everyone missed (chapter/arc clue).
 - Beat 3 (13–24.5s): Walk through the Reddit theory's core deduction as punchy spoken lore.
   Ban essay-outline filler ("Step one:", "Step two:", "examine...", "notice...").
