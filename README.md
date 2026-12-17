@@ -41,20 +41,25 @@ Every panel passes `halftone_manga_filter()`: luminance snapped to 1-bit ink `#1
 45° Ben-Day dot screen, saturated red snapped flat to vermilion `#DA291C` (theory titles force
 this spot + the 124 BPM `theory` bed; legacy genres keep their presets). Page choreography by
 beat progress: hexagonal-iris opener with AF-lock brackets + right-leaning hero/margin strip →
-progressive build (slam A, B1 + dashed `...` preview, exploding B2, slanted C) → strip stack +
+progressive build (slam A, B1 + real third panel, mid pair, slanted C) → strip stack +
 circular spotlight → 2×2 contact sheet + `speedline_eye_strip` slam → 3×3 burst on the punchlines
-→ card-flip cheat into a two-page book spread (spine shading, page numbers, speech bubble,
-`つづく TO BE CONTINUED`, shown only in the final ~0.8s after the last line). One caption system:
-heavy white-stroked impact captions with the punch word in `#DA291C` (no boxed narration card);
+→ card-flip cheat into a two-page book spread (spine shading, page numbers,
+`つづく TO BE CONTINUED`, shown only in the final ~0.8s after the last line). Every page but the
+finale is stretched to a y≈1382 floor (full-bleed safe canvas, no blank bottom, no `...` boxes).
+One caption system: bold 2–4 word captions on an ink box at y1150–1380 with the punch word in
+`#DA291C` (no white stroke, no speech bubbles — they duplicated captions);
 short diegetic corner tags (`CLUE // 01`, `r/JUJUTSUSHI`) inside panel top corners only, katakana
 SFX stamps (ドンッ/ゴゴゴ/ドクン/バシッ/ギロッ/ピピッ, Latin fallback) on cut timestamps. Tiles never
 share image+crop (layout offsets cycle generated images; `crop_zoom` variants bias character
 panels to the upper third). Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows
-0–1.8s in the safe zone (`y 230–1440`, right margin ≥230px on 1080×1920); captions stay above
-`y=1440`. Speech bubbles clamp to 2–5 words, wrapped. TTS respells names phonetically from the
-plan's per-script `tts_pronunciation_map` over a base dictionary (`Gege`→`Geh-geh`,
-`Sukuna`→`Soo-koo-nah`, `Luffy`→`Loo-fee`, …) — captions keep normal spelling; the scorer
-penalizes essay-outline filler ("Step one:", …). Any series: `SUBREDDITS`/`REDDIT_SUBREDDITS`
+0–1.8s in the safe zone (`y 230–1440`, right margin ≥230px on 1080×1920). TTS respells names
+phonetically from the plan's per-script `tts_pronunciation_map` over a base dictionary
+(`Mahito`→`Mah-hee-toh`, `Mechamaru`→`Meh-kah-mah-roo`, `Gege`→`Geh-geh`,
+`Sukuna`→`Soo-koo-nah`, …) at Kokoro speed 1.2 with 0.12s pauses (160–175 WPM target; the old
+1.0×/0.3s measured ~125 WPM) — captions keep normal spelling; the scorer
+penalizes essay-outline filler ("Step one:", …). Scripts may cite only canon present in the theory
+source (hard grounding rule — the hallucinated Chapter 53 scene is corrected to the Ch.79–80
+Binding Vow). Any series: `SUBREDDITS`/`REDDIT_SUBREDDITS`
 configures sources and the LLM's structured `visual_subject` locks Beat 1's character panel
 (`crop_zoom` defaults `pan_y=-0.35`, upper-third framing).
 Audio is never dry VO: 124 BPM dark synth/taiko bed (legacy moods keep their pads under the same
@@ -86,8 +91,24 @@ From `Jakeschincariol/youtube-agent-skill` (MIT, see `tools/LICENSE-mit.txt`):
 story seeds), and `tools/retention.py` reads a YouTube Studio retention CSV export
 (download: Analytics → engagement → audience retention → download) and names the
 hook leak / cliffs / slide. The scorer also uses upstream's `hooks.json` formulas
-(classifies the opening beats; no match = summary, not a hook) and its title-lint
-checks (no number/name, front-loaded subject, hook-card/title word overlap).
+(classifies the opening beats; no match = summary, not a hook), its `hookscore.py`
+5-property panel (advisory note in HOOK; verdict <40 costs 10), and its title-lint
+checks (≤60 desktop / ≤40 mobile truncation, vague words, no number/name,
+front-loaded subject, hook-card/title word overlap). Upload text is yt-seo shaped
+(`build_upload_text()`: snippet-first description, ≤15 disambiguation tags).
+
+`tools/research.py` is the combined competitor-research stage: yt-dlp channel
+collection → swipe ranking (≥4 videos/channel median rule) → download top outliers
+→ [JuneYaooo/rea-video](https://github.com/JuneYaooo/rea-video) `decompose`
+dissection → compact timing/style seeds in `data/research_seeds.json`, injected
+into every plan prompt by `plan_story()` (refresh weekly, not per-render).
+Optional deps stay out of `requirements.txt`: `pip install yt-dlp` and
+`rea-video[ocr]` (+ `GEMINI_API_KEY` for `--vlm`, or run `rea-video review`
+with a vision agent). Cookies are **not** needed for public videos; pass
+`--cookies FILE` / `--cookies-from-browser chrome` (or `$YTDLP_COOKIES`) only if
+yt-dlp hits bot/age-gate blocks — never commit a cookies file. Downloads/dissection
+outputs live in gitignored `data/research/` and are analysis-only, never reused
+as footage. Run: `python3 tools/research.py --channels data/channels.json --top 3`.
 
 ## Deleted on purpose (ponytail ultra)
 

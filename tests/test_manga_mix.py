@@ -92,7 +92,7 @@ class TestBedAudibility(unittest.TestCase):
         clips = [(0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)] * 3
         mixed, _ = factory.build_mix(clips, "dark_pulse")
         voice_rms = _rms(mixed[:sr // 2])
-        pause_rms = _rms(mixed[int(0.55 * sr):int(0.75 * sr)])  # beat-1 pause (0.5s clip + 0.3s pause)
+        pause_rms = _rms(mixed[int(0.52 * sr):int(0.60 * sr)])  # beat-1 pause (0.5s clip + PAUSE_S pause)
         self.assertGreater(pause_rms, 0.002)
         db = 20 * np.log10(pause_rms / voice_rms)
         self.assertTrue(-30 <= db <= -10, db)  # sidechain recovers in pauses; bed still under speech

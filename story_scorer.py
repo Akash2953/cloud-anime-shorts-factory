@@ -27,6 +27,50 @@ def classify_hook(text: str) -> str:
             best, hits = f.get("name", ""), n
     return best if hits else ""
 
+
+# --- yt-script hookscore.py (Jakeschincariol/youtube-agent-skill, MIT): 5-property hook scoring.
+# Ported faithfully; ADDRESS/STAKES bias toward viewer-addressed creator hooks, so in _hook()
+# below it is an advisory panel (note + small penalty only for very low verdicts), not the score.
+_HS_FILLER = {"basically", "actually", "literally", "just", "really", "very", "so", "kind",
+              "sort", "like", "guys", "hey", "welcome", "today", "video", "subscribe", "channel"}
+_HS_VAGUE = {"amazing", "incredible", "insane", "crazy", "huge", "massive", "game", "changer",
+             "secret", "powerful", "ultimate", "best", "revolutionary", "mind", "blowing", "unbelievable"}
+_HS_CONCRETE = re.compile(r"\b(\d[\d,.]*\s?(%|k|m|x|s|m|h)?|\$\d|\d+\s?(second|minute|hour|day|week|month|year)s?)\b", re.I)
+_HS_YOU = re.compile(r"\b(you|your|you're|youre|yourself)\b", re.I)
+_HS_STAKE = re.compile(r"\b(lose|lost|wasting|waste|quit|fail|broke|cost|risk|before|stop|never|die|dying|dead)\b", re.I)
+_HS_CURIOSITY = re.compile(r"\b(why|how|what|which|until|before|but|nobody|almost|except|reason|actually)\b", re.I)
+
+
+def _hs_words(t: str) -> list[str]:
+    return re.findall(r"[a-z0-9'%$.]+", (t or "").lower())
+
+
+def hook_score(text: str) -> dict:
+    """Upstream yt-script hookscore: SPECIFICITY/ADDRESS/STAKES/CURIOSITY/BREVITY, verdict =
+    0.6*mean + 0.4*weakest. Returns {properties, verdict, band, formula, weakest}."""
+    t = text or ""
+    w = _hs_words(t)
+    specificity = 0 if not w else max(0, min(100, 34 + len(_HS_CONCRETE.findall(t)) * 22
+                                    - sum(1 for x in w if x in _HS_VAGUE) * 16
+                                    - sum(1 for x in w if x in _HS_FILLER) * 5
+                                    + min(18, 6 * sum(1 for x in t.split()[1:] if x[:1].isupper()))))
+    address = max(0, min(100, 26 + len(_HS_YOU.findall(t)) * 20
+                         + (30 if _HS_YOU.search(" ".join(t.split()[:6])) else 0)))
+    stakes = max(0, min(100, 22 + len(_HS_STAKE.findall(t)) * 26
+                        + (14 if _HS_CONCRETE.search(t) else 0)))
+    curiosity = max(0, min(100, 24 + len(_HS_CURIOSITY.findall(t)) * 17
+                           + (18 if t.strip().endswith("?") else 0)
+                           + (-18 if re.search(r"\b(because|so that|which means)\b", t, re.I) else 0)))
+    n = len(w)
+    brevity = 0 if n == 0 else 100 if 9 <= n <= 24 else max(30, 100 - (9 - n) * 11) if n < 9 else max(10, 100 - (n - 24) * 7)
+    parts = {"SPECIFICITY": specificity, "ADDRESS": address, "STAKES": stakes,
+             "CURIOSITY": curiosity, "BREVITY": brevity}
+    vals = list(parts.values())
+    verdict = round(0.6 * (sum(vals) / len(vals)) + 0.4 * min(vals))
+    return {"properties": parts, "verdict": verdict,
+            "band": "STRONG" if verdict >= 72 else "WORKABLE" if verdict >= 55 else "WEAK",
+            "formula": classify_hook(t), "weakest": min(parts, key=parts.get)}
+
 WPM = 165                      # measured narrator pace (~2.75 words/sec)
 WORDS_PER_SEC = WPM / 60
 TARGET_SECONDS = (36.0, 48.0)  # theory band 95-115 words spoken (~35-42s) + inter-beat pauses
@@ -59,6 +103,9 @@ CLICHES = ("impossible truth", "something moving", "a presence", "unspeakable",
 
 CLICKBAIT = {"insane", "ultimate", "secret", "shocking", "unbelievable",
              "mind-blowing", "jaw-dropping", "outrageous", "incredible"}
+
+TITLE_VAGUE = {"amazing", "crazy", "huge", "massive", "best", "powerful", "revolutionary",
+               "epic", "perfect", "complete", "everything"}  # yt-package/title.py VAGUE (minus CLICKBAIT overlap)
 
 
 def _words(text: str) -> list[str]:
@@ -113,6 +160,10 @@ def _hook(title: str, beats: list[str]) -> tuple[int, str, str]:
         hints.append("open with a hook formula: The Warning, The Statistic, The Mistake, The Question, The Clock")
     elif formula:
         notes.append(f"formula: {formula}")
+    hs = hook_score(b1)  # yt-script hookscore panel (advisory: story hooks are 3rd-person lore)
+    notes.append(f"hookscore {hs['verdict']} {hs['band']} (weakest {hs['weakest']})")
+    if hs["verdict"] < 40:
+        score -= 10
     return _clamp(score), "; ".join(notes) or "hook lands in the first 3s", hints[0] if hints else "keep beat 1 short, tense, title-confirming"
 
 
@@ -252,12 +303,17 @@ def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int
         score -= 45; notes.append(f"title is {len(t)} chars (>60)"); hints.append("shorten the title to <60 characters")
     elif len(t) > 55:
         score -= 10; notes.append(f"title is {len(t)} chars (>55)"); hints.append("shorten the title to <60 characters")
+    if 40 < len(t) <= 60:  # yt-package title.py: mobile feed truncates near 40 chars (independent of desktop)
+        score -= 10; notes.append(f"title is {len(t)} chars (>40 mobile feed truncates)"); hints.append("front-load the subject inside 40 characters for mobile")
     caps = [w for w in _words(t) if len(w) > 1 and w.isupper()]
     if len(caps) > 2:
         score -= 10 * (len(caps) - 2); notes.append(f"{len(caps)} ALL-CAPS title words"); hints.append("use at most 2 ALL-CAPS words in the title")
     bad = [w for w in _lower_words(t) if w in CLICKBAIT]
     if bad:
         score -= 15 * len(bad); notes.append(f"clickbait word(s) in title: {', '.join(bad)}"); hints.append("drop clickbait words (" + bad[0] + ") from the title")
+    vague = sorted({w for w in _lower_words(t) if w in TITLE_VAGUE and w not in CLICKBAIT})  # yt-package title.py
+    if vague:
+        score -= 10 * len(vague); notes.append(f"vague word(s) in title: {', '.join(vague)}"); hints.append("swap vague words (" + vague[0] + ") for a number, name or date")
     card = hook_card if hook_card is not None else " ".join(_words(beats[0])[:4]) if beats else ""
     card_words = _words(card)
     if not (2 <= len(card_words) <= 5):

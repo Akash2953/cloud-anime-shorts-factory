@@ -38,7 +38,8 @@ from story_scorer import format_scorecard, score_script
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
-PAUSE_S = 0.3
+PAUSE_S = 0.12
+TTS_SPEED = 1.2  # audit: speed 1.0 + 0.3s pauses measured ~125 WPM; 1.2 + 0.12s pauses targets 160-175 WPM
 W, H, FPS = 1080, 1920, 30
 VERMILION_HEX, VERMILION = "#DA291C", (218, 41, 28)   # flat unshaded spot, theory pivot spec
 INK_101012 = (16, 16, 18)                             # 1-bit G-pen ink after halftone snap
@@ -402,7 +403,13 @@ at least 2-3 times across the script so narration sounds spoken, not formal pros
 CONSISTENCY CHECK before answering: verify physical and plot consistency across beats —
 no impossible details (a headless passenger smiling), a character's state (voiceless,
 injured, locked out) persists until the story resolves it, every object/ability used was
-established earlier, and never claim a rule protected the protagonist if they broke it."""
+established earlier, and never claim a rule protected the protagonist if they broke it.
+CANON GROUNDING (hard): cite only chapters, scenes and facts that appear in the THEORY SOURCE block —
+never invent a chapter number, place or scene; if the source names no chapter, refer to the scene by
+character/place without a digit chapter (this killed the Chapter 053 hallucination).
+PROOF-FIRST PANELS: panels 2+ must depict the recognizable named evidence from the source (the
+character's scars or bandages, the seal, the weapon, the named place) — never abstract filler objects
+(vases, generic doors, empty boxes)."""
 
 
 # ------------------------------------------------- Antigravity OAuth (stage 1)
@@ -570,6 +577,50 @@ def _theory_spec_block() -> str:
     return _theory_cache
 
 
+def _research_seeds_block(path: Path = Path("data/research_seeds.json")) -> str:
+    """Winner-pattern guidance written by tools/research.py (yt-viral ranking + rea-video
+    dissection); '' when absent/empty so planning works without a research refresh."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — missing/corrupt seeds must never block planning
+        return ""
+    lines = [f"- {g}" for g in (data.get("guidance") or []) if str(g).strip()]
+    for w in (data.get("winners") or [])[:5]:
+        lines.append(f"- {w.get('multiple', '?')}x winner ({w.get('formula', 'Unclassified')}): "
+                     f"{str(w.get('title') or '')[:80]}")
+    return "\n".join(lines)[:1800]
+
+
+def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
+    """yt-seo upload text: description's first two lines are the search snippet (hook +
+    evidence beat, in query words), then the full spoken script; tags are disambiguation
+    only (proper names/spellings, <=15) — never a wall of unrelated tags."""
+    beats = [s.narration.strip() for s in plan.shots if s.narration.strip()]
+    first = beats[0] if beats else plan.title
+    second = beats[1] if len(beats) > 1 else plan.title
+    desc = "\n".join([first, second, "", plan.title, "", *beats, "", "#shorts"])
+    tags: list[str] = []
+
+    def _add(tag: str) -> None:
+        tag = re.sub(r"\s+", " ", tag).strip(" .,!?")
+        if tag and len(tags) < 15 and tag.lower() not in {t.lower() for t in tags}:
+            tags.append(tag)
+
+    vs = plan.visual_subject or {}
+    for cand in (vs.get("anime_title"), vs.get("character_name")):
+        if cand:
+            _add(str(cand))
+    for text in [plan.title, *beats]:
+        for sent in re.split(r"[.!?]+", text):
+            for tok in sent.split()[1:]:  # mid-sentence capitals = names/places people search
+                name = tok.strip(".,!?'\"")
+                if len(name) >= 3 and name[:1].isupper() and not name.isupper():
+                    _add(name)
+    for base in ("anime", "shorts"):
+        _add(base)
+    return desc[:5000], tags
+
+
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
     """TEXT provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins.
     (Reverted from OpenRouter-first live evidence: AG text is seconds-fast and scores
@@ -583,6 +634,11 @@ def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9)
     if theory and "THEORY SPEC" not in prompt:
         prompt += ("\n\nTHEORY SPEC (THEORY_SPEC.md — Canon-Contradiction scripts; "
                    "image_prompt = symbolic objects only):\n" + theory)
+    seeds = _research_seeds_block()
+    if seeds and "RESEARCH SEEDS" not in prompt:
+        prompt += ("\n\nRESEARCH SEEDS (data/research_seeds.json — measured patterns from "
+                   "outlier competitor Shorts via yt-viral + rea-video dissection; adapt the "
+                   "structure/timing, never copy footage or claims unverified by the source):\n" + seeds)
     errors = []
     for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
                      ("agnes", _plan_agnes)):
@@ -1117,6 +1173,8 @@ def _ensure_kokoro(voice: str) -> tuple[Path, Path]:
 BASE_PRONUNCIATION = {
     "Gege": "Geh-geh", "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah",
     "Gojo": "Goh-joh", "Megumi": "Meh-goo-mee", "Nobara": "Noh-bah-rah", "Kenjaku": "Ken-jah-koo",
+    "Mahito": "Mah-hee-toh", "Mechamaru": "Meh-kah-mah-roo", "Kokichi": "Koh-kee-chee",
+    "Muta": "Moo-tah", "Shibuya": "Shee-boo-yah", "Jujutsu": "Joo-juht-soo", "Itadori": "Ih-tah-doh-ree",
     "Luffy": "Loo-fee", "Zoro": "Zoh-roh", "Nami": "Nah-mee", "Sanji": "Sahn-jee",
     "Naruto": "Nah-roo-toh", "Sasuke": "Sah-soo-keh", "Sakura": "Sah-koo-rah",
     "Asta": "Ah-stah", "Yuno": "Yoo-noh", "Denji": "Den-jee", "Makima": "Mah-kee-mah",
@@ -1146,7 +1204,7 @@ def narrate(texts: list[str], voice: str, pronunciation_map: dict | None = None)
         last = ""
         for _ in range(3):
             try:
-                audio, sr = k.create(_phonetic(text, pronunciation_map), voice=voice, speed=1.0, lang=lang)
+                audio, sr = k.create(_phonetic(text, pronunciation_map), voice=voice, speed=TTS_SPEED, lang=lang)
                 audio = np.asarray(audio, dtype=np.float32)
                 if sr == SAMPLE_RATE and audio.size > SAMPLE_RATE * 0.15 and float(np.abs(audio).max()) > 1e-3:
                     break
@@ -1160,7 +1218,7 @@ def narrate(texts: list[str], voice: str, pronunciation_map: dict | None = None)
 
 
 def build_track(clips: list[np.ndarray]) -> tuple[np.ndarray, list[float]]:
-    """Voice + 0.3s pause between lines. Returns (track, per-shot durations incl. pause)."""
+    """Voice + PAUSE_S pause between lines. Returns (track, per-shot durations incl. pause)."""
     silence = np.zeros(int(PAUSE_S * SAMPLE_RATE), dtype=np.float32)
     durations = [len(c) / SAMPLE_RATE + PAUSE_S for c in clips]
     track = np.concatenate([c for pair in zip(clips, [silence] * len(clips)) for c in pair][:-1] or clips)
@@ -1485,11 +1543,11 @@ def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, sc
         y += int(fs * 1.12)
 
 
-def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
+def _panel_layouts_raw(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
     """KOMA ONE-style page choreography mapped onto the shot sequence (1080x1920-native,
     scaled). Returns [(kind, (x0,y0,x1,y1), frame_offset)]; offset 1 = next beat's image.
     Progress p=i/(n-1) selects the page: 0 opener · <0.31 progressive build (slam A, B1 +
-    dashed preview -> exploding B2 -> slanted C) · <0.58 strip stack + spotlight ·
+    real third panel (no ... placeholder) -> slanted C) · <0.58 strip stack + spotlight ·
     <0.89 contact sheets + eye-strip slam · climax 3x3 burst · finale book spread."""
     margin = max(6, int(Wd * 36 / 1080))
     top = int(Hd * 230 / 1920)
@@ -1521,14 +1579,14 @@ def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, i
     if p < 0.31:  # Page 2 progressive build: beat index within the segment picks the sub-step
         seg_len = max(1, int(round(0.31 * (n - 1))))
         step = min(2, (3 * max(0, i - 1)) // seg_len)
-        if step == 0:  # slam A (top) -> B1 (mid-left) + dashed ... preview box
+        if step == 0:  # slam A (top) -> B1 (mid-left) + real 3rd panel (audit: no empty preview box)
             hA = int(Hd * 0.24)
             bw = int(pw * 0.48)
             by = top + hA + gutter
             return [("hero", (margin, top, margin + pw, top + hA), 0),
                     ("slanted", (margin, by, margin + bw, by + int(Hd * 0.20)), 1),
-                    ("preview", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.20)), 0)]
-        if step == 1:  # preview explodes into B2: mid pair
+                    ("hero", (margin + bw + gutter, by, margin + pw, by + int(Hd * 0.20)), 2)]  # real 3rd panel, never an empty ... box
+        if step == 1:  # mid pair
             bw = int(pw * 0.48)
             by = top + gutter
             return [("slanted", (margin, by, margin + bw, by + int(Hd * 0.24)), 0),
@@ -1567,6 +1625,27 @@ def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, i
         tall = int(Hd * 0.40)
         return [(k, (r[0], r[1], r[2], r[1] + tall), o) for k, r, o in tiles[:2]]
     return tiles[:shown]
+
+
+def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
+    """Full-bleed pages (audit): vertically stretch each raw page so its bottom row lands at
+    y=0.72*Hd (~1382 at 1080x1920, inside the 1150-1380 caption zone) instead of leaving the
+    bottom ~40% blank cream. Finale book spread keeps its raw height (end card sits below it)."""
+    out = _panel_layouts_raw(i, n, Wd, Hd)
+    if not out or n <= 1 or any(kind == "page_left" for kind, _r, _o in out):
+        return out
+    floor_y = int(Hd * 0.72)
+    top_ref = min(r[1] for _k, r, _o in out)
+    bot_ref = max(r[3] for _k, r, _o in out)
+    if bot_ref <= top_ref:
+        return out
+    scale = (floor_y - top_ref) / (bot_ref - top_ref)
+    if scale <= 1.0:
+        return out
+    return [(kind, (x0, int(top_ref + (y0 - top_ref) * scale), x1,
+                    max(int(top_ref + (y0 - top_ref) * scale) + 1,
+                        int(top_ref + (y1 - top_ref) * scale))), off)
+            for kind, (x0, y0, x1, y1), off in out]
 
 
 def _particles(draw: ImageDraw.ImageDraw, kind: str, spot: tuple, rect: tuple, frame_i: int, seed: int) -> None:
@@ -1632,20 +1711,10 @@ def _af_brackets(draw: ImageDraw.ImageDraw, rect: tuple, spot: tuple) -> None:
         draw.line([(cx, cy), (cx, cy + sy * arm)], fill=col, width=4)
 
 
-def _dashed_rect(draw: ImageDraw.ImageDraw, rect: tuple) -> None:
-    x0, y0, x1, y1 = rect
-    step = 18
-    for x in range(x0, x1, step * 2):
-        draw.line([(x, y0), (min(x + step, x1), y0)], fill=INK, width=3)
-        draw.line([(x, y1), (min(x + step, x1), y1)], fill=INK, width=3)
-    for y in range(y0, y1, step * 2):
-        draw.line([(x0, y), (x0, min(y + step, y1))], fill=INK, width=3)
-        draw.line([(x1, y), (x1, min(y + step, y1))], fill=INK, width=3)
-
-
 def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: int) -> None:
-    """Heavy white-stroked lower-third caption; final (punch) word in vermilion."""
-    words = text.upper().strip(".,!?").split()[:6]
+    """Bold 2-4 word caption on a crisp ink box (audit safe zone y1150-1380 at 1080x1920);
+    final (punch) word in vermilion. Never white-stroked text over dark art."""
+    words = text.upper().strip(".,!?").split()[:4]
     if not words:
         return
     size = max(18, int(Hd * 0.030))
@@ -1653,68 +1722,17 @@ def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: i
     txt = " ".join(words)
     while size > 12 and draw.textlength(txt, font=font) > Wd * 0.86:
         size -= 3; font = _font(size)
-    x = (Wd - draw.textlength(txt, font=font)) / 2
-    for dx, dy in ((3, 0), (-3, 0), (0, 3), (0, -3), (2, 2), (-2, -2)):
-        draw.text((x + dx, y + dy), txt, font=font, fill=(255, 255, 255))
-    draw.text((x, y), txt, font=font, fill=INK)
-    punch = words[-1]
-    px = x + draw.textlength(" ".join(words[:-1]) + (" " if len(words) > 1 else ""), font=font)
-    draw.text((px, y), punch, font=font, fill=VERMILION)
-
-
-def _wrap_bubble_text(text: str, max_chars: int = 14, max_lines: int = 3) -> list[str]:
-    """Greedy whole-word wrap: <=max_chars/line, <=max_lines lines; overflow words are
-    dropped whole (never a mid-word/mid-phrase cut). Overlong words chunk at max_chars."""
-    lines: list[str] = []
-    cur = ""
-    for word in (text or "").split():
-        chunks = [word[k:k + max_chars] for k in range(0, len(word), max_chars)] or [word]
-        for piece in chunks:
-            cand = f"{cur} {piece}".strip()
-            if len(cand) <= max_chars:
-                cur = cand
-            else:
-                if cur:
-                    lines.append(cur)
-                cur = piece
-            if len(lines) >= max_lines:
-                return lines[:max_lines]
-    if cur and len(lines) < max_lines:
-        lines.append(cur)
-    return lines
-
-
-def _bubble_text(text: str) -> str:
-    """Clamp bubble copy to 2-5 whole words: final clause when the line has clauses
-    ('or is this a reach?'), last 5 words for long questions, else opening words.
-    Never a full sentence, never a partial word."""
-    raw = (text or "").strip()
-    clauses = [c.strip() for c in re.split(r"[,;]", raw) if c.strip()]
-    clause = clauses[-1] if len(clauses) > 1 else (clauses[0] if clauses else "")
-    words = clause.split()
-    if len(words) > 5:
-        words = words[-5:] if "?" in raw else words[:5]
-    return " ".join(words)
-
-
-def _speech_bubble(draw: ImageDraw.ImageDraw, text: str, rect: tuple) -> None:
-    x0, y0, x1, y1 = rect
-    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
-    rw, rh = max(30, (x1 - x0) // 3), max(18, (y1 - y0) // 5)
-    draw.polygon([(cx - rw // 4, cy + rh), (cx + rw // 2, cy + rh + rh), (cx + rw // 5, cy + rh)], fill=(255, 255, 255), outline=INK)
-    draw.ellipse([cx - rw, cy - rh, cx + rw, cy + rh], fill=(255, 255, 255), outline=INK, width=4)
-    lines = _wrap_bubble_text(_bubble_text(text)) or ["?"]
-    size = max(10, min(rh // max(1, len(lines)), rw * 2 // 14))
-    font = _font(size)
-    widest = max(draw.textlength(x, font=font) for x in lines)
-    while size > 9 and widest > rw * 1.7:
-        size -= 2; font = _font(size)
-        widest = max(draw.textlength(x, font=font) for x in lines)
-    lh = size + 4
-    y = cy - (lh * len(lines)) // 2
-    for line in lines:
-        draw.text((cx - draw.textlength(line, font=font) / 2, y), line, font=font, fill=INK)
-        y += lh
+    tw = draw.textlength(txt, font=font)
+    x = (Wd - tw) / 2
+    pad_x, pad_y = max(8, size // 2), max(5, size // 4)
+    font_h = font.size if hasattr(font, "size") else size
+    draw.rectangle([x - pad_x, y - pad_y, x + tw + pad_x, y + font_h + pad_y], fill=INK)
+    punch_i = next((j for j in range(len(words) - 1, -1, -1)
+                    if words[j] not in {"THE", "A", "AN", "OF", "TO", "IN", "ON"}), len(words) - 1)
+    px = x
+    for j, word in enumerate(words):
+        draw.text((px, y), word, font=font, fill=VERMILION if j == punch_i else (255, 255, 255))
+        px += draw.textlength(word + " ", font=font)
 
 
 def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -> None:
@@ -1756,7 +1774,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     margin = max(6, int(Wd * 36 / 1080))      # 32-40px outer paper margins at 1080p
     card_h = int(Hd * 70 / 1920)  # flash card sits ABOVE the panel, inside y230-300 safe zone
     hook_rect = (margin, safe_top, Wd - right_clear, safe_top + card_h)
-    divider_y = int(Hd * 0.655)  # in the gutter below every layout's panel bottom
+    divider_y = int(Hd * 0.735)  # gutter below the full-bleed panel floor (0.72*Hd)
     bw = max(2, int(Wd * 4 / 1080))           # 4px ink border at 1080p
     hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
     # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
@@ -1810,12 +1828,6 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     if reveal <= 0:
                         continue
                     draw = ImageDraw.Draw(frame)
-                    if kind == "preview":  # dashed ... box: empty panel, filled on the next beat
-                        _dashed_rect(draw, rect)
-                        dots = _font(max(20, (y1 - y0) // 3))
-                        tw = draw.textlength("...", font=dots)
-                        draw.text(((x0 + x1 - tw) / 2, (y0 + y1) // 2 - 14), "...", font=dots, fill=INK)
-                        continue
                     vw = max(1, int(rw * reveal))
                     cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))
                     frame.paste(ink.crop((cx_off + rw - vw, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh)),
@@ -1860,7 +1872,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 if i == len(plan.shots) - 1 and f / fps < 0.3:  # book card-flip cheat (vermilion sweep)
                     fx = int(Wd * (0.15 + 0.7 * (f / fps) / 0.3))
                     draw.line([(fx, int(Hd * 0.12)), (fx, int(Hd * 0.50))], fill=VERMILION, width=max(4, bw * 2))
-                if prepared[0][0] == "page_left":  # book spread: spine shading, page numbers, bubble
+                if prepared[0][0] == "page_left":  # book spread: spine shading, page numbers
                     pr = prepared[1][1] if len(prepared) > 1 else main_rect
                     spine_x = (main_rect[2] + pr[0]) // 2
                     for k in range(5):
@@ -1870,7 +1882,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     pfont = _font(max(14, int(Hd * 0.018)))
                     draw.text((main_rect[0] + 8, main_rect[3] - int(Hd * 0.028)), "12", font=pfont, fill=INK)
                     draw.text((pr[2] - 30, pr[3] - int(Hd * 0.028)), "13", font=pfont, fill=INK)
-                    _speech_bubble(draw, shot.narration.strip() or "?", pr)
+                    pass  # no speech bubble (audit: finale bubble duplicated the caption)
                 if prepared[0][0] == "page_left" and f / fps >= max(0.0, dur - 0.8):  # end card AFTER the VO line
                     ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), pr[2] if len(prepared) > 1 else main_rect[2]
                     ey1 = ey0 + int(Hd * 0.055)
@@ -1886,7 +1898,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 if i == 0:  # impact title ON the hero panel; lower caption resumes from beat 2
                     _impact_caption(draw, plan.title, main_rect[3] - int(Hd * 0.055), Wd, Hd)
                 else:
-                    _impact_caption(draw, shot.narration, int(Hd * 0.775), Wd, Hd)
+                    _impact_caption(draw, shot.narration, int(Hd * 0.62), Wd, Hd)  # audit safe zone y1150-1380 @1920
                 _corner_tag(draw, _corner_tag_text(i, len(plan.shots)), main_rect)
                 if i == 0 and elapsed + f / fps < 1.8 and hook_text:  # frame-1 flash, 0.0-1.8s
                     _hook_card(draw, hook_text, hook_rect, spot)
@@ -1921,7 +1933,8 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
 
 
 # ---------------------------------------------------------------- upload (YouTube, resumable; no resume-on-308)
-def upload_video(cfg: Config, mp4: Path, title: str, description: str) -> str:
+def upload_video(cfg: Config, mp4: Path, title: str, description: str,
+                 tags: list[str] | tuple = ("anime", "shorts")) -> str:
     r = requests.post("https://oauth2.googleapis.com/token", timeout=30, data={
         "client_id": cfg.yt_client_id, "client_secret": cfg.yt_client_secret,
         "refresh_token": cfg.yt_refresh_token, "grant_type": "refresh_token"})
@@ -1929,7 +1942,7 @@ def upload_video(cfg: Config, mp4: Path, title: str, description: str) -> str:
     if not token:
         raise RuntimeError(f"YouTube token exchange failed: {r.text[:300]}")
     meta = {"snippet": {"title": title[:100], "description": description[:5000], "categoryId": "24",
-                        "tags": ["anime", "shorts"]},
+                        "tags": list(tags)[:15]},
             "status": {"privacyStatus": cfg.privacy, "selfDeclaredMadeForKids": False}}
     data = mp4.read_bytes()
     r = requests.post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
@@ -2047,8 +2060,8 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
             log.warning("used-theories log update failed: %s", e)
     if render_only:
         return out
-    desc = "\n\n".join(s.narration for s in plan.shots)
-    vid = upload_video(cfg, out, plan.title, desc)
+    desc, tags = build_upload_text(plan)  # yt-seo: snippet-first description + disambiguation tags
+    vid = upload_video(cfg, out, plan.title, desc, tags)
     try:
         record(state, state_path, plan.title, vid, today=today)
     except Exception as e:  # noqa: BLE001 — uploaded but unrecorded: scream the id, then fail loud

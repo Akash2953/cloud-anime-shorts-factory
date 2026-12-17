@@ -3,6 +3,9 @@ models/
 build/
 dry_run/
 state.json
+data/research/
+*.cookies.txt
+cookies.txt
 output_short.mp4
 output_short.wav
 __pycache__/

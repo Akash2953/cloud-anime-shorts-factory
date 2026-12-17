@@ -63,10 +63,12 @@ CURATED_THEORIES = [
              "Chapter 021 clue: Toji has no cursed energy yet moves through barriers built to sense cursed "
              "energy. Fans read this as the core rule stated backwards: barriers detect energy, so a body "
              "with none is invisible to the system, not protected by it."),
-    _curated("mahito-soul", "Mahito Was NEVER Healing Souls In Chapter 053",
-             "Chapter 053 clue: Mahito reshapes souls by touch and calls it healing, yet victims get worse "
-             "in exactly the shape he touched. Deduction: he never repairs; he edits, and the body's own "
-             "blueprint fighting the edit is the pain everyone misreads."),
+    _curated("mahito-mechamaru-ch79", "Mahito Was NEVER Healing Souls",
+             "Chapter 79-80 clue: Kokichi Muta (Mechamaru) made a Binding Vow with Mahito for a healthy "
+             "body, and Mahito used Idle Transfiguration — which rewrites the soul's shape — not Reverse "
+             "Cursed Technique, which regenerates tissue. Deduction: the flesh obeyed the rewritten soul "
+             "at zero cost to Mahito, and the healed spy was then a live test subject. Kenjaku's trap: "
+             "the only spy who could warn Gojo before Shibuya was removed."),
 ]
 
 

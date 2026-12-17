@@ -48,21 +48,29 @@
 
 ## Choreography & Audio (KOMA ONE)
 - 1080×1920 @ 30fps: hexagonal shutter iris opener with red AF-lock brackets and a right-leaning hero
-  panel; progressive-build page (slam A → B1 + dashed `...` preview → exploding B2 → slanted C);
+  panel; progressive-build page (slam A → B1 + real third panel → mid pair → slanted C);
   strip-stack + circular spotlight page; 2×2 contact sheet + `speedline_eye_strip` slam; 3×3
   contact-sheet burst on the punchlines; finale card-flip into an open two-page book spread
-  (spine shading, page numbers, source credit, `つづく / TO BE CONTINUED`).
-- One caption system only: heavy white-stroked impact captions in the lower safe zone with the
-  punch word in `#DA291C`. No boxed narration card. Short diegetic corner tags inside the top
+  (spine shading, page numbers, source credit, `つづく / TO BE CONTINUED`). Every page (except the
+  finale spread) is stretched to a common floor at y≈1382 (0.72·1920) — full-bleed within the safe
+  canvas, no blank bottom; there is no empty `...` placeholder panel.
+- One caption system only: bold 2–4 word captions on a crisp ink box at y 1150–1380 (1080×1920)
+  with the punch word in `#DA291C`. No white stroke over dark art, no boxed narration card, and no
+  speech bubbles (the finale bubble duplicated the caption). Short diegetic corner tags inside the top
   corner of panels only (`CLUE // 01`, `r/JUJUTSUSHI`, …). Katakana SFX stamps (`ドンッ`, `ゴゴゴ`,
   `ドクン`, `バシッ`, `ギロッ`, `ピピッ`) on cut timestamps.
 - No two tiles share image+crop: layout offsets cycle through generated images and crop variants
   (upper-third face bias for character panels, zoomed/off-center details for the rest).
-- Speech bubbles are clamped to 2–5 words max (e.g. "CHAPTER 1 PLAN?", "OR A REACH?"), wrapped
-  to ≤3 lines of ≤14 chars, whole words only — never a full sentence. `つづく TO BE CONTINUED`
-  appears only in the final ~0.8s, after the last voiceover line.
+- `つづく TO BE CONTINUED` appears only in the final ~0.8s, after the last voiceover line.
+- Canon grounding (hard): scripts may cite only chapters/scenes present in the THEORY SOURCE block —
+  never invent a chapter number, place or scene (the hallucinated "Chapter 53 healing tunnel" is the
+  cautionary tale; corrected canon: Mahito/Mechamaru Binding Vow, Chapters 79–80). Panels 2+ show the
+  recognizable named evidence, never abstract filler objects.
 - TTS pronunciation (audio only, captions unchanged): the script LLM returns a per-script
   `tts_pronunciation_map` for its proper nouns, merged over the base dictionary
-  (Gege→Geh-geh, Yuji→Yoo-jee, Ryomen→Ree-oh-men, Sukuna→Soo-koo-nah, Luffy→Loo-fee, …).
+  (Gege→Geh-geh, Mahito→Mah-hee-toh, Mechamaru→Meh-kah-mah-roo, Kokichi→Koh-kee-chee, Muta→Moo-tah,
+  Shibuya→Shee-boo-yah, Kenjaku→Ken-jah-koo, Gojo→Goh-joh, Sukuna→Soo-koo-nah, Luffy→Loo-fee, …).
+  Delivery: Kokoro speed 1.2 with 0.12s inter-beat pauses (target 160–175 WPM; speed 1.0 + 0.3s
+  pauses measured ~125 WPM).
 - Audio: rhythmic 124 BPM dark synth/taiko bed at −19.5 dB under voice RMS with envelope sidechain
   ducking, synthesized panel-snap/shutter-click/taiko-thud SFX on every reveal, soft limiter.

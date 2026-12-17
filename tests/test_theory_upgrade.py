@@ -142,9 +142,7 @@ class TestLayouts(unittest.TestCase):
                 kinds.add(kind)
                 self.assertTrue(rect[0] < rect[2] and rect[1] < rect[3], (i, kind, rect))
         self.assertIn("hero", kinds)          # page1 opener
-        self.assertIn("preview", kinds)       # dashed ... box, page2
-        kinds10 = {k for i in range(10) for k, _r, _o in factory._panel_layouts(i, 10, 1080, 1920)}
-        self.assertIn("preview", kinds10)     # preview beat exists at 10 shots too
+        self.assertNotIn("preview", kinds)    # audit: no empty ... placeholder box
         self.assertIn("eyestrip", kinds)      # speedline eye strip
         self.assertIn("burst", kinds)         # 3x3 punchline burst
         self.assertIn("page_left", kinds)     # book spread finale
@@ -221,11 +219,16 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(factory._corner_tag_text(0, 12), "r/JUJUTSUSHI")
         self.assertIn("CLUE //", factory._corner_tag_text(2, 12))
 
-    def test_bubble_wrap_never_overflows_or_splits_words(self):
-        lines = factory._wrap_bubble_text("Did Gege plan this entire massacre from Chapter 1?")
-        self.assertLessEqual(len(lines), 3)
-        self.assertTrue(all(len(x) <= 14 for x in lines), lines)
-        self.assertEqual(lines, ["Did Gege plan", "this entire", "massacre from"])  # whole words only
+    def test_pages_fill_to_caption_floor_no_blank_bottom(self):
+        for i in range(11):  # every page but the finale book spread reaches y=0.72*1920
+            lay = factory._panel_layouts(i, 12, 1080, 1920)
+            self.assertGreaterEqual(max(r[3] for _k, r, _o in lay), int(1920 * 0.70), i)
+            cov = sum((r[2] - r[0]) * (r[3] - r[1]) for _k, r, _o in lay) / (1080 * 1920)
+            self.assertGreaterEqual(cov, 0.38, i)  # was 0.22-0.43 with a ~40% blank bottom
+
+    def test_no_speech_bubble_or_preview_in_renderer(self):
+        self.assertFalse(hasattr(factory, "_speech_bubble"))  # audit: bubble duplicated the caption
+        self.assertFalse(hasattr(factory, "_dashed_rect"))
 
     def test_phonetic_map_tts_only(self):
         out = factory._phonetic("Gege hid Sukuna from Yuji and Ryomen saw it.")
@@ -772,16 +775,19 @@ class TestGenericAnimeLock(unittest.TestCase):
         red_top = float(((out[:5, :, 0] > 200) & (out[:5, :, 1] < 100)).mean())
         self.assertGreater(red_top, 0.5)  # head/hair zone survives the landscape hero crop
 
-    def test_bubble_clamped_to_2_to_5_words(self):
-        t = factory._bubble_text("Did Gege plan Sukuna from Chapter 1, or is this a reach?")
-        self.assertEqual(t, "or is this a reach?")
-        t_no_q = factory._bubble_text("Did Gege plan Sukuna from Chapter 1, or is this a reach")
-        self.assertEqual(t_no_q, "or is this a reach")  # punctuation-stripped input still picks final clause
-        self.assertTrue(2 <= len(t.split()) <= 5)
-        t2 = factory._bubble_text("Sukuna was never one person in Chapter 1 at all today")
-        self.assertLessEqual(len(t2.split()), 5)
-        lines = factory._wrap_bubble_text(t)
-        self.assertTrue(all(len(x) <= 14 for x in lines))
+    def test_audit_pronunciation_pacing_and_canon(self):
+        out = factory._phonetic("Mahito healed Mechamaru, Kokichi Muta, before Shibuya; Gege wrote it.")
+        for want in ("Mah-hee-toh", "Meh-kah-mah-roo", "Koh-kee-chee", "Moo-tah", "Shee-boo-yah", "Geh-geh"):
+            self.assertIn(want, out)
+        self.assertNotIn("Mahito", out)
+        self.assertLessEqual(factory.PAUSE_S, 0.15)  # trimmed inter-beat silence (160-175 WPM target)
+        self.assertGreaterEqual(factory.TTS_SPEED, 1.15)
+        from reddit_theories import CURATED_THEORIES
+        mahito = [t for t in CURATED_THEORIES if "mahito" in t["id"]]
+        self.assertTrue(mahito and all("053" not in t["title"] + t["selftext"] for t in CURATED_THEORIES))
+        self.assertIn("79", mahito[0]["selftext"])
+        self.assertIn("Binding Vow", mahito[0]["selftext"])  # corrected Ch.79-80 canon, not Ch.53
+        self.assertIn("CANON GROUNDING", factory.PROMPT)
 
     def test_dynamic_pronunciation_map_tts_only(self):
         p = self._generic_plan()
