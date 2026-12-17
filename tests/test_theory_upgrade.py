@@ -781,7 +781,8 @@ class TestGenericAnimeLock(unittest.TestCase):
             self.assertIn(want, out)
         self.assertNotIn("Mahito", out)
         self.assertLessEqual(factory.PAUSE_S, 0.15)  # trimmed inter-beat silence (160-175 WPM target)
-        self.assertGreaterEqual(factory.TTS_SPEED, 1.15)
+        self.assertTrue(1.05 <= factory.TTS_SPEED <= 1.15)  # 1.2x sounded rushed/robotic (listener test)
+        self.assertLessEqual(factory.EDGE_RATE_PCT, 15)  # +35% Edge also too fast (listener test)
         from reddit_theories import CURATED_THEORIES
         mahito = [t for t in CURATED_THEORIES if "mahito" in t["id"]]
         self.assertTrue(mahito and all("053" not in t["title"] + t["selftext"] for t in CURATED_THEORIES))

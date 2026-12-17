@@ -156,6 +156,16 @@ class TestEdgeTts(unittest.TestCase):
         self.assertIn("Mah-hee-toh", captured["text"])
         self.assertGreaterEqual(len(clips[0]), factory.SAMPLE_RATE // 2)
 
+    def test_trim_silence_strips_padding(self):
+        import numpy as np
+        speech = (0.3 * np.sin(np.arange(factory.SAMPLE_RATE) / factory.SAMPLE_RATE * 220)).astype(np.float32)
+        padded = np.concatenate([np.zeros(factory.SAMPLE_RATE // 2, dtype=np.float32), speech,
+                                 np.zeros(factory.SAMPLE_RATE // 2, dtype=np.float32)])
+        trimmed = factory._trim_silence(padded)
+        self.assertLess(len(trimmed), len(speech) + factory.SAMPLE_RATE * 0.1)  # ~0.5s padding gone each side
+        self.assertGreater(len(trimmed), len(speech) * 0.9)
+        self.assertEqual(factory._trim_silence(np.zeros(100, dtype=np.float32)).size, 100)  # all-silent untouched
+
     def test_narrate_edge_falls_back_to_kokoro(self):
         import os
         import unittest.mock as mock

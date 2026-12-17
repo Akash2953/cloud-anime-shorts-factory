@@ -39,7 +39,7 @@ log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
 PAUSE_S = 0.12
-TTS_SPEED = 1.2  # audit: speed 1.0 + 0.3s pauses measured ~125 WPM; 1.2 + 0.12s pauses targets 160-175 WPM
+TTS_SPEED = 1.1  # Kokoro: 1.2x sounded rushed/robotic to listeners; 1.1x ≈ 140-150 WPM with 0.12s pauses
 W, H, FPS = 1080, 1920, 30
 VERMILION_HEX, VERMILION = "#DA291C", (218, 41, 28)   # flat unshaded spot, theory pivot spec
 INK_101012 = (16, 16, 18)                             # 1-bit G-pen ink after halftone snap
@@ -1193,7 +1193,7 @@ def _phonetic(text: str, pronunciation_map: dict | None = None) -> str:
     return text
 
 
-EDGE_RATE_PCT = 35  # measured live: Edge default ~112 WPM, +20% = ~135 WPM; +35% ≈ 150-160 WPM, still natural
+EDGE_RATE_PCT = 10  # measured live: default ~112 WPM, +20% = ~135, +35% = ~157 (listener: too fast); +10% ≈ 124 WPM
 
 EDGE_VOICE_MAP = {  # Kokoro voice -> Microsoft Edge neural voice (same character: locale + gender)
     "bm_george": "en-GB-RyanNeural", "am_michael": "en-US-ChristopherNeural",
@@ -1208,6 +1208,20 @@ def _edge_voice(voice: str) -> str:
     if re.match(r"[a-z]{2}-[A-Z]{2}-", voice or ""):
         return voice
     return EDGE_VOICE_MAP.get(voice, "en-US-ChristopherNeural")
+
+
+def _trim_silence(clip: np.ndarray, margin_ms: int = 40) -> np.ndarray:
+    """Strip encode padding silence at clip edges (Edge mp3s carry ~0.3-0.5s; stacked with
+    PAUSE_S it reads as a hole between sentences). Keeps a small natural margin."""
+    a = np.asarray(clip, dtype=np.float32).reshape(-1)
+    if a.size == 0:
+        return a
+    thresh = max(0.01, 0.05 * float(np.abs(a).max()))
+    idx = np.flatnonzero(np.abs(a) > thresh)
+    if idx.size == 0:
+        return a
+    m = int(SAMPLE_RATE * margin_ms / 1000)
+    return a[max(0, idx[0] - m):min(a.size, idx[-1] + 1 + m)]
 
 
 def _narrate_edge(texts: list[str], voice: str, pronunciation_map: dict | None = None) -> list[np.ndarray]:
@@ -1235,7 +1249,7 @@ def _narrate_edge(texts: list[str], voice: str, pronunciation_map: dict | None =
                                     "-ar", str(SAMPLE_RATE), "-ac", "1", str(wav)],
                                    check=True, capture_output=True, timeout=60)
                     audio, sr = sf.read(str(wav), dtype="float32")
-                    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+                    audio = _trim_silence(audio)
                     if sr == SAMPLE_RATE and audio.size > SAMPLE_RATE * 0.15 and float(np.abs(audio).max()) > 1e-3:
                         break
                     last = "empty/silent audio"
@@ -1271,7 +1285,7 @@ def _narrate_kokoro(texts: list[str], voice: str, pronunciation_map: dict | None
         for _ in range(3):
             try:
                 audio, sr = k.create(_phonetic(text, pronunciation_map), voice=voice, speed=TTS_SPEED, lang=lang)
-                audio = np.asarray(audio, dtype=np.float32)
+                audio = _trim_silence(audio)
                 if sr == SAMPLE_RATE and audio.size > SAMPLE_RATE * 0.15 and float(np.abs(audio).max()) > 1e-3:
                     break
                 last = "empty/silent audio"
