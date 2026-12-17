@@ -191,6 +191,39 @@ class TestAgModelListing(unittest.TestCase):
         catalog = {"models": {"gemini-3-pro-image": {}, "gemini-2.5-flash": {}, "imagen-4.0": {}}}
         self.assertEqual(mod.extract_image_models(catalog), ["gemini-3-pro-image", "imagen-4.0"])
 
+    def test_ag_fallback_model_on_nonquota_error_only(self):
+        import io as _io
+        import unittest.mock as mock
+        from PIL import Image as _Image
+        buf = _io.BytesIO(); _Image.new("RGB", (8, 8)).save(buf, "PNG")
+        png = buf.getvalue()
+        seen = []
+
+        def fake_ag(cfg, prompt, ref):
+            seen.append(cfg.ag_image_model)
+            if cfg.ag_image_model == "gemini-nano-banana-3":
+                raise RuntimeError("404 model not found")
+            return png
+
+        cfg = factory.Config(ag_image_model="gemini-nano-banana-3",
+                             ag_image_fallback_model="gemini-3.1-flash-image")
+        with mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                mock.patch.object(factory, "_sleep", lambda s: None):
+            self.assertEqual(factory._ag_image_chain(cfg, "p", None), png)
+        self.assertEqual(seen, ["gemini-nano-banana-3", "gemini-3.1-flash-image"])
+
+        seen.clear()
+
+        def fake_quota(cfg, prompt, ref):
+            seen.append(cfg.ag_image_model)
+            raise RuntimeError("quota exhausted your capacity reset after 42m35s")
+
+        with mock.patch.object(factory, "_ag_image", side_effect=fake_quota), \
+                mock.patch.object(factory, "_sleep", lambda s: None):
+            with self.assertRaises(RuntimeError):
+                factory._ag_image_chain(cfg, "p", None)
+        self.assertEqual(seen, ["gemini-nano-banana-3"] * 3)  # retries only, no fallback burn
+
 
 if __name__ == "__main__":
     unittest.main()

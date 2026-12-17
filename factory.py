@@ -25,7 +25,7 @@ import tempfile
 import time
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
@@ -86,6 +86,7 @@ class Config:
     ag_project_id: str = ""
     ag_text_model: str = "gemini-3-flash"
     ag_image_model: str = "gemini-3.1-flash-image"
+    ag_image_fallback_model: str = "gemini-3.1-flash-image"  # AG-internal fallback if primary model is rejected
     openrouter_key: str = ""
     openrouter_models: tuple = DEFAULT_OPENROUTER_MODELS
     agnes_key: str = ""
@@ -136,6 +137,7 @@ def load_config() -> Config:
         ag_project_id=g("ANTIGRAVITY_PROJECT_ID"),
         ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-3-flash") or "gemini-3-flash",
         ag_image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
+        ag_image_fallback_model=g("ANTIGRAVITY_IMAGE_FALLBACK_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         agnes_key=g("AGNES_API_KEY"),
         agnes_text_model=g("AGNES_TEXT_MODEL", "agnes-2.5-flash") or "agnes-2.5-flash",
         agnes_image_model=g("AGNES_IMAGE_MODEL", "agnes-image-2.5-flash") or "agnes-image-2.5-flash",
@@ -944,6 +946,21 @@ def _ag_image_retry(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
                 raise
 
 
+def _ag_image_chain(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
+    """Primary AG image model, then the configured AG fallback model — but only on non-quota
+    errors (model rejected/unavailable): quota failures share the AG bucket, retrying the
+    fallback would just burn the same exhausted quota."""
+    try:
+        return _ag_image_retry(cfg, prompt, reference)
+    except Exception as e:  # noqa: BLE001
+        fb = (cfg.ag_image_fallback_model or "").strip()
+        low = str(e).lower()
+        if not fb or fb == cfg.ag_image_model or "quota" in low or "exhausted your capacity" in low:
+            raise
+        log.warning("antigravity %s failed (%s); falling back to %s", cfg.ag_image_model, e, fb)
+        return _ag_image_retry(replace(cfg, ag_image_model=fb), prompt, reference)
+
+
 def _reset_minutes(msg: str) -> int | None:
     """Parse 'reset after 69h15m40s' / '42m35s' from a quota error; None if unparseable."""
     m = re.search(r"reset after\s+(?:(\d+)h)?\s*(?:(\d+)m)?", msg or "")
@@ -964,7 +981,7 @@ def _shot_image_named(cfg: Config, prompt: str, reference: bytes | None,
     global _ag_quota_dead, _gemini_quota_dead
     # AG-first for every panel (maximize AG output): its bucket refills, short-window 429s
     # retry with backoff (see _ag_image_retry), long-window exhaustion latches off.
-    ag = ("antigravity", lambda: _ag_image_retry(cfg, prompt, reference)) if not _ag_quota_dead else None
+    ag = ("antigravity", lambda: _ag_image_chain(cfg, prompt, reference)) if not _ag_quota_dead else None
     gem = ("gemini", lambda: _gemini_image(cfg, prompt, reference)) \
         if (cfg.gemini_key and not _gemini_quota_dead) else None
     cf = ("cloudflare", lambda: _cf_image(cfg, prompt, reference, hero=hero)) \

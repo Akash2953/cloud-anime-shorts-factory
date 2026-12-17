@@ -9,9 +9,13 @@ Sources (best-effort each, failures logged not fatal):
   3. Gemini API GET /v1beta/models with GEMINI_API_KEY — image-generation models on the key.
 Prints the image-model subset of each plus counts. Never prints tokens.
 """
+import argparse
+import io
 import json
+import os
 import sys
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -59,8 +63,30 @@ def _all_model_ids(payload) -> list[str]:
     return [i for i in ids if i]
 
 
+def generation_test(cfg, model: str) -> bool:
+    """One real AG image generation through the production request path; validates bytes/dims."""
+    from PIL import Image
+    prompt = ("original seinen manga illustration, one simple object: a banana on warm cream "
+              "paper, black ink halftone, no text")
+    try:
+        data = factory._ag_image(replace(cfg, ag_image_model=model), prompt, None)
+    except Exception as e:  # noqa: BLE001
+        print(f"GENERATE TEST {model}: FAILED: {e}")
+        return False
+    if not factory._valid_image(data):
+        print(f"GENERATE TEST {model}: FAILED: invalid image bytes ({len(data)}B)")
+        return False
+    with Image.open(io.BytesIO(data)) as im:
+        print(f"GENERATE TEST {model}: OK {len(data)} bytes, size={im.size}, mode={im.mode}")
+    return True
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--test-generate", default="", help="also try one real generation with this model id")
+    a = ap.parse_args()
     cfg = factory.load_config()
+    test_model = a.test_generate or os.environ.get("TEST_MODEL", "")
     ok = False
     if cfg.ag_refresh_token and cfg.ag_client_id and cfg.ag_project_id:
         headers = {"Authorization": f"Bearer {factory._ag_token(cfg)}",
@@ -110,6 +136,8 @@ def main() -> int:
             print(f"Gemini models failed: {e}", file=sys.stderr)
     else:
         print("GEMINI_API_KEY not set — skipped Gemini API listing", file=sys.stderr)
+    if test_model:
+        ok = generation_test(cfg, test_model) and ok
     return 0 if ok else 1
 
 

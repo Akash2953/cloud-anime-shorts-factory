@@ -37,6 +37,7 @@ jobs:
           ANTIGRAVITY_PROJECT_ID: ${{ vars.ANTIGRAVITY_PROJECT_ID || secrets.ANTIGRAVITY_PROJECT_ID }}
           ANTIGRAVITY_TEXT_MODEL: ${{ vars.ANTIGRAVITY_TEXT_MODEL || 'gemini-3-flash' }}
           ANTIGRAVITY_IMAGE_MODEL: ${{ vars.ANTIGRAVITY_IMAGE_MODEL || 'gemini-3.1-flash-image' }}
+          ANTIGRAVITY_IMAGE_FALLBACK_MODEL: ${{ vars.ANTIGRAVITY_IMAGE_FALLBACK_MODEL || 'gemini-3.1-flash-image' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_IMAGE_MODEL: ${{ vars.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-image' }}

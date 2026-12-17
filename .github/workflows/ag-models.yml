@@ -1,6 +1,11 @@
 name: List AG Models (manual diagnostic)
 on:
   workflow_dispatch:
+    inputs:
+      test_model:
+        description: "Optional: also try one real generation with this model id"
+        required: false
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -19,4 +24,5 @@ jobs:
           ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
           ANTIGRAVITY_PROJECT_ID: ${{ vars.ANTIGRAVITY_PROJECT_ID || secrets.ANTIGRAVITY_PROJECT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TEST_MODEL: ${{ inputs.test_model }}
         run: python3 tools/list_ag_models.py
