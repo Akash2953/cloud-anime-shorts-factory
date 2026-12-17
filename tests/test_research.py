@@ -179,5 +179,18 @@ class TestEdgeTts(unittest.TestCase):
         self.assertEqual(kok.call_args[0][1], "bm_george")  # Edge name mapped back for Kokoro
 
 
+class TestAgModelListing(unittest.TestCase):
+    def test_extract_image_models_from_quota_and_catalog(self):
+        spec = importlib.util.spec_from_file_location(
+            "list_ag", Path(__file__).resolve().parent.parent / "tools" / "list_ag_models.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        quota = {"buckets": [{"modelId": "gemini-3-flash"}, {"modelId": "gemini-nano-banana-3"},
+                             {"modelId": "gemini-3.1-flash-image"}]}
+        self.assertEqual(mod.extract_image_models(quota), ["gemini-nano-banana-3", "gemini-3.1-flash-image"])
+        catalog = {"models": {"gemini-3-pro-image": {}, "gemini-2.5-flash": {}, "imagen-4.0": {}}}
+        self.assertEqual(mod.extract_image_models(catalog), ["gemini-3-pro-image", "imagen-4.0"])
+
+
 if __name__ == "__main__":
     unittest.main()
