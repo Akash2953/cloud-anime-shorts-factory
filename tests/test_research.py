@@ -200,7 +200,7 @@ class TestAgModelListing(unittest.TestCase):
         catalog = {"models": {"gemini-3-pro-image": {}, "gemini-2.5-flash": {}, "imagen-4.0": {}}}
         self.assertEqual(mod.extract_image_models(catalog), ["gemini-3-pro-image", "imagen-4.0"])
 
-    def test_ag_fallback_model_on_nonquota_error_only(self):
+    def test_ag_fallback_model_on_error_and_quota(self):
         import io as _io
         import unittest.mock as mock
         from PIL import Image as _Image
@@ -220,18 +220,31 @@ class TestAgModelListing(unittest.TestCase):
                 mock.patch.object(factory, "_sleep", lambda s: None):
             self.assertEqual(factory._ag_image_chain(cfg, "p", None), png)
         self.assertEqual(seen, ["gemini-nano-banana-3", "gemini-3.1-flash-image"])
-
         seen.clear()
 
-        def fake_quota(cfg, prompt, ref):
+        # Quota is per-model (429 "on this model"): fallback rescues a long-window exhausted primary.
+        def fake_quota_primary(cfg, prompt, ref):
+            seen.append(cfg.ag_image_model)
+            if cfg.ag_image_model == "gemini-nano-banana-3":
+                raise RuntimeError("429 RESOURCE_EXHAUSTED exhausted your capacity on this model. "
+                                   "Your quota will reset after 1h13m32s.")
+            return png
+
+        with mock.patch.object(factory, "_ag_image", side_effect=fake_quota_primary), \
+                mock.patch.object(factory, "_sleep", lambda s: None):
+            self.assertEqual(factory._ag_image_chain(cfg, "p", None), png)
+        self.assertEqual(seen, ["gemini-nano-banana-3", "gemini-3.1-flash-image"])
+        seen.clear()
+
+        def fake_quota_both(cfg, prompt, ref):
             seen.append(cfg.ag_image_model)
             raise RuntimeError("quota exhausted your capacity reset after 42m35s")
 
-        with mock.patch.object(factory, "_ag_image", side_effect=fake_quota), \
+        with mock.patch.object(factory, "_ag_image", side_effect=fake_quota_both), \
                 mock.patch.object(factory, "_sleep", lambda s: None):
             with self.assertRaises(RuntimeError):
                 factory._ag_image_chain(cfg, "p", None)
-        self.assertEqual(seen, ["gemini-nano-banana-3"] * 3)  # retries only, no fallback burn
+        self.assertEqual(seen, ["gemini-nano-banana-3"] * 3 + ["gemini-3.1-flash-image"] * 3)
 
 
 if __name__ == "__main__":

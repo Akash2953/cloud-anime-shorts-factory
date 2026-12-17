@@ -86,7 +86,7 @@ class Config:
     ag_project_id: str = ""
     ag_text_model: str = "gemini-3-flash"
     ag_image_model: str = "gemini-3.1-flash-image"
-    ag_image_fallback_model: str = "gemini-3.1-flash-image"  # AG-internal fallback if primary model is rejected
+    ag_image_fallback_model: str = "gemini-3.1-flash-image"  # AG-internal fallback; quota is per-model so it rescues a 429 primary
     openrouter_key: str = ""
     openrouter_models: tuple = DEFAULT_OPENROUTER_MODELS
     agnes_key: str = ""
@@ -975,15 +975,14 @@ def _ag_image_retry(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
 
 
 def _ag_image_chain(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    """Primary AG image model, then the configured AG fallback model — but only on non-quota
-    errors (model rejected/unavailable): quota failures share the AG bucket, retrying the
-    fallback would just burn the same exhausted quota."""
+    """Primary AG image model, then the configured AG fallback model. Quota is per-model
+    (429 says "on this model" — gemini-3.1-flash-image still generates while
+    gemini-nano-banana-3 is exhausted), so the fallback is tried on quota errors too."""
     try:
         return _ag_image_retry(cfg, prompt, reference)
     except Exception as e:  # noqa: BLE001
         fb = (cfg.ag_image_fallback_model or "").strip()
-        low = str(e).lower()
-        if not fb or fb == cfg.ag_image_model or "quota" in low or "exhausted your capacity" in low:
+        if not fb or fb == cfg.ag_image_model:
             raise
         log.warning("antigravity %s failed (%s); falling back to %s", cfg.ag_image_model, e, fb)
         return _ag_image_retry(replace(cfg, ag_image_model=fb), prompt, reference)
