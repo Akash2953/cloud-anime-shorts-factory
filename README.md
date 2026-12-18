@@ -46,15 +46,19 @@ beat progress: hexagonal-iris opener with AF-lock brackets + right-leaning hero/
 progressive build (slam A, B1 + real third panel, mid pair, slanted C) → strip stack +
 circular spotlight → 2×2 contact sheet + `speedline_eye_strip` slam → 3×3 burst on the punchlines
 → card-flip cheat into a two-page book spread (spine shading, page numbers,
-`つづく TO BE CONTINUED`, shown only in the final ~0.8s after the last line). Every page but the
-finale is stretched to a y≈1382 floor (full-bleed safe canvas, no blank bottom, no `...` boxes).
+`つづく TO BE CONTINUED`, shown only in the final ~0.8s after the last line). Every page, finale
+included, is stretched from an 8% headroom to a y≈1766 floor (full-bleed safe canvas, no blank
+bottom, no `...` boxes). Page grammar is weight-driven (`_beat_weights`): script cues (exclamation,
+line length, hook, punch before the spread) rank each beat dominant/supporting/filler — a dominant
+middle beat gets one wide row-filling panel + two slivers and a face-tight crop, a filler middle
+beat four narrow staggered strips; hook/burst/spread pages stay authored (manga panel size = weight).
 One caption system: bold 2–4 word captions on an ink box at y1150–1380 with the punch word in
 `#DA291C` (no white stroke, no speech bubbles — they duplicated captions);
 short diegetic corner tags (`CLUE // 01`, `r/JUJUTSUSHI`) inside panel top corners only, katakana
 SFX stamps (ドンッ/ゴゴゴ/ドクン/バシッ/ギロッ/ピピッ, Latin fallback) on cut timestamps. Tiles never
 share image+crop (layout offsets cycle generated images; `crop_zoom` variants bias character
 panels to the upper third). Frame-1 flash hook card (planner `hook_card`, 3–5 words) shows
-0–1.8s in the safe zone (`y 230–1440`, right margin ≥230px on 1080×1920). TTS respells names
+0–1.8s in the safe zone (`y ~154–1440`, right margin ≥230px on 1080×1920). TTS respells names
 phonetically from the plan's per-script `tts_pronunciation_map` over a base dictionary
 (`Mahito`→`Mah-hee-toh`, `Mechamaru`→`Meh-kah-mah-roo`, `Gege`→`Geh-geh`,
 `Sukuna`→`Soo-koo-nah`, …) at Kokoro speed 1.2 with 0.12s pauses (160–175 WPM target; the old

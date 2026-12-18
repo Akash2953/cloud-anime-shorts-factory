@@ -474,9 +474,9 @@ class TestLayoutsAndCleanText(unittest.TestCase):
 class TestHookTiming(unittest.TestCase):
     def test_flash_window_pinned_at_1_8s(self):
         def exact_count(arr):
-            # card interior only: card now sits ABOVE the panel (y230-300 zone)
+            # card interior only: card sits in the 8% headroom above the panel
             h, w = arr.shape[:2]
-            band = arr[int(h * 0.125):int(h * 0.15), int(w * 0.15):int(w * 0.7)]
+            band = arr[int(h * 0.08):int(h * 0.12), int(w * 0.15):int(w * 0.7)]
             return int(((np.abs(band - (220, 20, 60)) < 30).all(axis=2)).sum())
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)

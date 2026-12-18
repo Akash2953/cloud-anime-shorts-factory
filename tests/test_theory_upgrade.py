@@ -220,11 +220,78 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn("CLUE //", factory._corner_tag_text(2, 12))
 
     def test_pages_fill_to_caption_floor_no_blank_bottom(self):
-        for i in range(11):  # every page but the finale book spread reaches y=0.72*1920
+        for i in range(12):  # every page, including the finale book spread
             lay = factory._panel_layouts(i, 12, 1080, 1920)
-            self.assertGreaterEqual(max(r[3] for _k, r, _o in lay), int(1920 * 0.70), i)
+            top = min(r[1] for _k, r, _o in lay)
+            bot = max(r[3] for _k, r, _o in lay)
+            self.assertLessEqual(top, int(1920 * 0.14), i)  # <=14% blank top (flash-card row on beat 1)
+            self.assertGreaterEqual(bot, int(1920 * 0.90), i)  # <=10% blank bottom
             cov = sum((r[2] - r[0]) * (r[3] - r[1]) for _k, r, _o in lay) / (1080 * 1920)
-            self.assertGreaterEqual(cov, 0.38, i)  # was 0.22-0.43 with a ~40% blank bottom
+            self.assertGreaterEqual(cov, 0.54, i)  # no ~40% dead paper (spotlight page has round corners)
+
+    def test_beat_weights_rank_punch_above_filler(self):
+        plan = factory.Plan("T", "hero", [
+            factory.Shot("Look.", "x", True),
+            factory.Shot("Then the ceiling gave way!", "x", False),
+            factory.Shot("And that was the whole trick?", "x", False),
+            factory.Shot("So the answer was never hidden.", "x", False),
+            factory.Shot("TO BE CONTINUED", "x", False),
+        ], genre="Mystery", hook_card="X")
+        weights = factory._beat_weights(plan)
+        self.assertEqual(len(weights), 5)
+        self.assertTrue(all(w in (1, 2, 3) for w in weights))
+        self.assertLess(weights[1], weights[0])  # heavy beat outranks a one-word reaction
+
+    def test_neutral_script_still_gets_weight_contrast(self):
+        shots = [factory.Shot(f"The record says chapter {i} mentions the vessel.", "x", False)
+                 for i in range(8)]
+        plan = factory.Plan("T", "hero", shots, genre="Mystery", hook_card="X")
+        weights = factory._beat_weights(plan)
+        self.assertIn(1, weights)  # one dominant page even with no punctuation cues
+        self.assertIn(3, weights)  # and quick-beat pages for contrast
+
+    def test_panel_weight_controls_panel_count_and_size(self):
+        splash = factory._panel_layouts(3, 8, 1080, 1920, 1)
+        strips = factory._panel_layouts(3, 8, 1080, 1920, 3)
+        largest = lambda lay: max((r[2] - r[0]) * (r[3] - r[1]) for _k, r, _o in lay)
+        self.assertGreater(largest(splash), largest(strips) * 2)
+        self.assertGreater(len(strips), len(splash))
+
+    def test_weight_does_not_erase_authored_pages(self):
+        shots = [factory.Shot("He waited there quietly.", "x", False) for _ in range(12)]
+        shots[7] = factory.Shot("Then the whole ceiling suddenly gave way without any warning at all!", "x", False)
+        plan = factory.Plan("T", "hero", shots, genre="Mystery", hook_card="X")
+        weights = factory._beat_weights(plan)
+        self.assertEqual(weights[7], 1)
+        kinds = [k for i in range(12)
+                 for k, _r, _o in factory._panel_layouts(i, 12, 1080, 1920, weights[i])]
+        self.assertIn("eyestrip", kinds)  # mid-script slam survives a heavy beat
+        self.assertIn("burst", kinds)
+
+    def test_render_video_feeds_beat_weights_to_layout(self):
+        plan = factory.Plan("T", "hero", [
+            factory.Shot("Look.", "x", True),
+            factory.Shot("Then the ceiling gave way!", "x", False),
+            factory.Shot("Was that the trick?", "x", False),
+        ], genre="Mystery", hook_card="X")
+        seen = []
+        real = factory._panel_layouts
+
+        def spy(i, n, w, h, weight=2):
+            seen.append(weight)
+            return real(i, n, w, h, weight)
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            frames = []
+            for j in range(3):
+                p = tmp / f"s{j}.png"
+                Image.new("RGB", (270, 480), (j * 80, j * 80, j * 80)).save(p)
+                frames.append(p)
+            with mock.patch.object(factory, "_panel_layouts", spy):
+                factory.render_video(plan, frames, np.zeros(factory.SAMPLE_RATE * 3, dtype=np.float32),
+                                     [1.0, 1.0, 1.0], tmp / "c.mp4", size=(270, 480), fps=8)
+        self.assertEqual(seen, factory._beat_weights(plan))
 
     def test_no_speech_bubble_or_preview_in_renderer(self):
         self.assertFalse(hasattr(factory, "_speech_bubble"))  # audit: bubble duplicated the caption
@@ -318,13 +385,13 @@ class TestAuditRender(unittest.TestCase):
             means = []
             for r in range(3):
                 for c in range(3):
-                    cy = int(h * (0.12 + (r + 0.5) * 0.17))
+                    cy = int(h * (0.08 + (r + 0.5) * 0.28))  # 3 rows between 8% and 92% floor
                     cx = int(w * ((c + 0.5) / 3))
                     tile = f_mid[cy - 8:cy + 8, cx - 8:cx + 8]
                     means.append(float(tile.mean()))
             distinct = len({round(m / 40) for m in means})
             self.assertGreaterEqual(distinct, 3, means)
-            bar = lambda a: float((np.abs(a[int(h * 0.50):int(h * 0.56), int(w * 0.1):int(w * 0.9)]
+            bar = lambda a: float((np.abs(a[int(h * 0.94):int(h * 0.99), int(w * 0.1):int(w * 0.9)]
                                          - factory.VERMILION).max(axis=2) < 30).mean())
             self.assertLess(bar(self._grab(out, 2.05, tmp)), 0.05)   # final beat, VO still running
             self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card

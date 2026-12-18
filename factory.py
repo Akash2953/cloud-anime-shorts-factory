@@ -1647,6 +1647,47 @@ def _sfx_for(i: int, n: int) -> str | None:
     return SFX_WORDS[hits.index(i) % len(SFX_WORDS)] if i in hits else None
 
 
+def _beat_weights(plan: Plan) -> list[int]:
+    """Koma-wari: rank beats 1=dominant, 2=supporting, 3=filler from script cues.
+    Manga encodes narrative weight as panel size/shape: one dominant row-filling panel, narrow
+    strips for quick beats. Scores use punctuation, line length, hook and the pre-spread punch
+    (SFX stamps are too common to split on); the top/bottom quartile become dominant/filler so
+    even a neutral script gets contrast. Deterministic, tie-broken by beat order."""
+    n = len(plan.shots)
+    if not n:
+        return []
+    scores = []
+    for i, shot in enumerate(plan.shots):
+        words = len(shot.narration.split())
+        score = 0
+        if "!" in shot.narration:
+            score += 2
+        elif "?" in shot.narration:
+            score += 1
+        if words >= 12:
+            score += 1
+        elif words <= 4:
+            score -= 2
+        if i == 0:
+            score += 1  # entry panel anchors the page
+        if i == n - 2 and n > 2:
+            score += 2  # climax before the book spread
+        scores.append(score)
+    # Hook/book-spread/burst/eyestrip pages keep authored geometry — rank only the middle beats.
+    weights = [2] * n
+    pool = [i for i in range(n) if i not in (0, n - 1, n - 2, n // 2)]
+    if not pool:  # n<=3: no middle beats, leave every authored page neutral
+        return weights
+    rank = sorted(pool, key=lambda i: (-scores[i], i))
+    k = max(1, len(pool) // 4)
+    for i in rank[:k]:
+        weights[i] = 1
+    if len(pool) > 1:  # a lone middle beat is dominant, not both dominant and filler
+        for i in rank[-k:]:
+            weights[i] = 3
+    return weights
+
+
 def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, scale: float = 1.0) -> None:
     """Vertical katakana SFX at the panel's right edge: spot fill, white outline.
     `scale` animates the slam-pop (1.6→1.0 overshoot in the caller). Falls back
@@ -1675,14 +1716,16 @@ def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, sc
         y += int(fs * 1.12)
 
 
-def _panel_layouts_raw(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
+def _panel_layouts_raw(i: int, n: int, Wd: int, Hd: int, weight: int = 2) -> list[tuple[str, tuple, int]]:
     """KOMA ONE-style page choreography mapped onto the shot sequence (1080x1920-native,
     scaled). Returns [(kind, (x0,y0,x1,y1), frame_offset)]; offset 1 = next beat's image.
     Progress p=i/(n-1) selects the page: 0 opener · <0.31 progressive build (slam A, B1 +
     real third panel (no ... placeholder) -> slanted C) · <0.58 strip stack + spotlight ·
-    <0.89 contact sheets + eye-strip slam · climax 3x3 burst · finale book spread."""
+    <0.89 contact sheets + eye-strip slam · climax 3x3 burst · finale book spread. Weight 1/3
+    reshapes middle beats (wide dominant vs narrow strips); hook, spread, burst and eyestrip
+    pages are never overridden."""
     margin = max(6, int(Wd * 36 / 1080))
-    top = int(Hd * 230 / 1920)
+    top = int(Hd * 0.08)  # 8% headroom, not 12%: the hook card still fits above beat 1
     pw = Wd - 2 * margin
     gutter = max(4, int(Wd * 24 / 1080))
     card_h = int(Hd * 70 / 1920)
@@ -1708,6 +1751,22 @@ def _panel_layouts_raw(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tupl
                 out.append(("impact" if (r, c) == (0, 0) else "burst",
                             (x0, y0, min(margin + pw, x0 + cell_w), y0 + cell_h), r * 3 + c))
         return out
+    # Weight modulates middle beats only; hook/book-spread/burst/eyestrip pages stay authored.
+    authored = (i == 0 or i == n - 1 or i == n - 2 or i == n // 2)
+    if weight == 1 and n > 2 and not authored:  # dominant: wide row-filling panel + two slivers
+        hero_h = int(Hd * (0.52 if i % 2 == 0 else 0.46))
+        sliver_h = int(Hd * 0.11)
+        y = top + hero_h + gutter
+        third = margin + pw // (3 if i % 2 == 0 else 2)
+        return [("hero", (margin, top, margin + pw, top + hero_h), 0),
+                ("margin_strip", (margin, y, third, y + sliver_h), 1),
+                ("slanted", (third + gutter, y, margin + pw, y + sliver_h), 2)]
+    if weight == 3 and n > 2 and not authored:  # filler: narrow staggered strips read fast
+        sh = int(Hd * 0.14)
+        return [("slanted" if (k + i) % 2 else "hero",
+                 (margin + (gutter // 2 if (k + i) % 2 else 0), top + k * (sh + gutter),
+                  margin + pw - (gutter // 2 if (k + i) % 2 else 0), top + (k + 1) * sh + k * gutter), k)
+                for k in range(4)]
     if p < 0.31:  # Page 2 progressive build: beat index within the segment picks the sub-step
         seg_len = max(1, int(round(0.31 * (n - 1))))
         step = min(2, (3 * max(0, i - 1)) // seg_len)
@@ -1759,14 +1818,15 @@ def _panel_layouts_raw(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tupl
     return tiles[:shown]
 
 
-def _panel_layouts(i: int, n: int, Wd: int, Hd: int) -> list[tuple[str, tuple, int]]:
-    """Full-bleed pages (audit): vertically stretch each raw page so its bottom row lands at
-    y=0.72*Hd (~1382 at 1080x1920, inside the 1150-1380 caption zone) instead of leaving the
-    bottom ~40% blank cream. Finale book spread keeps its raw height (end card sits below it)."""
-    out = _panel_layouts_raw(i, n, Wd, Hd)
-    if not out or n <= 1 or any(kind == "page_left" for kind, _r, _o in out):
+def _panel_layouts(i: int, n: int, Wd: int, Hd: int, weight: int = 2) -> list[tuple[str, tuple, int]]:
+    """Full-bleed pages: stretch each raw page so its panels run from the 8% headroom (~154, a
+    little lower on the opener for the hook card) to 0.92*Hd (~1766 at 1080x1920), leaving only
+    ~8% paper margins instead of the old ~40% dead canvas. The finale book spread stretches too;
+    its end card still sits below the panel floor."""
+    out = _panel_layouts_raw(i, n, Wd, Hd, weight)
+    if not out or n <= 1:
         return out
-    floor_y = int(Hd * 0.72)
+    floor_y = int(Hd * 0.92)
     top_ref = min(r[1] for _k, r, _o in out)
     bot_ref = max(r[3] for _k, r, _o in out)
     if bot_ref <= top_ref:
@@ -1901,12 +1961,13 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     Wd, Hd = size
     preset = genre_preset(plan.genre, plan.title)
     spot = tuple(int(preset["spot"][i:i + 2], 16) for i in (1, 3, 5))
-    safe_top, safe_bottom = int(Hd * 230 / 1920), int(Hd * 1440 / 1920)
+    weights = _beat_weights(plan)
+    safe_top = int(Hd * 0.08)
     right_clear = int(Wd * 230 / 1080)
     margin = max(6, int(Wd * 36 / 1080))      # 32-40px outer paper margins at 1080p
-    card_h = int(Hd * 70 / 1920)  # flash card sits ABOVE the panel, inside y230-300 safe zone
+    card_h = int(Hd * 70 / 1920)  # flash card sits ABOVE the panel, inside the 0.08*Hd headroom
     hook_rect = (margin, safe_top, Wd - right_clear, safe_top + card_h)
-    divider_y = int(Hd * 0.735)  # gutter below the full-bleed panel floor (0.72*Hd)
+    divider_y = int(Hd * 0.925)  # gutter just below the full-bleed panel floor (0.92*Hd)
     bw = max(2, int(Wd * 4 / 1080))           # 4px ink border at 1080p
     hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
     # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
@@ -1921,13 +1982,15 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
             prepared = []
-            for pi_, (kind, rect, off) in enumerate(_panel_layouts(i, len(plan.shots), Wd, Hd)):
+            for pi_, (kind, rect, off) in enumerate(_panel_layouts(i, len(plan.shots), Wd, Hd, weights[i])):
                 src_idx = (i + off) % len(frames)
                 src = frames[src_idx]  # layout offset cycles to a DIFFERENT generated image per tile
                 rw, rh = rect[2] - rect[0], rect[3] - rect[1]
                 zwc, zhc = int(rw * 1.08), int(rh * 1.08)
-                # the character frame (shot 1) always gets the upper-third variant wherever it tiles
-                px, py, zm = CHARACTER_CROP if src_idx == 0 else CROP_VARIANTS[(pi_ + i) % len(CROP_VARIANTS)]
+                # character frame (shot 1) always gets the upper-third variant; the dominant
+                # panel of a heavy beat holds on the face, filler tiles take wider quick cuts
+                px, py, zm = (CHARACTER_CROP if (src_idx == 0 or (weights[i] == 1 and pi_ == 0))
+                              else CROP_VARIANTS[(pi_ + i) % len(CROP_VARIANTS)])
                 ink = halftone_manga_filter(crop_zoom(Image.open(src).convert("RGB"), zwc, zhc, px, py, zm))
                 prepared.append((kind, rect, ink, zwc, zhc))
             n = max(1, round(dur * fps))

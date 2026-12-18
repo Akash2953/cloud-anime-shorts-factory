@@ -129,10 +129,10 @@ class TestMangaRender(unittest.TestCase):
             h, w = f0.shape[:2]
             # warm paper corners
             self.assertTrue(np.allclose(f0[2, 2], factory.PAPER, atol=12), f0[2, 2])
-            # hook card present at t=0 in safe zone (y 230-1440 scaled), absent later.
+            # hook card present at t=0 in the 8% headroom band, absent later.
             # accent crimson pixels in card band:
-            band0 = f0[int(h * 0.12):int(h * 0.22), :int(w * 0.79)]
-            band1 = f1[int(h * 0.12):int(h * 0.22), :int(w * 0.79)]
+            band0 = f0[int(h * 0.08):int(h * 0.12), :int(w * 0.79)]
+            band1 = f1[int(h * 0.08):int(h * 0.12), :int(w * 0.79)]
             exact0 = int(((np.abs(band0 - (220, 20, 60)) < 30).all(axis=2)).sum())
             exact1 = int(((np.abs(band1 - (220, 20, 60)) < 30).all(axis=2)).sum())
             self.assertGreater(exact0, 100, exact0)
@@ -141,8 +141,9 @@ class TestMangaRender(unittest.TestCase):
             panel = f1[int(h * 0.3):int(h * 0.55), int(w * 0.2):int(w * 0.8)]
             grey = (np.abs(panel[:, :, 0] - panel[:, :, 2]) < 12)
             self.assertGreater(float(grey.mean()), 0.3)
-            # narration box above y=1440 scaled (0.75*h): bottom strip stays paper-colored
-            self.assertTrue(np.allclose(f1[int(h * 0.97), w // 2], factory.PAPER, atol=25), f1[int(h * 0.97), w // 2])
+            # bottom band now holds the spot-coloured end card, not paper
+            bottom = f1[int(h * 0.97), w // 2]
+            self.assertTrue(np.allclose(bottom, (220, 20, 60), atol=30), bottom)
 
 
 class TestScreentoneAndAnimation(unittest.TestCase):

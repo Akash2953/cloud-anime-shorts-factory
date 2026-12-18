@@ -140,7 +140,7 @@ SFX MOMENTS:      ______________________________________________  (3-4 impact be
 MUSIC:            ______________________  (bpm, key, ducking under voice)
 END CARD:         [ to-be-continued box | colophon | pull-back | blank panel ]
 IMAGES NEEDED:    character ref ( )  prop ref ( )  poses ( )  close-ups ( )  backgrounds ( )  total ( )
-SAFE ZONES:       top flash y230-300 · narration above y1440 · right rail clear ≥230px · margins 36px @1080
+SAFE ZONES:       top flash y≈154-224 (8% headroom) · narration above y1440 · right rail clear ≥230px · margins 36px @1080
 ```
 
 ---

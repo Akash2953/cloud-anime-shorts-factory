@@ -51,9 +51,14 @@
   panel; progressive-build page (slam A → B1 + real third panel → mid pair → slanted C);
   strip-stack + circular spotlight page; 2×2 contact sheet + `speedline_eye_strip` slam; 3×3
   contact-sheet burst on the punchlines; finale card-flip into an open two-page book spread
-  (spine shading, page numbers, source credit, `つづく / TO BE CONTINUED`). Every page (except the
-  finale spread) is stretched to a common floor at y≈1382 (0.72·1920) — full-bleed within the safe
-  canvas, no blank bottom; there is no empty `...` placeholder panel.
+  (spine shading, page numbers, source credit, `つづく / TO BE CONTINUED`). Every page, finale
+  included, is stretched from an 8% headroom to a common floor at y≈1766 (0.92·1920) — full-bleed
+  within the safe canvas, no blank bottom; there is no empty `...` placeholder panel.
+  Page grammar follows panel weight (`_beat_weights`, 1=dominant/2=supporting/3=filler, ranked from
+  script punctuation, line length, hook and the pre-spread punch): dominant middle beats get a wide
+  row-filling panel + two slivers and a face-tight crop; filler middle beats get four narrow
+  staggered strips. Hook, burst and spread pages stay authored. Manga convention: large panels
+  carry emotional weight, narrow strips read fast.
 - One caption system only: bold 2–4 word captions on a crisp ink box at y 1150–1380 (1080×1920)
   with the punch word in `#DA291C`. No white stroke over dark art, no boxed narration card, and no
   speech bubbles (the finale bubble duplicated the caption). Short diegetic corner tags inside the top
