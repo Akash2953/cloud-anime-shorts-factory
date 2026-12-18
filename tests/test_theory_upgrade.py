@@ -164,6 +164,36 @@ class TestHybridPrompts(unittest.TestCase):
             self.assertNotIn("anime screenshot of", low)
         self.assertEqual(p.source_id, "curated-sukuna")
 
+    def test_mahoraga_theory_describes_actual_wheel(self):
+        t = next(x for x in rt.CURATED_THEORIES if x["id"] == "curated-megumi-mahoraga-wheel")
+        text = (t["title"] + " " + t["selftext"]).lower()
+        self.assertIn("eight-handled", text)
+        self.assertIn("dharma wheel", text)
+
+    def test_evidence_visual_spec_locks_symbolic_panels(self):
+        data = {
+            "title": "Why Did Mahoraga's Wheel Keep Turning?", "genre": "Mystery",
+            "hook_card": "EIGHT HANDLED WHEEL",
+            "visual_subject": {
+                "anime_title": "Jujutsu Kaisen", "character_name": "Mahoraga",
+                "character_visual_spec": "towering pale humanoid, golden eight-handled wheel above its head",
+                "evidence_visual_spec": "golden eight-handled ritual dharma wheel with eight projecting handles"},
+            "shots": [
+                {"narration": "You missed why Mahoraga's wheel kept turning?", "image_prompt": "hero", "character": True},
+                {"narration": "The wheel above its head turns as it adapts.", "image_prompt": "a spinning wheel", "character": False},
+                {"narration": "Every turn brought it closer to cutting Infinity.", "image_prompt": "eyes and wheel", "character": False},
+            ]}
+        p = factory.parse_plan(json.dumps(data))
+        self.assertEqual(p.visual_subject["evidence_visual_spec"],
+                         "golden eight-handled ritual dharma wheel with eight projecting handles")
+        for s in p.shots[1:]:
+            self.assertIn("eight-handled ritual dharma wheel", s.image_prompt)
+            self.assertNotIn("Mahoraga", s.image_prompt)  # named IP stripped from symbolic panels
+
+    def test_prompt_requires_evidence_visual_spec(self):
+        self.assertIn("evidence_visual_spec", factory.PROMPT)
+        self.assertIn("mahoraga", factory._NAMED_IP.pattern)
+
     def test_theory_title_forces_vermilion_and_beat(self):
         preset = factory.genre_preset("Mystery", "Sukuna Was NEVER One Person")
         self.assertEqual(preset["spot"], "#DA291C")

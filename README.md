@@ -68,7 +68,9 @@ penalizes essay-outline filler ("Step one:", …). Scripts may cite only canon p
 source (hard grounding rule — the hallucinated Chapter 53 scene is corrected to the Ch.79–80
 Binding Vow). Any series: `SUBREDDITS`/`REDDIT_SUBREDDITS`
 configures sources and the LLM's structured `visual_subject` locks Beat 1's character panel
-(`crop_zoom` defaults `pan_y=-0.35`, upper-third framing).
+(`crop_zoom` defaults `pan_y=-0.35`, upper-third framing). `visual_subject.evidence_visual_spec`
+locks the canonical evidence object (e.g. Mahoraga's golden eight-handled dharma wheel) onto every
+symbolic panel, with named IP stripped from those prompts.
 Audio is never dry VO: theory beats use a D-minor mystery score (low drone, dark pad, sparse
 celesta motif with echo, slow heartbeat; legacy moods keep their pads under the 124 BPM grid)
 at −19.5dB under speech with envelope sidechain ducking, soft limiter. No beat-change foley.

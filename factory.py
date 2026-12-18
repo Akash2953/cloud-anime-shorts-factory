@@ -272,7 +272,8 @@ def genre_preset(genre: str = "", title: str = "") -> dict:
 
 
 _NAMED_IP = re.compile(
-    r"\b(sukuna|gojo|megumi|yuji|itadori|nobara|geto|kenjaku|toji|mahito|nanami|"
+    r"\b(sukuna|gojo|megumi|yuji|itadori|nobara|geto|kenjaku|toji|mahito|nanami|mahoraga|"
+    r"maki|yuta|choso|higuruma|hakari|kashimo|inumaki|tengen|jogo|todo|rika|"
     r"jujutsu|byakuya|asta|anime screenshot|copyrighted|character face|face)\b",
     re.I)
 
@@ -285,13 +286,16 @@ def _safe_panel_prompt(prompt: str, hero: bool = False, visual_subject: dict | N
     name = re.sub(r"\s+", " ", str(vs.get("character_name") or "")).strip()
     title = re.sub(r"\s+", " ", str(vs.get("anime_title") or "")).strip()
     spec = re.sub(r"\s+", " ", str(vs.get("character_visual_spec") or "")).strip()
+    evidence = re.sub(r"\s+", " ", str(vs.get("evidence_visual_spec") or "")).strip()
     if hero:
         lock = (f"Original seinen manga illustration of {name} from {title}, {spec}. "
                 if name and title else "")
         return f"{lock}{HERO_PANEL_STYLE}. {cleaned}" if cleaned else f"{lock}{HERO_PANEL_STYLE}"
     guard = (f"NO unrelated characters or random human faces — focus strictly on the symbolic object, "
              f"eyes, hands, seal, or environment from {title or 'the series'}.")
-    return f"{SYMBOLIC_PANEL_STYLE}. {guard} {cleaned}" if cleaned else f"{SYMBOLIC_PANEL_STYLE}. {guard}"
+    evidence_lock = f"Canonical evidence appearance: {evidence}. " if evidence else ""
+    return (f"{SYMBOLIC_PANEL_STYLE}. {guard} {evidence_lock}{cleaned}" if cleaned
+            else f"{SYMBOLIC_PANEL_STYLE}. {guard} {evidence_lock}".rstrip())
 
 
 def _derive_hook_card(beats: list) -> str:
@@ -320,6 +324,7 @@ def parse_plan(text: str) -> Plan:
         "anime_title": str(vs_raw.get("anime_title") or "").strip()[:60],
         "character_name": str(vs_raw.get("character_name") or "").strip()[:60],
         "character_visual_spec": str(vs_raw.get("character_visual_spec") or "").strip()[:220],
+        "evidence_visual_spec": str(vs_raw.get("evidence_visual_spec") or "").strip()[:220],
     }
     if not any(visual_subject.values()):
         visual_subject = None
@@ -379,7 +384,8 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
   "character": "<one-line original appearance: iconic silhouette, markings, outfit, pose>",
   "visual_subject": {{"anime_title": "<exact series name, e.g. Jujutsu Kaisen>",
                      "character_name": "<primary character, e.g. Monkey D. Luffy>",
-                     "character_visual_spec": "<1 concise line: exact hairstyle/color, iconic eyes or accessory, scars/markings, signature outfit/weapon>"}},
+                     "character_visual_spec": "<1 concise line: exact hairstyle/color, iconic eyes or accessory, scars/markings, signature outfit/weapon>",
+                     "evidence_visual_spec": "<1 concise line: the exact canonical evidence object(s) from the THEORY SOURCE and their distinctive shape/material, e.g. golden eight-handled ritual dharma wheel with eight projecting handles>"}},
   "tts_pronunciation_map": {{"Gege": "Geh-geh", "Sukuna": "Soo-koo-nah"}},
   "source_id": "<reddit/curated theory id from the THEORY SOURCE block, or empty>",
   "shots": [{{"narration": "<1-2 short spoken sentences>",
@@ -424,7 +430,12 @@ never invent a chapter number, place or scene; if the source names no chapter, r
 character/place without a digit chapter (this killed the Chapter 053 hallucination).
 PROOF-FIRST PANELS: panels 2+ must depict the recognizable named evidence from the source (the
 character's scars or bandages, the seal, the weapon, the named place) — never abstract filler objects
-(vases, generic doors, empty boxes)."""
+(vases, generic doors, empty boxes).
+EVIDENCE APPEARANCE LOCK (hard): set visual_subject.evidence_visual_spec to the exact canonical
+evidence object(s) from the THEORY SOURCE with distinctive shape/material (e.g. a golden eight-handled
+ritual dharma wheel with eight projecting handles — never a generic stand-in). Every image_prompt for
+panels 2+ must describe that object's distinctive shape and material, reusing the source's concrete
+wording instead of a vague noun like "a wheel"."""
 
 
 # ------------------------------------------------- Antigravity OAuth (stage 1)

@@ -9,11 +9,14 @@
   and normalized topic key across `data/used_theories.json` + `state.json` titles, never repeats
   a topic, and falls back to a 24-topic curated bank when Reddit is down/403.
 - The script LLM returns a structured `visual_subject` {anime_title, character_name,
-  character_visual_spec} for ANY series; Beat 1 is injected as
+  character_visual_spec, evidence_visual_spec} for ANY series; Beat 1 is injected as
   "Original seinen manga illustration of {character_name} from {anime_title}, {character_visual_spec}"
   framed with generous headroom (full head/hair/eyes in the upper third; `crop_zoom` defaults
   `pan_y=-0.35`). Beats 2–4 append "NO unrelated characters or random human faces — focus strictly
-  on the symbolic object, eyes, hands, seal, or environment from {anime_title}."
+  on the symbolic object, eyes, hands, seal, or environment from {anime_title}" plus the canonical
+  evidence object lock ("Canonical evidence appearance: {evidence_visual_spec}") so symbolic panels
+  draw the exact source object (e.g. golden eight-handled ritual dharma wheel) instead of a generic
+  stand-in; named IP is stripped from those prompts.
 - Runtime: 40–45 seconds (95–115 spoken words)
 - Core Angle: Canon-Contradiction Theory (NOT "What If" fanfic, NOT shipping, NOT power-scaling lists)
 

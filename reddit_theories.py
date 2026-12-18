@@ -70,9 +70,13 @@ CURATED_THEORIES = [
              "at zero cost to Mahito, and the healed spy was then a live test subject. Kenjaku's trap: "
              "the only spy who could warn Gojo before Shibuya was removed."),
     _curated("megumi-mahoraga-wheel", "Why Did Mahoraga's Wheel Keep Turning?",
-             "Shinjuku Showdown clue: the wheel above Mahoraga's head turns once for every attack it "
-             "has adapted to and never resets between opponents. Deduction: the rotations are a "
-             "countdown the shikigami tracks, so it only needs to survive an attack once to answer it perfectly."),
+             "Shinjuku Showdown clue: the eight-handled dharma wheel hovering above Mahoraga's head "
+             "rotates each time the shikigami adapts to a phenomenon, and against Gojo's Limitless "
+             "the turns tracked its way to cutting through Infinity. Deduction: the wheel is an "
+             "adaptation counter, not decoration — every turn brings it closer to a perfect counter. "
+             "Visual evidence: a golden eight-handled ritual dharma wheel (a ring with eight projecting "
+             "handles) floating above a towering pale humanoid in black hakama with a white sash and "
+             "a forearm blade."),
     _curated("gojo-prison-realm", "Why Did Gojo Let The Prison Realm Close?",
              "Shibuya clue: the Prison Realm only seals a target who stays in range for one full "
              "minute of hesitation. Gojo had already survived the curses around him; fans read the "
