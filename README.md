@@ -41,7 +41,7 @@ Hard gate: `overall < 70` or any dimension `< 55` aborts **before** images/TTS.
 Only renderer: KOMA ONE-style multi-panel pages at 1080×1920/30fps on warm `#F4F0E6` paper.
 Every panel passes `halftone_manga_filter()`: luminance snapped to 1-bit ink `#101012` in a
 45° Ben-Day dot screen, saturated red snapped flat to vermilion `#DA291C` (theory titles force
-this spot + the 124 BPM `theory` bed; legacy genres keep their presets). Page choreography by
+this spot + the mystery `theory` bed; legacy genres keep their presets). Page choreography by
 beat progress: hexagonal-iris opener with AF-lock brackets + right-leaning hero/margin strip →
 progressive build (slam A, B1 + real third panel, mid pair, slanted C) → strip stack +
 circular spotlight → 2×2 contact sheet + `speedline_eye_strip` slam → 3×3 burst on the punchlines
@@ -61,16 +61,17 @@ panels to the upper third). Frame-1 flash hook card (planner `hook_card`, 3–5 
 0–1.8s in the safe zone (`y ~154–1440`, right margin ≥230px on 1080×1920). TTS respells names
 phonetically from the plan's per-script `tts_pronunciation_map` over a base dictionary
 (`Mahito`→`Mah-hee-toh`, `Mechamaru`→`Meh-kah-mah-roo`, `Gege`→`Geh-geh`,
-`Sukuna`→`Soo-koo-nah`, …) at Kokoro speed 1.2 with 0.12s pauses (160–175 WPM target; the old
-1.0×/0.3s measured ~125 WPM) — captions keep normal spelling; the scorer
+`Sukuna`→`Soo-koo-nah`, …) with a deep mystery narrator voice (`Mystery` → `bm_george` /
+Edge `en-GB-RyanNeural`; mature `af_nicole` for female) at Kokoro speed 1.1 with 0.12s pauses —
+captions keep normal spelling; the scorer
 penalizes essay-outline filler ("Step one:", …). Scripts may cite only canon present in the theory
 source (hard grounding rule — the hallucinated Chapter 53 scene is corrected to the Ch.79–80
 Binding Vow). Any series: `SUBREDDITS`/`REDDIT_SUBREDDITS`
 configures sources and the LLM's structured `visual_subject` locks Beat 1's character panel
 (`crop_zoom` defaults `pan_y=-0.35`, upper-third framing).
-Audio is never dry VO: 124 BPM dark synth/taiko bed (legacy moods keep their pads under the same
-grid; sub-150Hz-only beds are inaudible on phones) at −19.5dB under speech with envelope
-sidechain ducking, synthesized panel-snap/shutter-click/taiko foley per reveal, soft limiter.
+Audio is never dry VO: theory beats use a D-minor mystery score (low drone, dark pad, sparse
+celesta motif with echo, slow heartbeat; legacy moods keep their pads under the 124 BPM grid)
+at −19.5dB under speech with envelope sidechain ducking, soft limiter. No beat-change foley.
 The scorer penalizes disconnected ≤2-word filler beats and clean-text issues (duplicate
 words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 
@@ -78,9 +79,10 @@ words, triple letters, proper names spelled two ways e.g. Shiibuya/Shibuya).
 
 `THEORY_SPEC.md` is injected into every plan prompt (once). `reddit_theories.py` fetches
 r/Jujutsushi (top.json, proper UA), filters high-upvote lore theories (no memes/fanart/
-shipping/tier-lists/what-ifs), dedupes via `data/used_theories.json` (marked used only after a
-successful render), and falls back to a curated JJK bank when Reddit is unreachable — so CI
-never blocks on Reddit. The selected theory is injected into every candidate/repair prompt
+shipping/tier-lists/what-ifs), dedupes by id and normalized topic key across
+`data/used_theories.json` + `state.json` titles (marked used only after a successful render),
+never repeats a topic, and falls back to a 24-topic curated JJK bank when Reddit is unreachable —
+so CI never blocks on Reddit. The selected theory is injected into every candidate/repair prompt
 (`REDDIT_THEORY_FETCH=0` disables; prod `load_config()` defaults it on). First 10 uploads are
 Jujutsu Kaisen canon-contradiction theories (40–45s, 95–115 words, 5-beat structure, one of
 three title patterns <60 chars). Hybrid visuals: panel 1 = original stylized character

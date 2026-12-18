@@ -123,7 +123,8 @@ by `halftone_manga_filter()`, still never a screenshot/scan and never a named fa
 (c) ink snaps to `#101012` on `#F4F0E6` through the same 45° Ben-Day screen (§0 F2 method).
 Legacy micro-fiction genres keep the §0 fork (graphics-only spot, pure B&W art). Choreography now
 follows the KOMA ONE page sequence in THEORY_SPEC.md (iris opener → progressive build → strip stack
-→ contact sheets/burst → book spread) and audio is the 124 BPM sidechained bed at −19.5 dB.
+→ contact sheets/burst → book spread) and audio is the D-minor mystery bed (drone, pad, sparse
+celesta motif, slow heartbeat) sidechained at −19.5 dB, with no beat-change foley.
 
 ## 10. Blank Template — new film brief
 

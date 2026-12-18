@@ -55,6 +55,75 @@ class TestRedditFilter(unittest.TestCase):
             b = rt.select_theory(used_path=used, fetcher=fake)
             self.assertNotEqual(a["id"], b["id"])
 
+    def test_curated_bank_unique_and_deep(self):
+        keys = [rt.topic_key(t["title"]) for t in rt.CURATED_THEORIES]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertGreaterEqual(len(keys), 20)  # never exhausts back into repeat
+
+    def test_exhausted_bank_never_repeats_head(self):
+        def boom(sub):
+            raise RuntimeError("403")
+        with tempfile.TemporaryDirectory() as d:
+            used = Path(d) / "used.json"
+            used.write_text(json.dumps([{"id": t["id"], "title": t["title"]}
+                                        for t in rt.CURATED_THEORIES]))
+            self.assertIsNone(rt.select_theory(used_path=used, fetcher=boom))
+
+    def test_topic_dedupe_ignores_id_chapter_and_word_order(self):
+        def fake(sub):
+            return [_post("Healing Souls, Mahito Was Never", pid="new1")]
+        with tempfile.TemporaryDirectory() as d:
+            used = Path(d) / "used.json"
+            used.write_text(json.dumps([
+                {"id": "old-id", "title": "Mahito Was NEVER Healing Souls In Chapter 053"}]))
+            state = Path(d) / "state.json"
+            state.write_text(json.dumps({"published": []}))
+            th = rt.select_theory(used_path=used, fetcher=fake, state_path=state)
+        self.assertNotEqual(th["id"], "new1")
+
+    def test_state_published_titles_also_block_repeats(self):
+        def fake(sub):
+            return [_post("Person One Never Was Sukuna", pid="dup1")]
+        with tempfile.TemporaryDirectory() as d:
+            used = Path(d) / "used.json"
+            used.write_text("[]")
+            state = Path(d) / "state.json"
+            state.write_text(json.dumps({"published": [
+                {"date": "2026-12-17", "title": "Sukuna Was NEVER One Person"}]}))
+            th = rt.select_theory(used_path=used, fetcher=fake, state_path=state)
+        self.assertNotEqual(th["id"], "dup1")
+
+    def test_used_topics_block_lists_published_titles(self):
+        with tempfile.TemporaryDirectory() as d:
+            used = Path(d) / "used.json"
+            state = Path(d) / "state.json"
+            used.write_text(json.dumps([{"id": "a", "title": "Sukuna Was NEVER One Person"}]))
+            state.write_text(json.dumps({"published": [
+                {"title": "Mahito Was NEVER Healing Souls"}]}))
+            blk = rt.used_topics_block(used, state)
+            self.assertIn("Sukuna Was NEVER One Person", blk)
+            self.assertIn("Mahito Was NEVER Healing Souls", blk)
+
+    def test_planner_bans_published_topics_and_rejects_repeat(self):
+        seen = []
+        dup = factory.Plan("Sukuna Was NEVER One Person", "c", [
+            factory.Shot("Sukuna was never one person.", "x", True),
+            factory.Shot("Chapter 1 split the name.", "y", False),
+            factory.Shot("The vessel hid a second voice.", "z", False),
+        ], genre="Mystery")
+
+        def gen(prompt, temp):
+            seen.append(prompt)
+            return dup
+
+        cfg = factory.Config(plan_candidates=1, theory_fetch=True)
+        with mock.patch.object(rt, "select_theory", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                factory.improve_plan(cfg, gen_fn=gen)
+        self.assertIn("reused a published topic", str(ctx.exception))
+        self.assertIn("ALREADY PUBLISHED TOPICS", seen[0])
+        self.assertIn("Sukuna Was NEVER One Person", seen[0])
+
 
 class TestHybridPrompts(unittest.TestCase):
     def _plan(self):
@@ -164,16 +233,25 @@ class TestTheoryAudio(unittest.TestCase):
         db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
         self.assertTrue(-21 <= db <= -18, db)
 
-    def test_124bpm_pulse_on_grid(self):
-        bed = factory.synth_bed("theory", 2.0).astype(np.float64)
+    def test_theory_bed_is_mystery_score_not_taiko_grid(self):
+        bed = factory.synth_bed("theory", 4.0).astype(np.float64)
         sr = factory.SAMPLE_RATE
+        spec = np.abs(np.fft.rfft(bed * np.hanning(len(bed)))) ** 2
+        freqs = np.fft.rfftfreq(len(bed), 1 / sr)
+        mid = float(spec[(freqs >= 150) & (freqs <= 4000)].sum() / spec.sum())
+        self.assertGreater(mid, 0.3)  # melody/pad audible on phone speakers
         beat = 60.0 / 124.0
-        def rms_at(t0):
-            seg = bed[int(t0 * sr):int(t0 * sr) + sr // 20]
-            return float(np.sqrt(np.mean(seg ** 2))) if len(seg) else 0.0
+        rms_at = lambda t0: float(np.sqrt(np.mean(bed[int(t0 * sr):int(t0 * sr) + sr // 20] ** 2)))
         on = [rms_at(k * beat) for k in range(4)]
         off = [rms_at(k * beat + beat / 2) for k in range(3)]
-        self.assertGreater(np.mean(on), np.mean(off) * 1.15, (on, off))
+        self.assertLess(np.mean(on), np.mean(off) * 1.15)  # old 124 BPM taiko grid gone
+
+    def test_mystery_narrator_is_dark_mature_voice(self):
+        for gender in ("neutral", "male"):
+            plan = factory.Plan("Sukuna Was NEVER One Person", "c", [], genre="Mystery",
+                                protagonist_gender=gender)
+            self.assertEqual(factory.voice_for_plan(plan, factory.Config()), "bm_george")
+        self.assertEqual(factory._edge_voice("bm_george"), "en-GB-RyanNeural")
 
     def test_sidechain_ducks_bed_under_voice(self):
         sr = factory.SAMPLE_RATE

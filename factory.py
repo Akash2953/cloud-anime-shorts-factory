@@ -234,7 +234,7 @@ VOICE_MAP = {
     ("Drama", "male"): "bm_george", ("Drama", "female"): "af_nicole", ("Drama", "neutral"): "af_nicole",
     ("Fantasy", "male"): "am_michael", ("Fantasy", "female"): "af_bella", ("Fantasy", "neutral"): "af_bella",
     ("Horror", "male"): "am_fenrir", ("Horror", "female"): "af_nicole", ("Horror", "neutral"): "af_nicole",
-    ("Mystery", "male"): "bm_george", ("Mystery", "female"): "af_sky", ("Mystery", "neutral"): "af_sky",
+    ("Mystery", "male"): "bm_george", ("Mystery", "female"): "af_nicole", ("Mystery", "neutral"): "bm_george",
     ("Romance", "male"): "am_michael", ("Romance", "female"): "af_bella", ("Romance", "neutral"): "af_bella",
     ("Sci-Fi", "male"): "am_adam", ("Sci-Fi", "female"): "af_sky", ("Sci-Fi", "neutral"): "af_sky",
     ("Slice of Life", "male"): "am_michael", ("Slice of Life", "female"): "af_heart", ("Slice of Life", "neutral"): "af_heart",
@@ -356,6 +356,8 @@ PROMPT = """\
 Write one 40-45 second Canon-Contradiction theory Short (95-115 spoken words) about the anime and
 character in the THEORY SOURCE block (any series: Jujutsu Kaisen, One Piece, Dr. Stone, ...)
 as JSON only, no prose outside the JSON. NOT What-If fanfic, NOT shipping, NOT a power-scaling list.
+Narrator tone: a calm, low, ominous mystery storyteller addressing the viewer — measured and
+skeptical, never sing-song, bright, or children's storybook.
 Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 "Why Did [Character] [Contradict Canon Detail]?", or
 "What Was [Character]'s Real [Power/Identity] Before [Event]?".
@@ -694,29 +696,47 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
     When cfg.theory_fetch is on (prod load_config), one deduped Reddit/curated
     theory is selected once and injected into every candidate/repair prompt.
     """
+    state_path = Path("state.json")
     if theory is None and cfg.theory_fetch:
         try:
-            from reddit_theories import select_theory, theory_prompt_block
-            theory = select_theory(Path(cfg.used_theories_path), subs=list(cfg.subreddits) or None)
-            log.info("theory source: r/%s %r", theory.get("subreddit"), theory.get("title"))
+            from reddit_theories import select_theory
+            theory = select_theory(Path(cfg.used_theories_path), subs=list(cfg.subreddits) or None,
+                                   state_path=state_path)
+            if theory:
+                log.info("theory source: r/%s %r", theory.get("subreddit"), theory.get("title"))
+            else:
+                log.warning("no unused theory left — planner will pick a fresh topic")
         except Exception as e:  # noqa: BLE001 — source failure must never block planning
             log.warning("theory fetch failed (%s); planning ungrounded", e)
             theory = None
     theory_block = ""
+    used_keys: set[str] = set()
+    topic_key_fn = None
+    if cfg.theory_fetch:  # hard uniqueness: ban every already published topic in every prompt
+        try:
+            from reddit_theories import published_topics, topic_key, used_topics_block
+            topic_key_fn = topic_key
+            used_keys = {topic_key(t) for t in published_topics(Path(cfg.used_theories_path), state_path)}
+            theory_block += used_topics_block(Path(cfg.used_theories_path), state_path)
+        except Exception:  # noqa: BLE001
+            pass
     if theory:
         try:
             from reddit_theories import theory_prompt_block
-            theory_block = theory_prompt_block(theory)
+            theory_block = theory_prompt_block(theory) + theory_block
         except Exception:  # noqa: BLE001
-            theory_block = ""
+            pass
     gen_fn = gen_fn or (lambda prompt, temp: plan_story(cfg, prompt, temp))
     best_plan, best_score = None, None
     def _rank(s: dict) -> tuple:
         # A gate-passing 74 beats a gate-failing 82: rank by (passes_gate, overall).
         passes = s["overall"] >= 70 and min(d["score"] for d in s["dimensions"].values()) >= 55
         return (passes, s["overall"])
-    def consider(plan: Plan) -> dict:
+    def consider(plan: Plan) -> dict | None:
         nonlocal best_plan, best_score
+        if used_keys and topic_key_fn and topic_key_fn(plan.title) in used_keys:
+            log.warning("candidate %r reuses a published topic — rejected", plan.title)
+            return None
         # Normalize narration lengths: truncate each beat to 4-12 words, single sentence
         for shot in plan.shots:
             if shot.narration:
@@ -747,6 +767,8 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
         plan = generate(PROMPT.format(n=cfg.shots) + theory_block, _CANDIDATE_TEMPS[i % len(_CANDIDATE_TEMPS)])
         if plan is not None:
             consider(plan)
+    if best_plan is None:
+        raise RuntimeError("every candidate reused a published topic — refusing duplicate short")
     log.info("best-of-%d: %s %.1f (%s)", cfg.plan_candidates, best_plan.title,
              best_score["overall"], best_score["verdict"])
     repairs = 0
@@ -1359,7 +1381,7 @@ def build_track(clips: list[np.ndarray]) -> tuple[np.ndarray, list[float]]:
     return track.astype(np.float32), durations
 
 
-# ---------------------------------------------------------------- mandatory mix (music bed + foley)
+# ---------------------------------------------------------------- mandatory mix (music bed)
 def _rhythm_layer(n: int, t: np.ndarray, seed: int = 7) -> np.ndarray:
     """124 BPM taiko/synth grid: thud on every beat, tick offbeat, 8th-note dark bassline.
     Beat = 60/124s; deterministic. Amplitude kept modest — build_mix sets the final level."""
@@ -1420,46 +1442,41 @@ def synth_bed(mood: str, duration_s: float) -> np.ndarray:
             seg = t[start:start + SAMPLE_RATE // 2] - (start / SAMPLE_RATE)
             if len(seg):
                 bed[start:start + len(seg)] += np.sin(2 * np.pi * f * seg) * np.exp(-seg * 5) * 0.25
-    if mood == "theory":  # theory pivot: the 124 BPM grid IS the bed (dark synth pulse + bassline)
-        bed = _rhythm_layer(n, t) * 1.4 + sum(np.sin(2 * np.pi * f * t) for f in (110.0, 220.0, 293.7)) * 0.10
+    if mood == "theory":  # mystery score: D-minor drone, dark pad, sparse celesta motif, soft heartbeat
+        bed = (np.sin(2 * np.pi * 73.4 * t) * 0.30 + np.sin(2 * np.pi * 110.0 * t) * 0.18
+               + np.sin(2 * np.pi * 146.8 * t) * 0.12) * (0.75 + 0.25 * np.sin(2 * np.pi * 0.11 * t))
+        bed += sum(np.sin(2 * np.pi * f * t + 0.3 * np.sin(2 * np.pi * 0.07 * t))
+                   for f in (146.8, 174.6, 220.0, 261.6, 293.7, 349.2, 440.0)) * 0.14
+        motif = (587.3, 698.5, 659.3, 880.0, 698.5, 587.3, 523.3, 659.3)
+        step = 0.9
+        for i, f in enumerate(motif * (int(duration_s / step) // len(motif) + 1)):
+            s0 = int(i * step * SAMPLE_RATE)
+            if s0 >= n:
+                break
+            seg = t[s0:s0 + int(1.6 * SAMPLE_RATE)] - t[s0]
+            if seg.size:
+                pluck = (np.sin(2 * np.pi * f * seg) + 0.3 * np.sin(2 * np.pi * f * 2.01 * seg)) \
+                        * np.exp(-seg * 4) * 0.32
+                bed[s0:s0 + seg.size] += pluck
+                echo0 = s0 + int(0.27 * SAMPLE_RATE)
+                if echo0 < n:
+                    echo = pluck[:max(0, n - echo0)] * 0.35
+                    bed[echo0:echo0 + echo.size] += echo
+        for start in np.arange(0, duration_s, 1.03):  # slow heartbeat under the score
+            s0 = int(start * SAMPLE_RATE)
+            if s0 >= n:
+                break
+            seg = t[s0:s0 + int(0.22 * SAMPLE_RATE)] - t[s0]
+            bed[s0:s0 + seg.size] += (np.sin(2 * np.pi * (48 + 60 * np.exp(-seg * 25)) * seg)
+                                      * np.exp(-seg * 18) * 0.5)
+        noise = np.convolve(rng.standard_normal(n), np.ones(31) / 31, mode="same")
+        bed += noise * 0.08 * (0.6 + 0.4 * np.sin(2 * np.pi * 0.13 * t))
     else:                 # legacy moods keep their pad, now locked to the same 124 BPM grid
         bed = bed + _rhythm_layer(n, t) * 0.55
     if duration_s > 1:  # 0.5s fade in/out so the bed never clicks on/off
         bed = bed * np.minimum(1.0, np.minimum(t / 0.5, np.maximum(0.0, duration_s - t) / 0.5))
     peak = float(np.abs(bed).max()) if bed.size else 0.0
     return (bed * (0.5 / peak) if peak > 0 else bed).astype(np.float32)
-
-
-def synth_foley(durations: list[float], climax_idx: int | None = None) -> np.ndarray:
-    """Varied panel-slam foley per beat (pitch/amp/burst rotate deterministically;
-    no repeating whoosh — there is no pip reveal any more), bigger climax crash."""
-    total = int(sum(durations) * SAMPLE_RATE)
-    out = np.zeros(total, dtype=np.float64)
-    rng = np.random.default_rng(11)
-    starts, cursor = [], 0.0
-    for d in durations:
-        starts.append(cursor); cursor += d
-    def add(at_s: float, wave: np.ndarray):
-        s0 = int(at_s * SAMPLE_RATE)
-        if 0 <= s0 < total:
-            end = min(total, s0 + len(wave)); out[s0:end] += wave[:end - s0]
-    tt = np.arange(int(0.22 * SAMPLE_RATE)) / SAMPLE_RATE
-    noise = int(0.05 * SAMPLE_RATE)
-    burst = rng.standard_normal(noise) * np.exp(-np.arange(noise) / (0.012 * SAMPLE_RATE))
-    amps = (0.65, 0.5, 0.8, 0.55, 0.7)
-    for i, start in enumerate(starts):
-        base_freq = 68 + (i * 37) % 48          # every slam pitched differently
-        thud = np.sin(2 * np.pi * (base_freq - 120 * tt) * tt) * np.exp(-tt * 22)
-        amp = 1.0 if i == climax_idx else amps[i % len(amps)]
-        add(start, thud * amp)
-        click = np.diff(np.pad(rng.standard_normal(int(0.03 * SAMPLE_RATE)), (1, 0)))  # shutter click
-        add(start, click * np.exp(-np.arange(len(click)) / (0.006 * SAMPLE_RATE)) * amp * 0.8)
-        if i % 2 == 0:                           # ink-brush burst only on alternate beats
-            add(start, burst * amp * 0.7)
-    if climax_idx is not None and 0 <= climax_idx < len(starts):
-        crash_t = np.arange(int(0.45 * SAMPLE_RATE)) / SAMPLE_RATE
-        add(starts[climax_idx], rng.standard_normal(len(crash_t)) * np.exp(-crash_t * 7) * 0.8)
-    return out.astype(np.float32)
 
 
 def _duck_gain(voice: np.ndarray, bed: np.ndarray, drop_db: float = BED_DB) -> float:
@@ -1489,28 +1506,20 @@ def _sidechain(bed: np.ndarray, voice: np.ndarray, strength: float = 0.55) -> np
     return bed * gain
 
 
-def _climax_index(clips: list[np.ndarray]) -> int | None:
-    if not clips:
-        return None
-    return int(np.argmax([float(np.sqrt(np.mean(c.astype(np.float64) ** 2))) if c.size else 0 for c in clips]))
-
-
 def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[float]]:
-    """Mandatory mix: voice + ducked mood bed (-26dB) + beat foley. Never dry VO."""
+    """Mandatory mix: voice + ducked mood bed (-26dB). Never dry VO. No beat-change foley."""
     voice, durations = build_track(clips)
     n = int(sum(durations) * SAMPLE_RATE)
     voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
     if not float(np.abs(voice).max(initial=0)):
-        raise RuntimeError("build_mix: voice track is silent — refusing to ship foley/bed only")
+        raise RuntimeError("build_mix: voice track is silent — refusing to ship bed only")
     bed = synth_bed(mood, n / SAMPLE_RATE)
     bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)  # synth_bed(s) can be 1 sample short
-    foley = synth_foley(durations, _climax_index(clips))
-    foley = np.pad(foley, (0, max(0, n - len(foley))))[:n].astype(np.float64)
     bed_sc = _sidechain(bed, voice)  # duck under speech, swell in the 0.3s pauses
     gain = _duck_gain(voice, bed_sc)
     if gain <= 0:
         raise RuntimeError("build_mix: ducking gain is zero (silent voice or bed)")
-    mixed = voice + bed_sc * gain + foley * 0.6
+    mixed = voice + bed_sc * gain
     _rms = lambda x: float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0  # noqa: E731
     measured_db = 20 * np.log10((_rms(bed_sc * gain) + 1e-12) / (_rms(voice) + 1e-12))
     log.info("mix measured: bed %.1fdB under speech (target %.1fdB, sidechained)", measured_db, BED_DB)
@@ -2242,8 +2251,8 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
     # default path forwards the per-script map; injected 2-arg test doubles keep working
     clips = tts_fn(texts, voice) if tts_fn else narrate(texts, voice, plan.tts_pronunciation_map)
     preset = genre_preset(plan.genre, plan.title)
-    track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked bed + foley
-    log.info("mix: genre=%s spot=%s particles=%s mood=%s (+ foley)",
+    track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked mood bed
+    log.info("mix: genre=%s spot=%s particles=%s mood=%s",
              preset["genre"], preset["spot"], preset["particles"], preset["mood"])
     render_video(plan, frames, track, durations, out)
     log.info("rendered %s (%.1fs)", out, sum(durations))

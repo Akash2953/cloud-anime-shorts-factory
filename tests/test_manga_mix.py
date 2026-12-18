@@ -56,17 +56,8 @@ class TestAudioMix(unittest.TestCase):
         db = 20 * np.log10((_rms(bed * gain) + 1e-12) / (_rms(voice) + 1e-12))
         self.assertTrue(-21 <= db <= -18, db)  # theory mix target -19.5dB
 
-    def test_foley_spikes_at_beat_starts(self):
-        durations = [1.0, 1.0, 1.0]
-        foley = factory.synth_foley(durations, climax_idx=1)
-        sr = factory.SAMPLE_RATE
-        for start in (0.0, 1.0, 2.0):
-            seg = foley[int(start * sr):int(start * sr) + sr // 10]
-            self.assertGreater(_rms(seg), 0.05, start)
-        quiet = foley[int(0.8 * sr):int(0.9 * sr)]  # between slam and midpoint whoosh tail
-        climax = _rms(foley[sr:sr + sr // 10])
-        normal = _rms(foley[sr // 10:2 * sr // 10])
-        self.assertGreater(climax, normal)
+    def test_no_beat_foley_generator(self):
+        self.assertFalse(hasattr(factory, "synth_foley"))  # beat-change sound removed
 
     def test_build_mix_never_silent_and_voice_present(self):
         clips = [np.sin(np.arange(factory.SAMPLE_RATE // 2) / factory.SAMPLE_RATE * 220).astype(np.float32) * 0.3] * 2

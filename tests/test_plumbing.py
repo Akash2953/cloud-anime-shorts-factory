@@ -410,10 +410,8 @@ class TestBedsAndInk(unittest.TestCase):
         voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
         bed = factory.synth_bed("synth", n / factory.SAMPLE_RATE)
         bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)
-        foley = factory.synth_foley(d2, factory._climax_index(clips))
-        foley = np.pad(foley, (0, max(0, n - len(foley))))[:n].astype(np.float64)
         bed_sc = factory._sidechain(bed, voice)
-        expected = voice + bed_sc * factory._duck_gain(voice, bed_sc) + foley * 0.6
+        expected = voice + bed_sc * factory._duck_gain(voice, bed_sc)  # no beat foley
         expected = np.tanh(expected * 1.15) * 0.89  # soft limiter
         np.testing.assert_allclose(mixed, expected.astype(np.float32), atol=1e-6)
 

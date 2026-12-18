@@ -5,8 +5,9 @@
 - Source: `reddit_theories.py` fetches the configured subreddits (`SUBREDDITS = ["Jujutsushi"]`,
   expandable — OnePiece, BlackClover, DrStone, ChainsawMan, ShingekiNoKyojin, Naruto, …; override
   with `REDDIT_SUBREDDITS`) via public top.json with proper User-Agent, filters high-upvote
-  canon-contradiction lore (skips memes, fanart, shipping, tier-lists, what-ifs), dedupes via
-  `data/used_theories.json`, falls back to a curated theory bank when Reddit is down/403.
+  canon-contradiction lore (skips memes, fanart, shipping, tier-lists, what-ifs), dedupes by id
+  and normalized topic key across `data/used_theories.json` + `state.json` titles, never repeats
+  a topic, and falls back to a 24-topic curated bank when Reddit is down/403.
 - The script LLM returns a structured `visual_subject` {anime_title, character_name,
   character_visual_spec} for ANY series; Beat 1 is injected as
   "Original seinen manga illustration of {character_name} from {anime_title}, {character_visual_spec}"
@@ -75,7 +76,8 @@
   `tts_pronunciation_map` for its proper nouns, merged over the base dictionary
   (Gege→Geh-geh, Mahito→Mah-hee-toh, Mechamaru→Meh-kah-mah-roo, Kokichi→Koh-kee-chee, Muta→Moo-tah,
   Shibuya→Shee-boo-yah, Kenjaku→Ken-jah-koo, Gojo→Goh-joh, Sukuna→Soo-koo-nah, Luffy→Loo-fee, …).
-  Delivery: Kokoro speed 1.2 with 0.12s inter-beat pauses (target 160–175 WPM; speed 1.0 + 0.3s
-  pauses measured ~125 WPM).
-- Audio: rhythmic 124 BPM dark synth/taiko bed at −19.5 dB under voice RMS with envelope sidechain
-  ducking, synthesized panel-snap/shutter-click/taiko-thud SFX on every reveal, soft limiter.
+  Delivery: deep mystery narrator (`Mystery` → `bm_george` / Edge `en-GB-RyanNeural`, mature
+  `af_nicole` for female), calm ominous storyteller tone, Kokoro speed 1.1 with 0.12s pauses.
+- Audio: D-minor mystery score (low drone, dark pad, sparse celesta motif with echo, slow
+  heartbeat) at −19.5 dB under voice RMS with envelope sidechain ducking, soft limiter.
+  No beat-change foley / taiko grid on theory shorts.
