@@ -103,5 +103,128 @@ class TestPlannerWiring(unittest.TestCase):
         factory.enforce_gate(strong, score_script(strong))  # no raise
 
 
+
+
+class TestAuditUpgrades(unittest.TestCase):
+    def test_clean_text_catches_dangling_truncation_and_bad_punct(self):
+        from story_scorer import clean_text_issues
+        bad_beats = [
+            "During the Shinjuku Showdown, the heavy stone wheel turned once for every.",
+            "It only needed to take a hit once to find the absolute.",
+            "It remembered  .",
+        ]
+        issues = clean_text_issues("Why Did Mahoraga's Wheel Keep Turning?", bad_beats)
+        self.assertGreaterEqual(len(issues), 3, issues)
+
+    def test_improve_plan_never_chops_13_word_beat_or_pads_spaces(self):
+        beats = [
+            "You read Mahoraga's wheel backwards during Shinjuku.",
+            "Every time Gojo landed a hit, the eight-handled dharma wheel clicked forward once.",
+            "It was running a live countdown.",
+            "Did Gege plan Mahoraga's wheel from Chapter 1, or is this a reach?",
+        ]
+        p = _plan("Why Did Mahoraga's Wheel Keep Turning?", beats)
+        cfg = factory.Config(plan_candidates=1)
+        out_plan, _ = factory.improve_plan(cfg, gen_fn=lambda prompt, temp: p)
+        self.assertEqual(out_plan.shots[1].narration, beats[1])
+        self.assertNotIn(" .", out_plan.shots[2].narration)
+
+    def test_render_from_plan_offline_roundtrip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plan = _plan(STRONG_TITLE, STRONG_BEATS[:4])
+            plan_path = factory.save_plan(plan, tmp / "plan.json")
+            out_mp4 = tmp / "offline.mp4"
+            factory.render_from_plan(
+                plan_path,
+                frames_dir=tmp / "frames",
+                out=out_mp4,
+                tts_backend="synthetic",
+                size=(270, 480),
+                fps=8,
+                foley=True,
+            )
+            self.assertTrue(out_mp4.exists() and out_mp4.stat().st_size > 1000)
+
+
+class TestOfflinePlanInputs(unittest.TestCase):
+    def test_load_plan_rejects_malformed_and_unsupported_plans(self):
+        import json
+        import tempfile
+
+        valid_shots = [{"narration": f"Beat {i} ends."} for i in range(3)]
+        cases = [
+            [],
+            {"title": " ", "shots": valid_shots},
+            {"title": "Valid", "shots": [None, *valid_shots]},
+            {"title": "Valid", "shots": valid_shots * 7},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "bad-plan.json"
+            for data in cases:
+                with self.subTest(data=data):
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        factory.load_plan(path)
+
+    def test_missing_voice_wav_fails_instead_of_falling_back(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plan_path = factory.save_plan(_plan(STRONG_TITLE, STRONG_BEATS[:4]), tmp / "plan.json")
+            with mock.patch.object(factory, "_procedural_fallback_frames", return_value=[tmp / "frame.png"] * 4), \
+                    mock.patch.object(factory, "build_mix", return_value=(factory.np.zeros(1), [1.0] * 4)), \
+                    mock.patch.object(factory, "render_video"):
+                with self.assertRaises(FileNotFoundError):
+                    factory.render_from_plan(
+                        plan_path,
+                        frames_dir=tmp / "frames",
+                        voice_wav=tmp / "missing.wav",
+                        tts_backend="synthetic",
+                    )
+
+    def test_render_from_plan_preserves_voice_override(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plan_path = factory.save_plan(_plan(STRONG_TITLE, STRONG_BEATS[:4]), tmp / "plan.json")
+            selected_voices = []
+
+            def fake_narrate(beats, voice, pronunciation_map):
+                selected_voices.append(voice)
+                return []
+
+            with mock.patch.object(factory, "_procedural_fallback_frames", return_value=[tmp / "frame.png"] * 4), \
+                    mock.patch.object(factory, "load_config", return_value=factory.Config()), \
+                    mock.patch.object(factory, "voice_for_plan", return_value="default-voice"), \
+                    mock.patch.object(factory, "narrate", side_effect=fake_narrate), \
+                    mock.patch.object(factory, "build_mix", return_value=(factory.np.zeros(1), [1.0] * 4)), \
+                    mock.patch.object(factory, "render_video"):
+                factory.render_from_plan(
+                    plan_path,
+                    frames_dir=tmp / "frames",
+                    tts_backend="edge",
+                    voice="chosen-voice",
+                )
+            self.assertEqual(selected_voices, ["chosen-voice"])
+
+    def test_cli_forwards_voice_override(self):
+        import runpy
+        import sys
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(factory, "render_from_plan") as render, \
+                    mock.patch.object(sys, "argv", ["main.py", "--from-plan", f"{d}/plan.json", "--voice", "chosen-voice"]):
+                runpy.run_path(str(Path(__file__).resolve().parent.parent / "main.py"), run_name="__main__")
+            self.assertEqual(render.call_args.kwargs["voice"], "chosen-voice")
+
+
 if __name__ == "__main__":
     unittest.main()

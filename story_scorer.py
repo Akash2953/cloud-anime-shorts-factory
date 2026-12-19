@@ -75,7 +75,7 @@ WPM = 165                      # measured narrator pace (~2.75 words/sec)
 WORDS_PER_SEC = WPM / 60
 TARGET_SECONDS = (36.0, 48.0)  # theory band 95-115 words spoken (~35-42s) + inter-beat pauses
 TARGET_BEATS = (9, 12)
-MAX_BEAT_SECONDS = 4.5         # ~12 words/beat
+MAX_BEAT_SECONDS = 5.8         # ~16 words/beat (prevents mid-clause truncation)
 
 STOP = {"the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "at", "for",
         "with", "was", "were", "is", "are", "it", "its", "she", "he", "her", "his",
@@ -183,7 +183,7 @@ def _pacing(beats: list[str]) -> tuple[int, str, str]:
     if long_beats:
         score -= min(32, 8 * len(long_beats))
         notes.append(f"beat(s) {','.join(map(str, long_beats))} exceed {MAX_BEAT_SECONDS}s spoken")
-        hints.append("split beats over 4.5s (~12 words) into shorter beats")
+        hints.append("split beats over 5.8s (~16 words) into shorter complete sentences")
     if not (_content_words(beats[0]) & _content_words(beats[-1])):
         score -= 15; notes.append("final beat shares no content word with beat 1 (no replay loop)"); hints.append("echo a beat-1 content word in the final beat to close the loop")
     filler = []
@@ -199,7 +199,7 @@ def _pacing(beats: list[str]) -> tuple[int, str, str]:
         notes.append(f"disconnected filler beat(s) {','.join(map(str, filler))} (<=2 words, no story link)")
         filler_hint = "replace filler fragments with real story beats that cause the next beat"
         hints.append(filler_hint)
-    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", filler_hint or (hints[0] if hints else "keep runtime 36-48s and beats under 4.5s")
+    return _clamp(score), "; ".join(notes) or "runtime and beat lengths in band, loop closes", filler_hint or (hints[0] if hints else "keep runtime 36-48s and beats under 5.8s")
 
 
 def _burstiness(beats: list[str]) -> tuple[int, str, str]:
@@ -268,13 +268,28 @@ def _lev(a: str, b: str) -> int:
     return prev[len(b)]
 
 
+_DANGLING_END = {
+    "the", "a", "an", "of", "to", "for", "with", "in", "on", "at", "by", "from", "into",
+    "and", "but", "or", "nor", "every", "each", "some", "any", "previous", "absolute",
+    "their", "his", "her", "its", "my", "your", "our", "that", "this", "these", "those",
+    "very", "most", "such", "another", "other", "whether", "because", "although", "while",
+}
+
+
 def clean_text_issues(title: str, beats: list[str]) -> list[str]:
     """Deterministic spell/clean-text check: duplicate words, triple letters,
-    and the same proper name spelled two ways (e.g. Shiibuya vs Shibuya)."""
+    dangling mid-clause truncations, malformed punctuation, and proper names spelled two ways."""
     issues: list[str] = []
     all_text = [title or ""] + list(beats or [])
     names: set[str] = set()
-    for text in all_text:
+    for idx, text in enumerate(all_text):
+        raw = str(text or "")
+        if idx > 0:  # beats only
+            if re.search(r"\s+[.,!?]|,\.|\.,", raw):
+                issues.append(f"malformed punctuation in beat {idx}")
+            toks_end = _words(raw)
+            if toks_end and toks_end[-1].lower() in _DANGLING_END:
+                issues.append(f"truncated/dangling beat {idx} ending on {toks_end[-1]!r}")
         words = _words(text)
         for i in range(1, len(words)):
             if words[i].lower() == words[i - 1].lower() and len(words[i]) > 2:

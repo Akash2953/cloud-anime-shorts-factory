@@ -38,8 +38,8 @@ from story_scorer import format_scorecard, score_script
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
-PAUSE_S = 0.12
-TTS_SPEED = 1.1  # Kokoro: 1.2x sounded rushed/robotic to listeners; 1.1x ≈ 140-150 WPM with 0.12s pauses
+PAUSE_S = 0.13
+TTS_SPEED = 1.08  # Kokoro: 1.2x sounded rushed/robotic to listeners; 1.1x ≈ 140-150 WPM with 0.12s pauses
 W, H, FPS = 1080, 1920, 30
 VERMILION_HEX, VERMILION = "#DA291C", (218, 41, 28)   # flat unshaded spot, theory pivot spec
 INK_101012 = (16, 16, 18)                             # 1-bit G-pen ink after halftone snap
@@ -367,11 +367,11 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 "Why Did [Character] [Contradict Canon Detail]?", or
 "What Was [Character]'s Real [Power/Identity] Before [Event]?".
 5 spoken groups mapped onto exactly {n} shots in this order:
-  Beat 1 (0-3.5s): direct-address open loop in 9-11 words, exactly this shape:
-  "You missed why [Subject] was never [Canon Assumption] in Chapter [N]?" (drop the
-  "in Chapter [N]" only when the source names no chapter; always keep the "?" and a
-  why/how curiosity word). NEVER a bare declarative claim ("Sukuna was never one
-  person.") — those score WEAK on ADDRESS/CURIOSITY floors in the yt hook scorer.
+  Beat 1 (0-3.5s): natural, punchy direct-address or contradiction hook in 6-11 words
+  that confirms the title subject and names a tension word or digit chapter (e.g.
+  "You read Mahoraga's wheel backwards in Shinjuku." or "Every fan missed what Chapter 79
+  actually proved about Mahito."). NEVER force awkward synthetic question grammar like
+  "You missed why X was never Y?" — write natural spoken English.
   Beat 2 (3.2-13s): the specific canon evidence everyone missed (digit chapter, named place/scene).
   Beat 3 (13-24.5s): the Reddit theory's core deduction as punchy spoken lore grounded in the
   thread's actual chapter facts — never essay-outline filler (ban "Step one:", "Step two:",
@@ -404,19 +404,17 @@ DISTINCT composition. tts_pronunciation_map: return a hyphenated respelling for 
 proper noun spoken in the narration (TTS only; on-screen text keeps normal spelling).
 Exactly {n} shots, every beat directly causing the next (because/then) — NEVER insert
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.") to vary length.
-HARD RULE: every beat is 4-12 words, no exceptions, and shot 1 is 9-11 words.
-WORD BUDGET (hard): for 12 shots use exactly these per-shot targets —
-[10, 9, 9, 9, 8, 9, 6, 9, 5, 10, 9, 12] words (total 105), counting each beat as you
-write it; group targets: beat1 ~10, beat2 ~26 (shots 2-3), beat3 ~30 (shots 4-6),
-beat4 ~32 (shots 7-10, last three are the punchlines), beat5 ~11 (shots 11-12).
-For a different shot count keep 4-12 words/shot and a total of 95-115 words.
-Beat 4's three punchlines are 4-6 words each but still carry subject+action.
+HARD RULE: every beat MUST be a complete, grammatically finished sentence of 5-16 words
+(NEVER chop a sentence mid-clause to hit a word count, and NEVER pad with 1-2 word filler
+fragments like "It remembered." or "They split."). Total script: 95-120 spoken words.
+Group targets for 12 shots: Beat 1 (shot 1, 6-11w), Beat 2 (shots 2-3, ~24w),
+Beat 3 (shots 4-6, ~34w), Beat 4 (shots 7-10, ~30w; shots 8-10 are 4-8w punchlines with
+subject+verb), Beat 5 (shots 11-12, ~18w closing debate trigger).
 Include at least 5 concrete markers in total:
 digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named places.
-Shot 1 (9-11 words) uses the "You missed why...?" shape: "you" + a why/how curiosity word
-in its first 4 words, a tension word (never, missing, wrong, impossible...) or digit chapter
-within its first 8 words, names the title subject, ends with "?", and never opens with
-weather, scenery or "once upon a time". The final beat repeats a content word from beat 1.
+Shot 1 (6-11 words) opens mid-tension with a tension word (never, backwards, missing, wrong,
+impossible...) or digit chapter within its first 8 words, confirms the title subject, and
+never opens with weather, scenery, or a greeting. The final beat repeats a content word from beat 1.
 Lock ONE point of view (all I/my or all she/he) across every beat — the Beat-1 "You missed
 why...?" address is not a POV switch. End on the debate trigger.
 Use natural contractions (don't, can't, didn't, couldn't, won't, I'd)
@@ -748,20 +746,14 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
         if used_keys and topic_key_fn and topic_key_fn(plan.title) in used_keys:
             log.warning("candidate %r reuses a published topic — rejected", plan.title)
             return None
-        # Normalize narration lengths: truncate each beat to 4-12 words, single sentence
+        # Clean whitespace/punctuation without ever chopping sentences mid-clause or padding blanks
         for shot in plan.shots:
             if shot.narration:
-                # Take first sentence only, then truncate to 4-12 words
-                first_sentence = shot.narration.split('.')[0] if '.' in shot.narration else shot.narration
-                words = first_sentence.split()
-                if len(words) > 12:
-                    words = words[:12]
-                elif len(words) < 4:
-                    words = words + [''] * (4 - len(words))  # pad minimally
-                shot.narration = ' '.join(words)
-                # Ensure trailing period for sentence-like output
-                if not shot.narration.endswith(('.', '!', '?')):
-                    shot.narration += '.'
+                cleaned = re.sub(r"\s+", " ", shot.narration).strip()
+                cleaned = re.sub(r"\s+([.,!?])", r"\1", cleaned)
+                if cleaned and cleaned[-1] not in ".!?":
+                    cleaned += "."
+                shot.narration = cleaned
         s = score_script(plan)
         if best_score is None or _rank(s) > _rank(best_score):
             best_plan, best_score = plan, s
@@ -1517,8 +1509,70 @@ def _sidechain(bed: np.ndarray, voice: np.ndarray, strength: float = 0.55) -> np
     return bed * gain
 
 
-def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[float]]:
-    """Mandatory mix: voice + ducked mood bed (-26dB). Never dry VO. No beat-change foley."""
+def _koma_foley_track(durations: list[float], total_samples: int) -> np.ndarray:
+    """KOMA ONE procedural foley (ported from mix.py): ink-brush wipe 0.08s before panel cuts,
+    low impact thump on section cuts, AF-lock double ping on opener, mechanical shutter on climax."""
+    out = np.zeros(total_samples, dtype=np.float64)
+    sr = SAMPLE_RATE
+    rng = np.random.default_rng(7)
+
+    def _add(sig: np.ndarray, t_s: float, g: float) -> None:
+        i0 = max(0, int(t_s * sr))
+        i1 = min(total_samples, i0 + len(sig))
+        if i1 > i0:
+            out[i0:i1] += sig[:i1 - i0] * g
+
+    def _brush(d: float = 0.18) -> np.ndarray:
+        n = int(d * sr); tt = np.arange(n) / sr
+        nz = rng.standard_normal(n)
+        # simple 1-pole high-pass + envelope for crisp paper/ink brush
+        hp = np.diff(nz, prepend=0.0)
+        env = (np.sin(np.pi * tt / d) ** 1.5) * np.exp(-tt / 0.09)
+        x = hp * env
+        return x / (np.max(np.abs(x)) + 1e-9)
+
+    def _impact(d: float = 0.55) -> np.ndarray:
+        n = int(d * sr); tt = np.arange(n) / sr
+        freq = 36.0 + 115.0 * np.exp(-tt / 0.045)
+        body = np.sin(2 * np.pi * np.cumsum(freq) / sr) * np.exp(-tt / 0.18)
+        hit = rng.standard_normal(n) * np.exp(-tt / 0.03) * 0.35
+        x = np.tanh((body + hit) * 1.5)
+        return x / (np.max(np.abs(x)) + 1e-9)
+
+    def _shutter() -> np.ndarray:
+        d = 0.12; n = int(d * sr); x = np.zeros(n)
+        for dt, g in ((0.0, 1.0), (0.042, 0.72)):
+            s = int(dt * sr); m = min(int(0.028 * sr), n - s)
+            tt = np.arange(m) / sr
+            k = (np.diff(rng.standard_normal(m), prepend=0.0) * np.exp(-tt / 0.004)
+                 + np.sin(2 * np.pi * 2600 * tt) * np.exp(-tt / 0.003) * 0.35) * g
+            x[s:s + m] += k
+        return x / (np.max(np.abs(x)) + 1e-9)
+
+    def _ping() -> np.ndarray:
+        d = 0.065; n = int(d * sr); tt = np.arange(n) / sr
+        env = np.minimum(1.0, tt / 0.002) * np.minimum(1.0, (d - tt) / 0.012)
+        return np.sin(2 * np.pi * 3200 * tt) * env
+
+    n_beats = len(durations)
+    section_cuts = {0, n_beats // 2, max(0, n_beats - 2), max(0, n_beats - 1)}
+    t_cur = 0.0
+    _add(_shutter(), 0.02, 0.16)
+    _add(_ping(), 0.24, 0.07)
+    _add(_ping(), 0.33, 0.07)
+    for idx, dur in enumerate(durations):
+        if idx > 0:
+            _add(_brush(), max(0.0, t_cur - 0.08), 0.11)
+        if idx in section_cuts and idx > 0:
+            _add(_impact(), t_cur, 0.22)
+        if idx in (max(0, n_beats - 2), max(0, n_beats - 1)):
+            _add(_shutter(), t_cur + 0.02, 0.16)
+        t_cur += dur
+    return out
+
+
+def build_mix(clips: list[np.ndarray], mood: str, *, foley: bool = False) -> tuple[np.ndarray, list[float]]:
+    """Mandatory mix: voice + ducked mood bed (-19.5dB). Optional KOMA ONE procedural cut foley."""
     voice, durations = build_track(clips)
     n = int(sum(durations) * SAMPLE_RATE)
     voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
@@ -1526,14 +1580,16 @@ def build_mix(clips: list[np.ndarray], mood: str) -> tuple[np.ndarray, list[floa
         raise RuntimeError("build_mix: voice track is silent — refusing to ship bed only")
     bed = synth_bed(mood, n / SAMPLE_RATE)
     bed = np.pad(bed, (0, max(0, n - len(bed))))[:n].astype(np.float64)  # synth_bed(s) can be 1 sample short
-    bed_sc = _sidechain(bed, voice)  # duck under speech, swell in the 0.3s pauses
+    bed_sc = _sidechain(bed, voice)  # duck under speech, swell in the pauses
     gain = _duck_gain(voice, bed_sc)
     if gain <= 0:
         raise RuntimeError("build_mix: ducking gain is zero (silent voice or bed)")
     mixed = voice + bed_sc * gain
+    if foley:
+        mixed = mixed + _koma_foley_track(durations, n) * float(np.sqrt(np.mean(voice ** 2)) + 1e-6) * 2.2
     _rms = lambda x: float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0  # noqa: E731
     measured_db = 20 * np.log10((_rms(bed_sc * gain) + 1e-12) / (_rms(voice) + 1e-12))
-    log.info("mix measured: bed %.1fdB under speech (target %.1fdB, sidechained)", measured_db, BED_DB)
+    log.info("mix measured: bed %.1fdB under speech (target %.1fdB, sidechained, foley=%s)", measured_db, BED_DB, foley)
     mixed = np.tanh(mixed * 1.15) * 0.89  # soft limiter: glue peaks, never clip
     return mixed.astype(np.float32), durations
 
@@ -1708,31 +1764,40 @@ def _beat_weights(plan: Plan) -> list[int]:
     return weights
 
 
-def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple, scale: float = 1.0) -> None:
-    """Vertical katakana SFX at the panel's right edge: spot fill, white outline.
-    `scale` animates the slam-pop (1.6→1.0 overshoot in the caller). Falls back
-    to a Latin SFX word if no kana-capable font is installed."""
+def _draw_sfx(draw: ImageDraw.ImageDraw, word: str, rect: tuple, spot: tuple,
+              scale: float = 1.0, boil_seed: int = 0) -> None:
+    """Vertical katakana SFX at the panel's right edge: 3-layer ink/paper/spot stroke
+    with 12fps boiling jitter (STYLE.md §4). `scale` animates the 1.6->1.0 slam-pop."""
     x0, y0, x1, y1 = rect
     font, kana = _font_jp(max(30, int((x1 - x0) // 7 * scale)))
     fs = font.size if hasattr(font, "size") else 40
-    max_fs = max(16, (y1 - y0 - 24) // max(1, len(word)))  # clamp inside the panel (STYLE safe margins)
+    max_fs = max(16, (y1 - y0 - 24) // max(1, len(word)))
     if fs > max_fs:
         font, kana = _font_jp(max_fs)
         fs = font.size if hasattr(font, "size") else max_fs
+    r = random.Random(boil_seed * 9973 + 17)
+    o_ink = max(4, fs // 12)
+    o_pap = max(2, fs // 20)
+
+    def _stamp(px: float, py: float, ch: str) -> None:
+        jx = r.uniform(-2.0, 2.0) if boil_seed else 0.0
+        jy = r.uniform(-2.0, 2.0) if boil_seed else 0.0
+        for dx, dy in ((o_ink, 0), (-o_ink, 0), (0, o_ink), (0, -o_ink),
+                       (o_ink, o_ink), (-o_ink, -o_ink), (o_ink, -o_ink), (-o_ink, o_ink)):
+            draw.text((px + jx + dx, py + jy + dy), ch, font=font, fill=INK)
+        for dx, dy in ((o_pap, 0), (-o_pap, 0), (0, o_pap), (0, -o_pap)):
+            draw.text((px + jx + dx, py + jy + dy), ch, font=font, fill=PAPER_CREAM)
+        draw.text((px + jx, py + jy), ch, font=font, fill=spot)
+
     if not kana:
         word = SFX_LATIN[SFX_WORDS.index(word)] if word in SFX_WORDS else word
         tw = draw.textlength(word, font=font)
-        pos = (x1 - tw - 14, y0 + 14)
-        for dx, dy in ((3, 0), (-3, 0), (0, 3), (0, -3)):
-            draw.text((pos[0] + dx, pos[1] + dy), word, font=font, fill=(255, 255, 255))
-        draw.text(pos, word, font=font, fill=spot)
+        _stamp(x1 - tw - 14, y0 + 14, word)
         return
     x = x1 - fs - 16
     y = y0 + 16
     for ch in word:
-        for dx, dy in ((3, 0), (-3, 0), (0, 3), (0, -3)):
-            draw.text((x + dx, y + dy), ch, font=font, fill=(255, 255, 255))
-        draw.text((x, y), ch, font=font, fill=spot)
+        _stamp(x, y, ch)
         y += int(fs * 1.12)
 
 
@@ -1923,27 +1988,51 @@ def _af_brackets(draw: ImageDraw.ImageDraw, rect: tuple, spot: tuple) -> None:
         draw.line([(cx, cy), (cx, cy + sy * arm)], fill=col, width=4)
 
 
-def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: int) -> None:
-    """Bold 2-4 word caption on a crisp ink box (audit safe zone y1150-1380 at 1080x1920);
-    final (punch) word in vermilion. Never white-stroked text over dark art."""
-    words = text.upper().strip(".,!?").split()[:4]
+def _caption_chunks(text: str, chunk_size: int = 4) -> list[list[str]]:
+    """Split a spoken beat into balanced 3-4 word chunks so the entire line is captioned."""
+    punct = ".,!?;:\"'"
+    words = [w.strip(punct) for w in text.upper().split() if w.strip(punct)]
     if not words:
+        return []
+    if len(words) <= chunk_size:
+        return [words]
+    n_chunks = max(2, (len(words) + chunk_size - 1) // chunk_size)
+    base, rem = divmod(len(words), n_chunks)
+    chunks, idx = [], 0
+    for c in range(n_chunks):
+        step = base + (1 if c < rem else 0)
+        chunks.append(words[idx:idx + step])
+        idx += step
+    return chunks
+
+
+def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: int,
+                    progress: float = 0.0, spot: tuple = VERMILION) -> None:
+    """Progressive 3-4 word caption chunks on a crisp ink box with offset spot shadow
+    (audit safe zone y1150-1380 at 1080x1920); punch word in vermilion."""
+    chunks = _caption_chunks(text, chunk_size=4)
+    if not chunks:
         return
-    size = max(18, int(Hd * 0.030))
+    ci = min(len(chunks) - 1, max(0, int(progress * len(chunks))))
+    words = chunks[ci]
+    size = max(18, int(Hd * 0.032))
     font = _font(size)
     txt = " ".join(words)
-    while size > 12 and draw.textlength(txt, font=font) > Wd * 0.86:
+    while size > 12 and draw.textlength(txt, font=font) > Wd * 0.84:
         size -= 3; font = _font(size)
     tw = draw.textlength(txt, font=font)
     x = (Wd - tw) / 2
-    pad_x, pad_y = max(8, size // 2), max(5, size // 4)
+    pad_x, pad_y = max(10, size // 2), max(6, size // 4)
     font_h = font.size if hasattr(font, "size") else size
-    draw.rectangle([x - pad_x, y - pad_y, x + tw + pad_x, y + font_h + pad_y], fill=INK)
+    sh = max(3, int(Wd * 5 / 1080))
+    # offset spot shadow + crisp ink box (STYLE.md narration box feel)
+    draw.rectangle([x - pad_x + sh, y - pad_y + sh, x + tw + pad_x + sh, y + font_h + pad_y + sh], fill=spot)
+    draw.rectangle([x - pad_x, y - pad_y, x + tw + pad_x, y + font_h + pad_y], fill=INK, outline=PAPER_CREAM, width=max(1, sh // 2))
     punch_i = next((j for j in range(len(words) - 1, -1, -1)
-                    if words[j] not in {"THE", "A", "AN", "OF", "TO", "IN", "ON"}), len(words) - 1)
+                    if words[j] not in {"THE", "A", "AN", "OF", "TO", "IN", "ON", "FOR", "AND", "OR", "IT", "IS"}), len(words) - 1)
     px = x
     for j, word in enumerate(words):
-        draw.text((px, y), word, font=font, fill=VERMILION if j == punch_i else (255, 255, 255))
+        draw.text((px, y), word, font=font, fill=spot if j == punch_i else (255, 255, 255))
         px += draw.textlength(word + " ", font=font)
 
 
@@ -1959,6 +2048,75 @@ def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -
                (y0 + y1 - (font.size if hasattr(font, "size") else size)) / 2),
               text, font=font, fill=(255, 255, 255))
 
+
+
+_GRAIN_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _paper_grain(Wd: int, Hd: int) -> np.ndarray:
+    """Subtle 2.5% warm paper grain (STYLE.md §2, stays within ±5 RGB of PAPER)."""
+    key = (Wd, Hd)
+    if key not in _GRAIN_CACHE:
+        rng = np.random.default_rng(57)
+        tile = rng.integers(-5, 6, size=(min(256, Hd), min(256, Wd), 1), dtype=np.int16)
+        rep_y = (Hd + tile.shape[0] - 1) // tile.shape[0]
+        rep_x = (Wd + tile.shape[1] - 1) // tile.shape[1]
+        _GRAIN_CACHE[key] = np.tile(tile, (rep_y, rep_x, 3))[:Hd, :Wd, :]
+    return _GRAIN_CACHE[key]
+
+
+def _panel_polygon(rect: tuple[int, int, int, int], kind: str, i: int) -> list[tuple[int, int]]:
+    """True 1-4 degree slanted manga panel polygon for slanted panels (STYLE.md §2)."""
+    x0, y0, x1, y1 = rect
+    if kind != "slanted":
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    slant = max(4, min(28, int((y1 - y0) * 0.045)))
+    if i % 2 == 0:
+        return [(x0, y0 + slant), (x1, y0), (x1, y1 - slant), (x0, y1)]
+    return [(x0, y0), (x1, y0 + slant), (x1, y1), (x0, y1 - slant)]
+
+
+def _draw_shutter_iris(frame: Image.Image, rect: tuple[int, int, int, int],
+                       prog: float, spot: tuple, bw: int) -> None:
+    """7-blade animated dark shutter iris clipped inside rect (KOMA ONE S_intro)."""
+    x0, y0, x1, y1 = rect
+    rw, rh = max(1, x1 - x0), max(1, y1 - y0)
+    cx, cy = rw / 2, rh / 2
+    max_r = float(np.hypot(rw, rh)) * 0.65
+    # ease-out overshoot open
+    k = min(1.0, max(0.0, prog))
+    r = max_r * (1.0 - (1.0 - k) ** 3)
+    overlay = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rectangle([0, 0, rw, rh], fill=(INK_101012[0], INK_101012[1], INK_101012[2], 235))
+    n_blades = 7
+    rot = 0.4 + (1.0 - k) * 0.9
+    pts = [(cx + r * np.cos(rot + j * 2 * np.pi / n_blades),
+            cy + r * np.sin(rot + j * 2 * np.pi / n_blades)) for j in range(n_blades)]
+    if r > 4:
+        od.polygon(pts, fill=(0, 0, 0, 0))
+        od.polygon(pts, outline=(PAPER_CREAM[0], PAPER_CREAM[1], PAPER_CREAM[2], 140), width=max(2, bw // 2))
+    frame.paste(overlay, (x0, y0), overlay)
+    draw = ImageDraw.Draw(frame)
+    _af_brackets(draw, rect, spot)
+
+
+def _invert_impact_frame(frame: Image.Image, spot: tuple) -> Image.Image:
+    """2-frame KOMA ONE impact flash: invert paper & ink while preserving spot color."""
+    arr = np.asarray(frame).astype(np.int16)
+    is_spot = (np.abs(arr[:, :, 0] - spot[0]) + np.abs(arr[:, :, 1] - spot[1]) + np.abs(arr[:, :, 2] - spot[2])) < 90
+    inv = np.clip(255 - arr, 0, 255).astype(np.uint8)
+    inv[is_spot] = np.asarray(spot, dtype=np.uint8)
+    return Image.fromarray(inv, mode="RGB")
+
+
+def _shake_offset(bt: float, amp: float, seed: int) -> tuple[int, int]:
+    """Exponentially decaying camera beat-shake (tau=0.07s, STYLE.md §5)."""
+    if bt <= 0.0 or bt > 0.24 or amp <= 0:
+        return (0, 0)
+    decay = float(np.exp(-bt / 0.07))
+    r = random.Random(seed * 31337 + int(bt * 60))
+    return (int(round(r.uniform(-1, 1) * amp * decay)), int(round(r.uniform(-1, 1) * amp * decay)))
 
 def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: list[float],
                  out: Path, size: tuple[int, int] = (W, H), fps: int = FPS) -> Path:
@@ -1988,7 +2146,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     card_h = int(Hd * 70 / 1920)  # flash card sits ABOVE the panel, inside the 0.08*Hd headroom
     hook_rect = (margin, safe_top, Wd - right_clear, safe_top + card_h)
     divider_y = int(Hd * 0.925)  # gutter just below the full-bleed panel floor (0.92*Hd)
-    bw = max(2, int(Wd * 4 / 1080))           # 4px ink border at 1080p
+    bw = max(2, int(Wd * 6 / 1080))           # 6px mitred ink border at 1080p (STYLE.md §2)
     hook_text = (plan.hook_card or _derive_hook_card(plan.shots)).upper()
     # Two passes, not one muxed pipe: ffmpeg -shortest with a stdin video input exits as soon as
     # the short WAV ends, racing the frame writer into a BrokenPipe on fast runners.
@@ -2045,14 +2203,20 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     draw = ImageDraw.Draw(frame)
                     vw = max(1, int(rw * reveal))
                     cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))
-                    frame.paste(ink.crop((cx_off + rw - vw, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh)),
-                                (x1 - vw, y0))
-                    draw = ImageDraw.Draw(frame)
-                    draw.rectangle([x1 - vw - bw, y0 - bw, x1 + bw, y1 + bw], outline=INK, width=bw)
+                    patch = ink.crop((cx_off + rw - vw, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh))
+                    if kind == "slanted" and reveal >= 0.99:
+                        poly = _panel_polygon(rect, kind, i + pi_)
+                        mask = Image.new("L", (rw, rh), 0)
+                        ImageDraw.Draw(mask).polygon([(px - x0, py - y0) for px, py in poly], fill=255)
+                        frame.paste(patch, (x0, y0), mask)
+                        draw = ImageDraw.Draw(frame)
+                        draw.polygon(poly, outline=INK, width=bw)
+                    else:
+                        frame.paste(patch, (x1 - vw, y0))
+                        draw = ImageDraw.Draw(frame)
+                        draw.rectangle([x1 - vw - bw, y0 - bw, x1 + bw, y1 + bw], outline=INK, width=bw)
                     if kind == "spotlight":  # circular spotlight panel
                         draw.ellipse(rect, outline=VERMILION, width=max(4, bw * 2))
-                    if kind == "slanted":  # diagonal manga gutter across the panel top
-                        draw.line([(x0, y0 + int(rh * 0.18)), (x1, y0)], fill=INK, width=bw * 2)
                     if pi_ == 0 and kind in ("hero", "eyestrip", "page_right") and reveal >= 1.0:
                         _af_brackets(draw, rect, spot)
                     if kind == "impact":  # burst split: panel subdivides as the beat progresses
@@ -2069,21 +2233,17 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 main_rect = prepared[0][1]
                 _particles(draw, preset["particles"], spot, main_rect, f, i + 1)
                 sfx = _sfx_for(i, len(plan.shots))
-                if sfx:  # slam-pop: 1.6x -> 1.0x overshoot in first 0.24s of the beat
+                if sfx:  # slam-pop: 1.6x -> 1.0x overshoot + 12fps boil (STYLE.md §4)
                     bt = f / fps
                     pop = 1.6 - 0.6 * min(1.0, bt / 0.12) if bt < 0.12 else \
                         (1.08 - 0.08 * (bt - 0.12) / 0.12 if bt < 0.24 else 1.0)
-                    _draw_sfx(draw, sfx, main_rect, spot, scale=pop)
+                    _draw_sfx(draw, sfx, main_rect, spot, scale=pop, boil_seed=1 + int(bt * 12) + i * 31)
                 draw.rectangle([margin, divider_y, Wd - margin, divider_y + max(3, int(Hd * 0.008))],
                                fill=spot)  # spot divider bar (UI only)
-                if i == 0 and f / fps < 0.45:  # hexagonal shutter iris + AF lock on the opener
-                    cx, cy = (main_rect[0] + main_rect[2]) // 2, (main_rect[1] + main_rect[3]) // 2
-                    rad = int(min(main_rect[2] - main_rect[0], main_rect[3] - main_rect[1]) * (0.25 + f / fps))
-                    pts = [(cx + int(rad * np.cos(a)), cy + int(rad * np.sin(a)))
-                           for a in np.radians(range(0, 360, 60))]
-                    draw.polygon(pts, outline=VERMILION, width=max(3, bw))
-                    _particles(draw, "ash", spot, main_rect, f, 99)  # floating paper specks
-                    _af_brackets(draw, main_rect, spot)
+                if i == 0 and f / fps < 0.42:  # 7-blade animated shutter iris inside main_rect (KOMA ONE)
+                    _draw_shutter_iris(frame, main_rect, (f / fps) / 0.42, spot, bw)
+                    draw = ImageDraw.Draw(frame)
+                    _particles(draw, "ash", spot, main_rect, f, 99)
                 if i == len(plan.shots) - 1 and f / fps < 0.3:  # book card-flip cheat (vermilion sweep)
                     fx = int(Wd * (0.15 + 0.7 * (f / fps) / 0.3))
                     draw.line([(fx, int(Hd * 0.12)), (fx, int(Hd * 0.50))], fill=VERMILION, width=max(4, bw * 2))
@@ -2109,14 +2269,24 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     th = bbox[3] - bbox[1]
                     draw.text(((ex0 + ex1 - tw) / 2, ey0 + max(0, ((ey1 - ey0) - th) // 2 - bbox[1])),
                               label, font=font_jp, fill=(255, 255, 255))
-                # impact title overlapping the opener hero (bold, on the page itself)
-                if i == 0:  # impact title ON the hero panel; lower caption resumes from beat 2
-                    _impact_caption(draw, plan.title, main_rect[3] - int(Hd * 0.055), Wd, Hd)
-                else:
-                    _impact_caption(draw, shot.narration, int(Hd * 0.62), Wd, Hd)  # audit safe zone y1150-1380 @1920
+                # progressive synced captions (every word of every beat, never clipped to 4 words)
+                cap_y = (main_rect[3] - int(Hd * 0.055)) if i == 0 else int(Hd * 0.62)
+                _impact_caption(draw, shot.narration, cap_y, Wd, Hd, progress=t, spot=spot)
                 _corner_tag(draw, _corner_tag_text(i, len(plan.shots)), main_rect)
                 if i == 0 and elapsed + f / fps < 1.8 and hook_text:  # frame-1 flash, 0.0-1.8s
                     _hook_card(draw, hook_text, hook_rect, spot)
+                # KOMA ONE impact flash (2f inverted on midpoint/climax cuts) + beat shake + paper grain
+                if fps >= 12 and i in (len(plan.shots) // 2, len(plan.shots) - 2) and i > 0 and f < 2:
+                    frame = _invert_impact_frame(frame, spot)
+                elif Wd >= 400 and (sfx or i in (len(plan.shots) // 2, len(plan.shots) - 2)):
+                    sx, sy = _shake_offset(f / fps, amp=max(4.0, Wd * 0.014), seed=i + 1)
+                    if sx or sy:
+                        shifted = Image.new("RGB", size, PAPER)
+                        shifted.paste(frame, (sx, sy))
+                        frame = shifted
+                if Wd >= 400:
+                    arr = np.clip(np.asarray(frame, dtype=np.int16) + _paper_grain(Wd, Hd), 0, 255).astype(np.uint8)
+                    frame = Image.fromarray(arr, mode="RGB")
                 proc.stdin.write(frame.tobytes())
             elapsed += dur
     except Exception as e:
@@ -2262,7 +2432,11 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
     # default path forwards the per-script map; injected 2-arg test doubles keep working
     clips = tts_fn(texts, voice) if tts_fn else narrate(texts, voice, plan.tts_pronunciation_map)
     preset = genre_preset(plan.genre, plan.title)
-    track, durations = build_mix(clips, preset["mood"])  # never dry VO: ducked mood bed
+    try:
+        save_plan(plan, frames_dir.parent / "plan.json")
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not save plan.json: %s", e)
+    track, durations = build_mix(clips, preset["mood"], foley=True)  # ducked mood bed + KOMA ONE foley
     log.info("mix: genre=%s spot=%s particles=%s mood=%s",
              preset["genre"], preset["spot"], preset["particles"], preset["mood"])
     render_video(plan, frames, track, durations, out)
@@ -2285,4 +2459,239 @@ def run(*, render_only: bool = False, plan_only: bool = False, cfg: Config | Non
                   vid, plan.title, e)
         raise
     log.info("uploaded https://youtu.be/%s", vid)
+    return out
+
+
+# ---------------------------------------------------------------- render-only (offline / cached plan)
+def save_plan(plan: Plan, path: Path) -> Path:
+    """Serialize a Plan to JSON so it can be re-rendered locally with --from-plan."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "title": plan.title,
+        "character": plan.character,
+        "genre": plan.genre,
+        "hook_card": plan.hook_card,
+        "protagonist_gender": plan.protagonist_gender,
+        "source_id": plan.source_id,
+        "visual_subject": plan.visual_subject,
+        "tts_pronunciation_map": plan.tts_pronunciation_map,
+        "shots": [
+            {"narration": s.narration, "image_prompt": s.image_prompt, "character": s.character}
+            for s in plan.shots
+        ],
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def load_plan(path: Path) -> Plan:
+    """Load a validated Plan previously written by save_plan() or hand-authored JSON."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"plan {path} must contain a JSON object")
+
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError(f"plan {path} must have a non-empty string title")
+
+    raw_shots = data.get("shots")
+    if not isinstance(raw_shots, list) or not 3 <= len(raw_shots) <= 20:
+        raise ValueError(f"plan {path} must contain between 3 and 20 shots")
+
+    shots = []
+    for i, shot in enumerate(raw_shots):
+        if not isinstance(shot, dict):
+            raise ValueError(f"plan {path} shot {i + 1} must be a JSON object")
+        narration = shot.get("narration")
+        if not isinstance(narration, str) or not narration.strip():
+            raise ValueError(f"plan {path} shot {i + 1} must have non-empty string narration")
+        image_prompt = shot.get("image_prompt", "manga panel")
+        character = shot.get("character", i == 0)
+        if not isinstance(image_prompt, str) or not isinstance(character, bool):
+            raise ValueError(f"plan {path} shot {i + 1} has invalid image_prompt or character type")
+        shots.append(Shot(narration.strip(), image_prompt.strip(), character))
+
+    optional_text = {
+        "character": "",
+        "genre": "Mystery",
+        "hook_card": "",
+        "protagonist_gender": "neutral",
+        "source_id": "",
+    }
+    for field in optional_text:
+        if field in data and not isinstance(data[field], str):
+            raise ValueError(f"plan {path} field {field!r} must be a string")
+    visual_subject = data.get("visual_subject")
+    pronunciation_map = data.get("tts_pronunciation_map")
+    if visual_subject is not None and not isinstance(visual_subject, dict):
+        raise ValueError(f"plan {path} field 'visual_subject' must be an object")
+    if pronunciation_map is not None and not isinstance(pronunciation_map, dict):
+        raise ValueError(f"plan {path} field 'tts_pronunciation_map' must be an object")
+
+    return Plan(
+        title=title.strip(),
+        character=data.get("character", "").strip(),
+        shots=shots,
+        genre=data.get("genre", "Mystery").strip() or "Mystery",
+        hook_card=data.get("hook_card", "").strip() or _derive_hook_card(shots),
+        protagonist_gender=data.get("protagonist_gender", "neutral").strip() or "neutral",
+        source_id=data.get("source_id", "").strip(),
+        visual_subject=visual_subject,
+        tts_pronunciation_map=pronunciation_map,
+    )
+
+
+def _split_voice_wav(wav_path: Path, beats: list[str]) -> list[np.ndarray]:
+    """Load a mono/stereo WAV, resample to SAMPLE_RATE, and split into per-beat clips.
+    Snaps beat boundaries to real silence gaps closest to cumulative word-length targets
+    so sentences never get cut mid-word and captions stay locked to narration."""
+    import soundfile as sf
+    data, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    if sr != SAMPLE_RATE:
+        new_len = int(round(len(data) * SAMPLE_RATE / sr))
+        x_old = np.linspace(0.0, 1.0, len(data))
+        x_new = np.linspace(0.0, 1.0, new_len)
+        data = np.interp(x_new, x_old, data).astype(np.float32)
+    trimmed = _trim_silence(data, margin_ms=50)
+    n_beats = len(beats)
+    if n_beats <= 1:
+        return [trimmed]
+    # Detect silence gaps >= 0.18s inside trimmed audio
+    win = int(SAMPLE_RATE * 0.02)
+    n_win = len(trimmed) // win
+    gap_mids: list[int] = []
+    if n_win > 0:
+        rms = np.sqrt(np.mean(trimmed[:n_win * win].reshape(n_win, win) ** 2, axis=1))
+        thresh = max(0.008, float(np.percentile(rms, 90)) * 0.08)
+        silent = rms <= thresh
+        in_gap, start = False, 0
+        for idx, s in enumerate(silent):
+            if s and not in_gap:
+                in_gap, start = True, idx
+            elif not s and in_gap:
+                in_gap = False
+                if (idx - start) >= 9 and start > 0:  # >= 180ms internal pause
+                    gap_mids.append(((start + idx) // 2) * win)
+    # Target cumulative proportions by spoken character length (more accurate than word count)
+    weights = [max(4, len(b.strip())) for b in beats]
+    total_w = float(sum(weights))
+    targets = []
+    acc = 0.0
+    for w in weights[:-1]:
+        acc += w
+        targets.append(int(round(len(trimmed) * (acc / total_w))))
+    # Snap each boundary to the best strictly-increasing silence gap via DP if enough gaps exist
+    if len(gap_mids) >= n_beats - 1:
+        k = n_beats - 1
+        m = len(gap_mids)
+        INF = 10**18
+        dp = [[INF] * m for _ in range(k)]
+        prev = [[-1] * m for _ in range(k)]
+        for j in range(m):
+            dp[0][j] = abs(gap_mids[j] - targets[0])
+        for i in range(1, k):
+            for j in range(i, m):
+                cost = abs(gap_mids[j] - targets[i])
+                best_p, best_v = -1, INF
+                for p in range(i - 1, j):
+                    if dp[i - 1][p] < best_v:
+                        best_v, best_p = dp[i - 1][p], p
+                dp[i][j] = best_v + cost
+                prev[i][j] = best_p
+        last_j = min(range(k - 1, m), key=lambda j: dp[k - 1][j])
+        cuts = [0] * k
+        cur = last_j
+        for i in range(k - 1, -1, -1):
+            cuts[i] = gap_mids[cur]
+            cur = prev[i][cur]
+    else:
+        cuts = targets
+    bounds = [0] + cuts + [len(trimmed)]
+    clips = []
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        seg = _trim_silence(trimmed[a:b], margin_ms=40) if b > a else np.zeros(int(0.5 * SAMPLE_RATE), dtype=np.float32)
+        clips.append(seg)
+    return clips
+
+
+def _synthetic_voice_clips(beats: list[str]) -> list[np.ndarray]:
+    """Offline fallback cadence clips when no voice WAV or TTS engine is available."""
+    clips = []
+    for i, b in enumerate(beats):
+        dur = max(0.7, len(b.split()) / 2.65)
+        n = int(dur * SAMPLE_RATE)
+        t = np.arange(n) / SAMPLE_RATE
+        car = np.sin(2 * np.pi * (145 + i * 8) * t) + 0.35 * np.sin(2 * np.pi * 290 * t)
+        env = (np.abs(np.sin(2 * np.pi * 4.2 * t)) ** 1.4) * np.minimum(1.0, np.minimum(t / 0.04, np.maximum(0.0, dur - t) / 0.04))
+        clips.append((car * env * 0.32).astype(np.float32))
+    return clips
+
+
+def _procedural_fallback_frames(n: int, out_dir: Path) -> list[Path]:
+    """Generate simple halftone manga panels locally when --frames-dir has no PNGs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for i in range(n):
+        p = out_dir / f"shot_{i:02d}.png"
+        base = np.tile(np.linspace(55, 235, 720).astype(np.uint8), (1280, 1))
+        img = Image.fromarray(np.stack([base] * 3, 2)).convert("RGB")
+        d = ImageDraw.Draw(img)
+        d.ellipse([260, 420, 520, 680], fill=(255, 0, 0))
+        for k in range(8):
+            y = 140 + k * 110
+            d.line([(60, y), (660, y + 100)], fill=(15, 15, 15), width=6)
+        halftone_manga_filter(img).save(p)
+        paths.append(p)
+    return paths
+
+
+def render_from_plan(plan_path: Path, *, frames_dir: Path = Path("build/frames"),
+                     out: Path = Path("output_short.mp4"), voice_wav: Path | None = None,
+                     tts_backend: str = "auto", voice: str | None = None, size: tuple[int, int] = (W, H),
+                     fps: int = FPS, foley: bool = True) -> Path:
+    """Pure render-only pipeline: loads a plan JSON, reuses local PNG frames (no LLM/image API
+    calls, no YouTube upload, no state.json write), synthesizes or loads narration, and renders MP4."""
+    plan = load_plan(plan_path)
+    score = score_script(plan)
+    beats = [s.narration for s in plan.shots]
+    log.info("render-only plan %r (%d beats) — score %.1f/100 [%s]",
+             plan.title, len(beats), score["overall"], score["verdict"])
+    # Gather existing PNG/JPG frames in frames_dir (or synthesize fallbacks if empty)
+    existing = sorted([x for x in Path(frames_dir).glob("*") if x.suffix.lower() in (".png", ".jpg", ".jpeg")]) if Path(frames_dir).exists() else []
+    if existing:
+        frames = [existing[i % len(existing)] for i in range(len(beats))]
+    else:
+        log.warning("no frames in %s — generating procedural fallback panels", frames_dir)
+        frames = _procedural_fallback_frames(len(beats), Path(frames_dir))
+    # Voiceover: an explicitly requested WAV is required; otherwise use the selected TTS backend.
+    if voice_wav is not None:
+        wav_path = Path(voice_wav)
+        if not wav_path.is_file():
+            raise FileNotFoundError(f"voice WAV not found: {wav_path}")
+        clips = _split_voice_wav(wav_path, beats)
+    elif tts_backend == "synthetic":
+        clips = _synthetic_voice_clips(beats)
+    else:
+        cfg = load_config()
+        voice = voice or voice_for_plan(plan, cfg)
+        old_env = os.environ.get("TTS_BACKEND")
+        if tts_backend in ("edge", "kokoro"):
+            os.environ["TTS_BACKEND"] = tts_backend
+        try:
+            clips = narrate(beats, voice, plan.tts_pronunciation_map)
+        except Exception as e:  # noqa: BLE001
+            log.warning("TTS backend %r unavailable (%s); falling back to synthetic cadence clips", tts_backend, e)
+            clips = _synthetic_voice_clips(beats)
+        finally:
+            if tts_backend in ("edge", "kokoro"):
+                if old_env is None:
+                    os.environ.pop("TTS_BACKEND", None)
+                else:
+                    os.environ["TTS_BACKEND"] = old_env
+    preset = genre_preset(plan.genre, plan.title)
+    track, durations = build_mix(clips, preset["mood"], foley=foley)
+    render_video(plan, frames, track, durations, out, size=size, fps=fps)
+    log.info("render-only complete: %s (%.1fs, %dx%d @ %dfps)", out, sum(durations), size[0], size[1], fps)
     return out

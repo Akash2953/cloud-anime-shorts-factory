@@ -1,0 +1,84 @@
+{
+  "title": "Why Did Mahoraga's Wheel Keep Turning?",
+  "character": "Sukuna in Megumi's body (spiky black hair, black curved facial markings across nose/cheeks/forehead, extra slit eyes, dark kimono) with Mahoraga's hollow 8-knobbed circular wheel hovering horizontally above his head (empty center, no spokes)",
+  "genre": "Mystery",
+  "hook_card": "THE SHINJUKU COUNTDOWN",
+  "protagonist_gender": "male",
+  "source_id": "demo-mahoraga-wheel-koma",
+  "visual_subject": {
+    "anime_title": "Jujutsu Kaisen",
+    "character_name": "Mahoraga & Sukuna (Megumi vessel)",
+    "character_visual_spec": "Sukuna in Megumi's body with black facial markings and Mahoraga with elongated winged-crest skull, 4 feathered wings covering its eyes, and hollow 8-knobbed floating ring (no spokes)",
+    "evidence_visual_spec": "hollow circular metallic ring with empty center (no spokes) and 8 ball-tipped radial handles clicking clockwise"
+  },
+  "tts_pronunciation_map": {
+    "Gege": "Geh-geh",
+    "Mahoraga": "Mah-ho-rah-gah",
+    "Shinjuku": "Shin-joo-koo",
+    "Gojo": "Goh-joh",
+    "Sukuna": "Soo-koo-nah",
+    "Megumi": "Meh-goo-mee"
+  },
+  "shots": [
+    {
+      "narration": "You read Mahoraga's wheel backwards during Shinjuku.",
+      "image_prompt": "Meguna with hollow 8-knobbed wheel hovering horizontally overhead",
+      "character": true
+    },
+    {
+      "narration": "Every time Gojo landed a hit, the eight-handled dharma wheel clicked forward once.",
+      "image_prompt": "close-up hollow 8-knobbed wheel clicking clockwise with vermilion motion streaks",
+      "character": false
+    },
+    {
+      "narration": "Fans thought it just measured how fast Mahoraga adapted to Infinity.",
+      "image_prompt": "Divine General Mahoraga rising from black shadow with 4 face wings and hollow 8-knobbed wheel",
+      "character": true
+    },
+    {
+      "narration": "Look closer at Chapter 232, because the wheel never actually resets between blows.",
+      "image_prompt": "Satoru Gojo looking up in shock as Unlimited Void shatters around him",
+      "character": true
+    },
+    {
+      "narration": "Each rotation permanently locks in the data from every attack it survives.",
+      "image_prompt": "close-up hollow 8-knobbed wheel clicking clockwise",
+      "character": false
+    },
+    {
+      "narration": "Sukuna hid that wheel inside Megumi's shadow to bear the burden first.",
+      "image_prompt": "Meguna smirking beneath the floating hollow 8-knobbed wheel",
+      "character": true
+    },
+    {
+      "narration": "That means Mahoraga wasn't struggling to survive Gojo's Domain at all.",
+      "image_prompt": "Mahoraga emerging from black liquid shadows",
+      "character": true
+    },
+    {
+      "narration": "It was running a live countdown.",
+      "image_prompt": "close-up hollow 8-knobbed wheel clicking",
+      "character": false
+    },
+    {
+      "narration": "Four spins shattered Unlimited Void.",
+      "image_prompt": "Gojo surrounded by shattering domain glass shards",
+      "character": true
+    },
+    {
+      "narration": "One more spin rewrote space itself.",
+      "image_prompt": "Mahoraga towering from shadows with hollow 8-knobbed wheel",
+      "character": true
+    },
+    {
+      "narration": "Gojo didn't lose to raw strength in Shinjuku.",
+      "image_prompt": "Gojo looking up at the glowing vermilion 8-knobbed ring",
+      "character": true
+    },
+    {
+      "narration": "Did Gege plan Mahoraga's wheel from Chapter 1, or is this a retcon?",
+      "image_prompt": "Meguna beneath the hollow 8-knobbed wheel halo",
+      "character": true
+    }
+  ]
+}
