@@ -113,7 +113,8 @@ class TestAuditUpgrades(unittest.TestCase):
             "It only needed to take a hit once to find the absolute.",
             "It remembered  .",
         ]
-        issues = clean_text_issues("Why Did Mahoraga's Wheel Keep Turning?", bad_beats)
+        import story_scorer
+        issues = story_scorer.clean_text_issues("Why Did Mahoraga's Wheel Keep Turning?", bad_beats)
         self.assertGreaterEqual(len(issues), 3, issues)
 
     def test_improve_plan_never_chops_13_word_beat_or_pads_spaces(self):
@@ -146,6 +147,32 @@ class TestAuditUpgrades(unittest.TestCase):
                 foley=True,
             )
             self.assertTrue(out_mp4.exists() and out_mp4.stat().st_size > 1000)
+
+    def test_voice_and_pronunciation_upgrades(self):
+        import factory
+        plan = factory.Plan("Why Did Gojo Let The Prison Realm Close?", "Gojo", "Mystery", [], protagonist_gender="male")
+        self.assertEqual(factory.voice_for_plan(plan, factory.Config()), "am_michael")
+        self.assertEqual(factory._edge_voice("am_michael"), "en-US-AndrewNeural")
+        self.assertIn("Shibooya", factory._phonetic("Shibuya"))
+        self.assertIn("Geh gay", factory._phonetic("Gege"))
+
+    def test_evidence_lock_capped_and_template_opener_flagged(self):
+        import factory
+        import story_scorer
+        issues = story_scorer.clean_text_issues(
+            "Why Did Gojo Let The Prison Realm Close?",
+            ["You missed why Gojo didn't stop the Prison Realm in Shibuya.",
+             "Seeing Geto's face triggered three years of memories in an instant.",
+             "You missed why Gojo didn't stop it."],
+        )
+        self.assertTrue(any("You missed why" in x for x in issues))
+        self.assertTrue(any("redundant copy" in x for x in issues))
+        vs = {"anime_title": "JJK", "character_name": "Gojo", "character_visual_spec": "white hair",
+              "evidence_visual_spec": "fleshy stone cube with one eye per face"}
+        p_locked = factory._safe_panel_prompt("cube opening", hero=False, visual_subject=vs, use_evidence_lock=True)
+        p_free = factory._safe_panel_prompt("subway platform shattering", hero=False, visual_subject=vs, use_evidence_lock=False)
+        self.assertIn("fleshy stone cube", p_locked)
+        self.assertNotIn("fleshy stone cube", p_free)
 
 
 class TestOfflinePlanInputs(unittest.TestCase):

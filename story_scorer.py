@@ -308,6 +308,13 @@ def clean_text_issues(title: str, beats: list[str]) -> list[str]:
         for b in ordered[i + 1:]:
             if a[0].lower() == b[0].lower() and a.lower() != b.lower() and _lev(a.lower(), b.lower()) <= 2:
                 issues.append(f"proper name spelled two ways: {a!r} / {b!r}")
+    if beats and re.match(r"^\s*you missed why\b", beats[0], re.I):
+        issues.append("beat 1 uses banned template opener 'You missed why...'")
+    if len(beats) >= 3:
+        b0_norm = re.sub(r"[^a-z0-9 ]+", "", beats[0].lower()).split()
+        bn_norm = re.sub(r"[^a-z0-9 ]+", "", beats[-1].lower()).split()
+        if len(bn_norm) >= 4 and len(set(b0_norm) & set(bn_norm)) / max(1, len(set(bn_norm))) >= 0.75:
+            issues.append("final beat is a redundant copy of beat 1 instead of a fresh debate trigger")
     return issues
 
 

@@ -187,8 +187,9 @@ class TestHybridPrompts(unittest.TestCase):
         self.assertEqual(p.visual_subject["evidence_visual_spec"],
                          "golden eight-handled ritual dharma wheel with eight projecting handles")
         for s in p.shots[1:]:
-            self.assertIn("eight-handled ritual dharma wheel", s.image_prompt)
             self.assertNotIn("Mahoraga", s.image_prompt)  # named IP stripped from symbolic panels
+        self.assertIn("eight-handled ritual dharma wheel", p.shots[1].image_prompt)
+        self.assertNotIn("Canonical evidence appearance:", p.shots[2].image_prompt)
 
     def test_prompt_requires_evidence_visual_spec(self):
         self.assertIn("evidence_visual_spec", factory.PROMPT)
@@ -280,8 +281,8 @@ class TestTheoryAudio(unittest.TestCase):
         for gender in ("neutral", "male"):
             plan = factory.Plan("Sukuna Was NEVER One Person", "c", [], genre="Mystery",
                                 protagonist_gender=gender)
-            self.assertEqual(factory.voice_for_plan(plan, factory.Config()), "bm_george")
-        self.assertEqual(factory._edge_voice("bm_george"), "en-GB-RyanNeural")
+            self.assertEqual(factory.voice_for_plan(plan, factory.Config()), "am_michael")
+        self.assertEqual(factory._edge_voice("am_michael"), "en-US-AndrewNeural")
 
     def test_sidechain_ducks_bed_under_voice(self):
         sr = factory.SAMPLE_RATE
@@ -407,7 +408,7 @@ class TestAuditFixes(unittest.TestCase):
 
     def test_phonetic_map_tts_only(self):
         out = factory._phonetic("Gege hid Sukuna from Yuji and Ryomen saw it.")
-        self.assertIn("Geh-geh", out)
+        self.assertIn("Geh gay", out)
         self.assertIn("Soo-koo-nah", out)
         self.assertIn("Yoo-jee", out)
         self.assertIn("Ree-oh-men", out)
@@ -428,7 +429,7 @@ class TestAuditFixes(unittest.TestCase):
         with unittest.mock.patch.dict(sys.modules, {"kokoro_onnx": fake}), \
                 unittest.mock.patch.object(factory, "_ensure_kokoro", return_value=("m", "v")):
             factory.narrate(texts, "af_heart")
-        self.assertIn("Geh-geh", captured["text"])
+        self.assertIn("Geh gay", captured["text"])
         self.assertEqual(texts[0], "Did Gege plan Sukuna from Chapter 1?")
 
     def test_script_bans_essay_outline_filler(self):
@@ -885,7 +886,7 @@ class TestMalformedJsonTolerance(unittest.TestCase):
 
     def test_prompt_pronunciation_example_is_concrete_json(self):
         self.assertNotIn("<Japanese proper noun", factory.PROMPT)
-        self.assertIn('"Gege": "Geh-geh"', factory.PROMPT)
+        self.assertIn('"Gege": "Geh gay"', factory.PROMPT)
 
 
 class TestGenericAnimeLock(unittest.TestCase):
@@ -952,7 +953,7 @@ class TestGenericAnimeLock(unittest.TestCase):
 
     def test_audit_pronunciation_pacing_and_canon(self):
         out = factory._phonetic("Mahito healed Mechamaru, Kokichi Muta, before Shibuya; Gege wrote it.")
-        for want in ("Mah-hee-toh", "Meh-kah-mah-roo", "Koh-kee-chee", "Moo-tah", "Shee-boo-yah", "Geh-geh"):
+        for want in ("Mah-hee-toh", "Meh-kah-mah-roo", "Koh-kee-chee", "Moo-tah", "Shibooya", "Geh gay"):
             self.assertIn(want, out)
         self.assertNotIn("Mahito", out)
         self.assertLessEqual(factory.PAUSE_S, 0.15)  # trimmed inter-beat silence (160-175 WPM target)

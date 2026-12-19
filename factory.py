@@ -231,10 +231,10 @@ VOICE_MAP = {
     ("Action", "male"): "am_michael", ("Action", "female"): "af_bella", ("Action", "neutral"): "af_bella",
     ("Adventure", "male"): "am_adam", ("Adventure", "female"): "af_sky", ("Adventure", "neutral"): "af_sky",
     ("Comedy", "male"): "am_michael", ("Comedy", "female"): "af_bella", ("Comedy", "neutral"): "af_bella",
-    ("Drama", "male"): "bm_george", ("Drama", "female"): "af_nicole", ("Drama", "neutral"): "af_nicole",
+    ("Drama", "male"): "am_michael", ("Drama", "female"): "af_nicole", ("Drama", "neutral"): "af_nicole",
     ("Fantasy", "male"): "am_michael", ("Fantasy", "female"): "af_bella", ("Fantasy", "neutral"): "af_bella",
     ("Horror", "male"): "am_fenrir", ("Horror", "female"): "af_nicole", ("Horror", "neutral"): "af_nicole",
-    ("Mystery", "male"): "bm_george", ("Mystery", "female"): "af_nicole", ("Mystery", "neutral"): "bm_george",
+    ("Mystery", "male"): "am_michael", ("Mystery", "female"): "af_nicole", ("Mystery", "neutral"): "am_michael",
     ("Romance", "male"): "am_michael", ("Romance", "female"): "af_bella", ("Romance", "neutral"): "af_bella",
     ("Sci-Fi", "male"): "am_adam", ("Sci-Fi", "female"): "af_sky", ("Sci-Fi", "neutral"): "af_sky",
     ("Slice of Life", "male"): "am_michael", ("Slice of Life", "female"): "af_heart", ("Slice of Life", "neutral"): "af_heart",
@@ -278,7 +278,7 @@ _NAMED_IP = re.compile(
     re.I)
 
 
-def _safe_panel_prompt(prompt: str, hero: bool = False, visual_subject: dict | None = None) -> str:
+def _safe_panel_prompt(prompt: str, hero: bool = False, visual_subject: dict | None = None, use_evidence_lock: bool = True) -> str:
     """Visual lock: Beat 1 injects the structured subject (any series); later panels stay symbolic
     with an explicit no-unrelated-faces clause. Screenshot/scan wording always stripped."""
     cleaned = re.sub(r"\s+", " ", _NAMED_IP.sub("", prompt or "")).strip(" .")
@@ -293,7 +293,7 @@ def _safe_panel_prompt(prompt: str, hero: bool = False, visual_subject: dict | N
         return f"{lock}{HERO_PANEL_STYLE}. {cleaned}" if cleaned else f"{lock}{HERO_PANEL_STYLE}"
     guard = (f"NO unrelated characters or random human faces — focus strictly on the symbolic object, "
              f"eyes, hands, seal, or environment from {title or 'the series'}.")
-    evidence_lock = f"Canonical evidence appearance: {evidence}. " if evidence else ""
+    evidence_lock = f"Canonical evidence appearance: {evidence}. " if (evidence and use_evidence_lock) else ""
     return (f"{SYMBOLIC_PANEL_STYLE}. {guard} {evidence_lock}{cleaned}" if cleaned
             else f"{SYMBOLIC_PANEL_STYLE}. {guard} {evidence_lock}".rstrip())
 
@@ -332,7 +332,7 @@ def parse_plan(text: str) -> Plan:
     pronunciation = {str(k).strip()[:30]: str(v).strip()[:40] for k, v in list(pron_raw.items())[:20]
                      if str(k).strip() and str(v).strip()}
     # hybrid visuals: ALWAYS shot 1 (Beat 1, 0-3.2s) as the character hook panel, later panels symbolic
-    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt, hero=(i == 0), visual_subject=visual_subject), i == 0)
+    usable = [Shot(s.narration, _safe_panel_prompt(s.image_prompt, hero=(i == 0), visual_subject=visual_subject, use_evidence_lock=(i in (1, 4, 7))), i == 0)
               for i, s in enumerate(usable)]
     if len(usable) != len(raw_shots):
         log.warning("parse_plan dropped %d/%d unusable shot(s)", len(raw_shots) - len(usable), len(raw_shots))
@@ -386,7 +386,7 @@ Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
                      "character_name": "<primary character, e.g. Monkey D. Luffy>",
                      "character_visual_spec": "<1 concise line: exact hairstyle/color, iconic eyes or accessory, scars/markings, signature outfit/weapon>",
                      "evidence_visual_spec": "<1 concise line: the exact canonical evidence object(s) from the THEORY SOURCE and their distinctive shape/material, e.g. golden eight-handled ritual dharma wheel with eight projecting handles>"}},
-  "tts_pronunciation_map": {{"Gege": "Geh-geh", "Sukuna": "Soo-koo-nah"}},
+  "tts_pronunciation_map": {{"Gege": "Geh gay", "Sukuna": "Soo-koo-nah"}},
   "source_id": "<reddit/curated theory id from the THEORY SOURCE block, or empty>",
   "shots": [{{"narration": "<1-2 short spoken sentences>",
                "image_prompt": "<scene>",
@@ -415,8 +415,8 @@ digit numbers (12, 3am, nine is NOT a marker, use digits), proper names, named p
 Shot 1 (6-11 words) opens mid-tension with a tension word (never, backwards, missing, wrong,
 impossible...) or digit chapter within its first 8 words, confirms the title subject, and
 never opens with weather, scenery, or a greeting. The final beat repeats a content word from beat 1.
-Lock ONE point of view (all I/my or all she/he) across every beat — the Beat-1 "You missed
-why...?" address is not a POV switch. End on the debate trigger.
+Lock ONE point of view (all I/my or all she/he) across every beat. NEVER open with the
+template "You missed why..." and NEVER append a duplicate repeat of beat 1 after the debate trigger.
 Use natural contractions (don't, can't, didn't, couldn't, won't, I'd)
 at least 2-3 times across the script so narration sounds spoken, not formal prose.
 CONSISTENCY CHECK before answering: verify physical and plot consistency across beats —
@@ -429,11 +429,12 @@ character/place without a digit chapter (this killed the Chapter 053 hallucinati
 PROOF-FIRST PANELS: panels 2+ must depict the recognizable named evidence from the source (the
 character's scars or bandages, the seal, the weapon, the named place) — never abstract filler objects
 (vases, generic doors, empty boxes).
-EVIDENCE APPEARANCE LOCK (hard): set visual_subject.evidence_visual_spec to the exact canonical
-evidence object(s) from the THEORY SOURCE with distinctive shape/material (e.g. a golden eight-handled
-ritual dharma wheel with eight projecting handles — never a generic stand-in). Every image_prompt for
-panels 2+ must describe that object's distinctive shape and material, reusing the source's concrete
-wording instead of a vague noun like "a wheel"."""
+EVIDENCE APPEARANCE LOCK & VISUAL VARIETY (hard): set visual_subject.evidence_visual_spec to the
+exact canonical evidence object from the THEORY SOURCE with exact shape/material (e.g. hollow circular
+ring with empty center, zero spokes, and 8 ball-tipped radial handles; or fleshy stone cube with ONE
+large eye per face and stitches). Use that primary evidence object on AT MOST 3-4 proof panels —
+for all other panels depict the specific story beat (battle aftermath, character silhouettes/eyes,
+shattering barriers, subway/city environment) so the Short never spams one object across every frame."""
 
 
 # ------------------------------------------------- Antigravity OAuth (stage 1)
@@ -1248,10 +1249,10 @@ def _ensure_kokoro(voice: str) -> tuple[Path, Path]:
 
 
 BASE_PRONUNCIATION = {
-    "Gege": "Geh-geh", "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah",
+    "Gege": "Geh gay", "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah",
     "Gojo": "Goh-joh", "Megumi": "Meh-goo-mee", "Nobara": "Noh-bah-rah", "Kenjaku": "Ken-jah-koo",
     "Mahito": "Mah-hee-toh", "Mechamaru": "Meh-kah-mah-roo", "Kokichi": "Koh-kee-chee",
-    "Muta": "Moo-tah", "Shibuya": "Shee-boo-yah", "Jujutsu": "Joo-juht-soo", "Itadori": "Ih-tah-doh-ree",
+    "Muta": "Moo-tah", "Shibuya": "Shibooya", "Shinjuku": "Shin-joo-koo", "Mahoraga": "Mah-ho-rah-gah", "Geto": "Get-oh", "Toji": "Toh-jee", "Satoru": "Sah-toh-roo", "Jujutsu": "Joo-juht-soo", "Itadori": "Ih-tah-doh-ree",
     "Luffy": "Loo-fee", "Zoro": "Zoh-roh", "Nami": "Nah-mee", "Sanji": "Sahn-jee",
     "Naruto": "Nah-roo-toh", "Sasuke": "Sah-soo-keh", "Sakura": "Sah-koo-rah",
     "Asta": "Ah-stah", "Yuno": "Yoo-noh", "Denji": "Den-jee", "Makima": "Mah-kee-mah",
@@ -1273,8 +1274,8 @@ def _phonetic(text: str, pronunciation_map: dict | None = None) -> str:
 EDGE_RATE_PCT = 10  # measured live: default ~112 WPM, +20% = ~135, +35% = ~157 (listener: too fast); +10% ≈ 124 WPM
 
 EDGE_VOICE_MAP = {  # Kokoro voice -> Microsoft Edge neural voice (same character: locale + gender)
-    "bm_george": "en-GB-RyanNeural", "am_michael": "en-US-ChristopherNeural",
-    "am_adam": "en-US-EricNeural", "am_fenrir": "en-US-GuyNeural",
+    "bm_george": "en-GB-RyanNeural", "am_michael": "en-US-AndrewNeural",
+    "am_adam": "en-US-SteffanNeural", "am_fenrir": "en-US-GuyNeural",
     "af_bella": "en-US-AriaNeural", "af_sky": "en-US-JennyNeural",
     "af_nicole": "en-GB-SoniaNeural", "af_heart": "en-US-EmmaNeural",
 }
