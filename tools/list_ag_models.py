@@ -85,7 +85,7 @@ def text_test(cfg, model: str) -> bool:
     """One real AG text call through the production stream path; validates non-empty text."""
     prompt = "Reply with the single word: ok"
     try:
-        body = factory._ag_stream(replace(cfg, ag_text_model=model), prompt, {
+        body = factory._ag_stream(replace(cfg, ag_text_model=model), model, {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.0}}, "agent", timeout=60)
     except Exception as e:  # noqa: BLE001
