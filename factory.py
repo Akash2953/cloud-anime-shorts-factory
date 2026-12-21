@@ -86,7 +86,7 @@ class Config:
     ag_client_id: str = ""
     ag_client_secret: str = ""
     ag_project_id: str = ""
-    ag_text_model: str = "gemini-helium"
+    ag_text_model: str = "gemini-4-hydrogen-sonar"
     ag_image_model: str = "gemini-3.1-flash-image"
     ag_image_fallback_model: str = "gemini-3.1-flash-image"  # env compat; chain tries all ag_image_models
     ag_image_models: tuple = DEFAULT_AG_IMAGE_MODELS         # all AG image models tried in order (per-model quota)
@@ -139,7 +139,7 @@ def load_config() -> Config:
         ag_client_id=g("ANTIGRAVITY_OAUTH_CLIENT_ID"),
         ag_client_secret=g("ANTIGRAVITY_OAUTH_CLIENT_SECRET"),
         ag_project_id=g("ANTIGRAVITY_PROJECT_ID"),
-        ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-helium") or "gemini-helium",
+        ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-4-hydrogen-sonar") or "gemini-4-hydrogen-sonar",
         ag_image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         ag_image_fallback_model=g("ANTIGRAVITY_IMAGE_FALLBACK_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         ag_image_models=ag_models or DEFAULT_AG_IMAGE_MODELS,
