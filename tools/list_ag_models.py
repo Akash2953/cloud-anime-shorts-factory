@@ -113,6 +113,7 @@ def main() -> int:
                     ok = True
                     data = r.json() or {}
                     print(f"  models total: {len(_all_model_ids(data))}")
+                    print(f"  all modelIds: {sorted(set(_all_model_ids(data)))}")
                     print(f"  IMAGE models ({len(extract_image_models(data))}): {extract_image_models(data)}")
                     break
             except Exception as e:  # noqa: BLE001
