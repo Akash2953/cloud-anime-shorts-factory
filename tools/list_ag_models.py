@@ -81,9 +81,28 @@ def generation_test(cfg, model: str) -> bool:
     return True
 
 
+def text_test(cfg, model: str) -> bool:
+    """One real AG text call through the production stream path; validates non-empty text."""
+    prompt = "Reply with the single word: ok"
+    try:
+        body = factory._ag_stream(replace(cfg, ag_text_model=model), prompt, {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.0}}, "agent", timeout=60)
+    except Exception as e:  # noqa: BLE001
+        print(f"TEXT TEST {model}: FAILED: {e}")
+        return False
+    text = factory._body_text(body).strip()
+    if not text:
+        print(f"TEXT TEST {model}: FAILED: empty text")
+        return False
+    print(f"TEXT TEST {model}: OK {text[:80]!r}")
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--test-generate", default="", help="also try one real generation with this model id")
+    ap.add_argument("--test-text", default="", help="comma-separated text model ids to test with one call each")
     a = ap.parse_args()
     cfg = factory.load_config()
     test_model = a.test_generate or os.environ.get("TEST_MODEL", "")
@@ -139,6 +158,9 @@ def main() -> int:
         print("GEMINI_API_KEY not set — skipped Gemini API listing", file=sys.stderr)
     if test_model:
         ok = generation_test(cfg, test_model) and ok
+    test_text = a.test_text or os.environ.get("TEST_TEXT", "")
+    for model in (m.strip() for m in test_text.split(",") if m.strip()):
+        ok = text_test(cfg, model) and ok
     return 0 if ok else 1
 
 

@@ -6,6 +6,10 @@ on:
         description: "Optional: also try one real generation with this model id"
         required: false
         default: ""
+      test_text:
+        description: "Optional: comma-separated text model ids to test"
+        required: false
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -25,4 +29,5 @@ jobs:
           ANTIGRAVITY_PROJECT_ID: ${{ vars.ANTIGRAVITY_PROJECT_ID || secrets.ANTIGRAVITY_PROJECT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TEST_MODEL: ${{ inputs.test_model }}
+          TEST_TEXT: ${{ inputs.test_text }}
         run: python3 tools/list_ag_models.py
