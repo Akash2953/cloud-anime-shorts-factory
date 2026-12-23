@@ -27,6 +27,8 @@ python -m pytest -q               # offline smoke (fake providers, real ffmpeg r
 python audio-download.py 2>/dev/null || python -c "from factory import _ensure_kokoro; _ensure_kokoro('af_heart')"
 ```
 
+The [Kaggle runner](kaggle/README.md) is the intended daily production path. GitHub Actions remains available for explicit manual recovery. Do not enable Kaggle scheduling until an external single-run lock and upload-recovery procedure are in place; the runner retains only the existing local same-day guard.
+
 ## Story scorer gate
 
 `story_scorer.py` deterministically scores each plan on HOOK / PACING / BURSTINESS /

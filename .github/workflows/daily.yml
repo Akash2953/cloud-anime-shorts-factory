@@ -1,7 +1,5 @@
-name: Daily Anime Short
+name: Manual Anime Short Recovery
 on:
-  schedule:
-    - cron: '0 12 * * *'
   workflow_dispatch:
 permissions:
   contents: write
