@@ -646,8 +646,26 @@ def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
     return desc[:5000], tags
 
 
+def _plan_gemini_text(cfg: Config, prompt: str, temperature: float) -> Plan:
+    """Direct Gemini API text stage — fallback when Antigravity/OpenRouter/Agnes all fail."""
+    if not cfg.gemini_key:
+        raise RuntimeError("GEMINI_API_KEY not set")
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{cfg.gemini_image_model}:generateContent",
+        timeout=300,
+        headers={"x-goog-api-key": cfg.gemini_key, "Content-Type": "application/json"},
+        json={"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+              "generationConfig": {"temperature": temperature}},
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Gemini text -> {r.status_code}: {r.text[:300]}")
+    content = (((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
+    text = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return parse_plan(text)
+
+
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
-    """TEXT provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins.
+    """TEXT provider sequence Antigravity -> OpenRouter -> Agnes -> Gemini; first usable plan wins.
     (Reverted from OpenRouter-first live evidence: AG text is seconds-fast and scores
     STRONG; OR free models took ~3min/plan and converged to uniform lengths.)"""
     prompt = prompt or PROMPT.format(n=cfg.shots)
@@ -666,7 +684,7 @@ def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9)
                    "structure/timing, never copy footage or claims unverified by the source):\n" + seeds)
     errors = []
     for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
-                     ("agnes", _plan_agnes)):
+                     ("agnes", _plan_agnes), ("gemini", _plan_gemini_text)):
         try:
             plan = fn(cfg, prompt, temperature)
             log.info("planned via %s: %r (%d shots)", name, plan.title, len(plan.shots))
