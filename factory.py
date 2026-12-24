@@ -1083,19 +1083,21 @@ _sleep = time.sleep  # patchable in tests
 
 
 def _ag_image_retry(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
-    """Antigravity with backoff retries on SHORT-window quota rejections only (the bucket
-    refills in minutes — Dec 13 log: success landed between 429s). Long-window exhaustion
-    (reset >60m or unparseable) never retries; it latches in _shot_image_named instead."""
+    """Antigravity with backoff retries on SHORT-window quota rejections (the bucket
+    refills in minutes — Dec 13 log: success landed between 429s) and one retry on an
+    empty SSE stream. Long-window exhaustion (reset >60m or unparseable) never retries;
+    it latches in _shot_image_named instead."""
     for attempt, delay in enumerate((0, 15, 45)):
         if delay:
             _sleep(delay)
         try:
             return _ag_image(cfg, prompt, reference)
-        except Exception as e:  # noqa: BLE001 — re-raise unless short-window quota
+        except Exception as e:  # noqa: BLE001 — re-raise unless short-window quota/empty stream
             low = str(e).lower()
             short = ("quota" in low or "exhausted your capacity" in low) \
                 and (_reset_minutes(low) or 999) <= 60
-            if attempt == 2 or not short:
+            empty = "no usable parts" in low and attempt == 0
+            if attempt == 2 or not (short or empty):
                 raise
 
 
@@ -1107,12 +1109,21 @@ def _ag_image_chain(cfg: Config, prompt: str, reference: bytes | None) -> bytes:
         m = (m or "").strip()
         if m and m not in models:
             models.append(m)
+    errors: list[Exception] = []
     for i, model in enumerate(models):
         try:
             return _ag_image_retry(replace(cfg, ag_image_model=model), prompt, reference)
         except Exception as e:  # noqa: BLE001
+            errors.append(e)
             if i == len(models) - 1:
-                raise
+                # Latch the whole provider off only when every model hit quota; preserve a
+                # non-quota primary error so make_images' bare-prompt retry can still reach it.
+                if all(("quota" in str(err).lower() or "exhausted your capacity" in str(err).lower())
+                       for err in errors):
+                    raise
+                raise next(err for err in errors
+                           if "quota" not in str(err).lower()
+                           and "exhausted your capacity" not in str(err).lower())
             log.warning("antigravity %s failed (%s); falling back to %s", model, e, models[i + 1])
 
 

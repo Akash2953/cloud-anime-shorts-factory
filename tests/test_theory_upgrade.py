@@ -812,6 +812,29 @@ class TestAntigravityEconomy(unittest.TestCase):
                 factory._shot_image(factory.Config(), "p", None)
         self.assertEqual(len(calls), 2)  # both AG models tried once, then latched
 
+    def test_empty_stream_retries_once_and_partial_quota_does_not_latch(self):
+        png = self._png()
+        primary_calls = []
+
+        def fake_ag(cfg, p, r):
+            if cfg.ag_image_model == "gemini-nano-banana-3":
+                raise RuntimeError("429 exhausted your capacity reset after 69h15m40s")
+            primary_calls.append(1)
+            if len(primary_calls) <= 2:  # both attempts in shot 1 return an empty stream
+                raise RuntimeError("Antigravity gemini-3.1-flash-image stream contained no usable parts")
+            return png
+
+        cfg = factory.Config(ag_image_model="gemini-3.1-flash-image",
+                             ag_image_models=("gemini-nano-banana-3",))
+        with unittest.mock.patch.object(factory, "_ag_image", side_effect=fake_ag), \
+                unittest.mock.patch.object(factory, "_agnes_image", side_effect=RuntimeError("AGNES_API_KEY not set")), \
+                unittest.mock.patch.object(factory, "_sleep", lambda s: None):
+            with self.assertRaises(RuntimeError):
+                factory._shot_image(cfg, "p", None)
+            self.assertFalse(factory._ag_quota_dead)
+            self.assertEqual(factory._shot_image(cfg, "p", None), png)
+        self.assertEqual(len(primary_calls), 3)  # 2 attempts on shot 1 + 1 success on shot 2
+
 
 class TestMaxAgOutput(unittest.TestCase):
     def setUp(self):
