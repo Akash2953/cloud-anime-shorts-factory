@@ -56,6 +56,29 @@ def _png_bytes(color=(200, 40, 40)):
     return buf.getvalue()
 
 
+class _StreamResponse:
+    def __init__(self, lines, status_code=200):
+        self.status_code = status_code
+        self._lines = lines
+        self.text = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_lines(self):
+        return iter(self._lines)
+
+
+def _plan_json():
+    return json.dumps({"title": "The Voice She Sold", "genre": "Horror",
+                       "hook_card": "IT ATE MY MEMORIES", "character": "Mina, red coat",
+                       "shots": [{"narration": b, "image_prompt": "scene", "character": False}
+                                 for b in STRONG_BEATS]})
+
+
 class TestGateBoundaries(unittest.TestCase):
     def test_boundaries(self):
         plan = _plan("T", STRONG_BEATS)
@@ -179,6 +202,64 @@ class TestProviderChains(unittest.TestCase):
         with mock.patch.object(factory, "_ag_image", return_value=b"<html>403 page</html>"), \
              mock.patch.object(factory, "_agnes_image", return_value=png):
             self.assertEqual(factory._shot_image(factory.Config(), "p", None), png)
+
+
+class TestAntigravityAuth(unittest.TestCase):
+    def test_ag_stream_sends_consumer_cli_headers(self):
+        lines = [b'data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}']
+        cfg = factory.Config(ag_refresh_token="r", ag_client_id="i", ag_project_id="p")
+        with mock.patch.object(factory, "_ag_token", return_value="tok"), \
+             mock.patch.object(factory.requests, "post", return_value=_StreamResponse(lines)) as post:
+            body = factory._ag_stream(cfg, "gemini-helium-high", {"contents": []}, "agent", 60)
+        headers = post.call_args.kwargs["headers"]
+        self.assertTrue(headers["User-Agent"].startswith("antigravity/cli/1.6.2 "))
+        self.assertEqual(headers["X-Aicode-Account-Track"], "consumer")
+        self.assertEqual(factory._body_text(body), "ok")
+
+    def test_plan_antigravity_tries_helium_then_hydrogen(self):
+        valid = _plan_json()
+        seen = []
+
+        def fake_stream(cfg, model, request, request_type, timeout):
+            seen.append(model)
+            if model == "gemini-helium-high":
+                raise RuntimeError("403")
+            return {"candidates": [{"content": {"parts": [{"text": valid}]}}]}
+
+        with mock.patch.object(factory, "_ag_stream", fake_stream):
+            plan = factory._plan_antigravity(
+                factory.Config(ag_text_model="gemini-helium-high,gemini-4-hydrogen-sonar"), "p", 0.9)
+        self.assertEqual(seen, ["gemini-helium-high", "gemini-4-hydrogen-sonar"])
+        self.assertEqual(plan.title, "The Voice She Sold")
+
+    def test_plan_nim_parses_sse_delta(self):
+        valid = _plan_json()
+        lines = [f'data: {json.dumps({"choices": [{"delta": {"content": valid[:40]}}]})}'.encode(),
+                 f'data: {json.dumps({"choices": [{"delta": {"content": valid[40:]}}]})}'.encode(),
+                 b"data: [DONE]"]
+        with mock.patch.object(factory.requests, "post", return_value=_StreamResponse(lines)) as post:
+            plan = factory._plan_nim(factory.Config(nvidia_key="k"), "p", 0.9)
+        self.assertEqual(plan.title, "The Voice She Sold")
+        self.assertEqual(post.call_args.kwargs["json"]["model"], factory._NIM_MODELS[0]["model"])
+
+    def test_plan_chain_falls_through_to_nim(self):
+        sentinel = _plan("The Voice She Sold", STRONG_BEATS)
+
+        def boom(cfg, prompt, temp):
+            raise RuntimeError("down")
+
+        with mock.patch.object(factory, "_plan_antigravity", boom), \
+             mock.patch.object(factory, "_plan_openrouter", boom), \
+             mock.patch.object(factory, "_plan_agnes", boom), \
+             mock.patch.object(factory, "_plan_nim", lambda cfg, prompt, temp: sentinel):
+            self.assertIs(factory.plan_story(factory.Config(nvidia_key="k")), sentinel)
+
+    def test_load_config_strips_bom_from_secrets(self):
+        env = {"NVIDIA_API_KEY": "\ufeffnim-key", "ANTIGRAVITY_TEXT_MODEL": "\ufeffgemini-helium-high"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            cfg = factory.load_config()
+        self.assertEqual(cfg.nvidia_key, "nim-key")
+        self.assertEqual(cfg.ag_text_model, "gemini-helium-high")
 
 
 class TestCloneGuard(unittest.TestCase):

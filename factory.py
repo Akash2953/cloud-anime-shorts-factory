@@ -77,19 +77,23 @@ DEFAULT_OPENROUTER_MODELS = ("nvidia/nemotron-3-ultra-550b-a55b:free",
                              "google/gemma-4-31b-it:free")  # top free models, verified vs live catalog 2026-12-13
 # every AG image model the account is entitled to (live retrieveUserQuota 2026-12-17); quota is per-model
 DEFAULT_AG_IMAGE_MODELS = ("gemini-nano-banana-3", "gemini-3.1-flash-image")
+DEFAULT_AG_TEXT_MODELS = ("gemini-helium-high", "gemini-4-hydrogen-sonar")
 
 
 @dataclass(frozen=True)
 class Config:
-    # Provider chain secrets: Antigravity OAuth -> OpenRouter -> Agnes
+    # Provider chain secrets: Antigravity OAuth -> OpenRouter -> Agnes -> NVIDIA NIM
     ag_refresh_token: str = ""
     ag_client_id: str = ""
     ag_client_secret: str = ""
     ag_project_id: str = ""
-    ag_text_model: str = "gemini-4-hydrogen-sonar"
+    ag_text_model: str = ",".join(DEFAULT_AG_TEXT_MODELS)  # comma list: helium then hydrogen
+    ag_enabled: bool = True
     ag_image_model: str = "gemini-3.1-flash-image"
     ag_image_fallback_model: str = "gemini-3.1-flash-image"  # env compat; chain tries all ag_image_models
     ag_image_models: tuple = DEFAULT_AG_IMAGE_MODELS         # all AG image models tried in order (per-model quota)
+    nvidia_key: str = ""
+    nim_enabled: bool = True
     openrouter_key: str = ""
     openrouter_models: tuple = DEFAULT_OPENROUTER_MODELS
     agnes_key: str = ""
@@ -119,7 +123,14 @@ class Config:
 
 def load_config() -> Config:
     load_dotenv()
-    g = lambda k, d="": os.environ.get(k, d).strip()  # noqa: E731
+    g = lambda k, d="": os.environ.get(k, d).lstrip("\ufeff").strip()  # noqa: E731
+    def _flag_env(key: str) -> bool:
+        value = g(key, "true").lower()
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"{key} must be true or false")
     def _int_env(key: str, default: int, lo: int, hi: int) -> int:
         try:
             return max(lo, min(hi, int(g(key) or default)))
@@ -139,7 +150,10 @@ def load_config() -> Config:
         ag_client_id=g("ANTIGRAVITY_OAUTH_CLIENT_ID"),
         ag_client_secret=g("ANTIGRAVITY_OAUTH_CLIENT_SECRET"),
         ag_project_id=g("ANTIGRAVITY_PROJECT_ID"),
-        ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", "gemini-4-hydrogen-sonar") or "gemini-4-hydrogen-sonar",
+        ag_text_model=g("ANTIGRAVITY_TEXT_MODEL", ",".join(DEFAULT_AG_TEXT_MODELS)) or ",".join(DEFAULT_AG_TEXT_MODELS),
+        ag_enabled=_flag_env("ANTIGRAVITY_ENABLED"),
+        nvidia_key=g("NVIDIA_API_KEY"),
+        nim_enabled=_flag_env("NIM_ENABLED"),
         ag_image_model=g("ANTIGRAVITY_IMAGE_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         ag_image_fallback_model=g("ANTIGRAVITY_IMAGE_FALLBACK_MODEL", "gemini-3.1-flash-image") or "gemini-3.1-flash-image",
         ag_image_models=ag_models or DEFAULT_AG_IMAGE_MODELS,
@@ -438,14 +452,17 @@ shattering barriers, subway/city environment) so the Short never spams one objec
 
 
 # ------------------------------------------------- Antigravity OAuth (stage 1)
-# shortcut: fixed IDE user-agent; upgrade to the release-feed lookup if Google rejects it.
-_AG_UA = "antigravity/ide/2.5.5 darwin/arm64"
+# shortcut: fixed consumer CLI user-agent; upgrade to the release-feed lookup if Google rejects it.
+_AG_UA = ("antigravity/cli/1.6.2 (aidev_client; os_type=linux; arch=arm64; "
+          "cl=1050352594; auth_method=consumer)")
 _AG_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse"
 _token_cache: dict = {}
 
 
 def _ag_token(cfg: Config) -> str:
-    if (_token_cache.get("refresh") == cfg.ag_refresh_token and _token_cache.get("token")
+    if (_token_cache.get("refresh") == cfg.ag_refresh_token
+            and _token_cache.get("client_id") == cfg.ag_client_id
+            and _token_cache.get("token")
             and float(_token_cache.get("expires_at", 0)) > time.monotonic() + 60):
         return _token_cache["token"]
     if not cfg.ag_refresh_token or not cfg.ag_client_id:
@@ -463,7 +480,7 @@ def _ag_token(cfg: Config) -> str:
         expires_in = max(60, int(body.get("expires_in", 3600)))
     except (TypeError, ValueError):
         expires_in = 3600
-    _token_cache.update(refresh=cfg.ag_refresh_token, token=token,
+    _token_cache.update(refresh=cfg.ag_refresh_token, client_id=cfg.ag_client_id, token=token,
                         expires_at=time.monotonic() + expires_in)
     return token
 
@@ -476,7 +493,8 @@ def _ag_stream(cfg: Config, model: str, request: dict, request_type: str, timeou
     for attempt in range(2):  # one retry after a forced token refresh on 401 (expired token)
         r = requests.post(_AG_URL, stream=True, timeout=timeout, headers={
             "Authorization": f"Bearer {_ag_token(cfg)}", "Content-Type": "application/json",
-            "Accept": "text/event-stream", "User-Agent": _AG_UA}, json={
+            "Accept": "text/event-stream", "User-Agent": _AG_UA,
+            "X-Aicode-Account-Track": "consumer"}, json={
             "project": cfg.ag_project_id, "requestId": str(uuid.uuid4()), "request": request,
             "model": model, "userAgent": "antigravity", "requestType": request_type})
         if r.status_code != 401 or attempt == 1:
@@ -511,10 +529,18 @@ def _body_text(body: dict) -> str:
 
 
 def _plan_antigravity(cfg: Config, prompt: str, temperature: float) -> Plan:
-    body = _ag_stream(cfg, cfg.ag_text_model, {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": temperature}}, "agent", timeout=180)
-    return parse_plan(_body_text(body))
+    models = [m.strip() for m in cfg.ag_text_model.split(",") if m.strip()] or list(DEFAULT_AG_TEXT_MODELS)
+    errors = []
+    for model in models:
+        try:
+            body = _ag_stream(cfg, model, {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": temperature}}, "agent", timeout=180)
+            return parse_plan(_body_text(body))
+        except Exception as e:  # noqa: BLE001 — try the next configured Antigravity model
+            errors.append(f"{model}: {e}")
+            log.warning("antigravity %s failed (%s); trying next model", model, e)
+    raise RuntimeError("; ".join(errors) or "no Antigravity text models configured")
 
 
 # ---------------------------------------------------------------- planning (OpenRouter, text)
@@ -567,6 +593,71 @@ def _plan_agnes(cfg: Config, prompt: str, temperature: float) -> Plan:
         raise RuntimeError(f"Agnes text -> {r.status_code}: {r.text[:300]}")
     content = (((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     return parse_plan(content)
+
+
+_NIM_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+_NIM_MODELS = (
+    {"name": "nemotron", "model": "nvidia/nemotron-3-ultra-550b-a55b",
+     "extra": {"chat_template_kwargs": {"enable_thinking": True, "medium_effort": True}}},
+    {"name": "nemotron-3.5-super", "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+     "extra": {"chat_template_kwargs": {"enable_thinking": True}}},
+)
+
+
+def _plan_nim(cfg: Config, prompt: str, temperature: float) -> Plan:
+    """Direct NVIDIA NIM text stage (OpenAI-compatible SSE) — fallback when AG fails."""
+    if not cfg.nvidia_key:
+        raise RuntimeError("NVIDIA_API_KEY not set")
+    headers = {"Authorization": f"Bearer {cfg.nvidia_key}", "Content-Type": "application/json",
+               "Accept": "text/event-stream"}
+    last = "no usable response"
+    for model in _NIM_MODELS:
+        for attempt in range(1, 4):
+            payload = {"model": model["model"], "messages": [{"role": "user", "content": prompt}],
+                       "temperature": temperature, "max_tokens": 16384, "stream": True,
+                       **model["extra"]}
+            try:
+                r = requests.post(_NIM_URL, headers=headers, json=payload, stream=True,
+                                  timeout=(15, 90))
+            except requests.RequestException as e:
+                last = f"{model['name']} request failed ({type(e).__name__})"
+                if attempt < 3:
+                    time.sleep(min(5 * (2 ** (attempt - 1)), 60))
+                continue
+            with r:
+                if r.status_code != 200:
+                    last = f"{model['name']} returned HTTP {r.status_code}"
+                    retryable = r.status_code == 429 or r.status_code == 503 or r.status_code >= 500
+                    if retryable and attempt < 3:
+                        time.sleep(min(5 * (2 ** (attempt - 1)), 60))
+                        continue
+                    break
+                parts = []
+                for raw in r.iter_lines():
+                    line = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw or "").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data in ("", "[DONE]"):
+                        continue
+                    try:
+                        choice = (json.loads(data).get("choices") or [{}])[0]
+                        token = (choice.get("delta") or {}).get("content") or ""
+                    except (ValueError, AttributeError, IndexError, TypeError):
+                        continue
+                    if isinstance(token, str):
+                        parts.append(token)
+                text = "".join(parts).strip()
+                if text:
+                    try:
+                        return parse_plan(text)
+                    except ValueError as e:
+                        last = f"{model['name']} returned an unusable plan: {e}"
+                        break
+                last = f"{model['name']} returned no usable text"
+                if attempt < 3:
+                    time.sleep(min(5 * (2 ** (attempt - 1)), 60))
+    raise RuntimeError(f"NIM planning failed: {last}")
 
 
 _digest_cache: str | None = None
@@ -647,7 +738,7 @@ def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
 
 
 def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9) -> Plan:
-    """TEXT provider sequence Antigravity -> OpenRouter -> Agnes; first usable plan wins.
+    """TEXT provider sequence Antigravity -> OpenRouter -> Agnes -> NIM; first usable plan wins.
     (Reverted from OpenRouter-first live evidence: AG text is seconds-fast and scores
     STRONG; OR free models took ~3min/plan and converged to uniform lengths.)"""
     prompt = prompt or PROMPT.format(n=cfg.shots)
@@ -665,8 +756,11 @@ def plan_story(cfg: Config, prompt: str | None = None, temperature: float = 0.9)
                    "outlier competitor Shorts via yt-viral + rea-video dissection; adapt the "
                    "structure/timing, never copy footage or claims unverified by the source):\n" + seeds)
     errors = []
-    for name, fn in (("antigravity", _plan_antigravity), ("openrouter", _plan_openrouter),
-                     ("agnes", _plan_agnes)):
+    stages = ([("antigravity", _plan_antigravity)] if cfg.ag_enabled else [])
+    stages += [("openrouter", _plan_openrouter), ("agnes", _plan_agnes)]
+    if cfg.nim_enabled:
+        stages.append(("nim", _plan_nim))
+    for name, fn in stages:
         try:
             plan = fn(cfg, prompt, temperature)
             log.info("planned via %s: %r (%d shots)", name, plan.title, len(plan.shots))
@@ -2392,8 +2486,8 @@ def _log_quotas(cfg: Config) -> None:
         if r.status_code != 200:
             log.warning("quota check -> %d", r.status_code)
             return
-        watch = {cfg.ag_text_model, cfg.ag_image_model, cfg.ag_image_fallback_model,
-                 *cfg.ag_image_models}
+        watch = {m.strip() for m in cfg.ag_text_model.split(",") if m.strip()}
+        watch |= {cfg.ag_image_model, cfg.ag_image_fallback_model, *cfg.ag_image_models}
         for b in (r.json() or {}).get("buckets") or []:
             if b.get("modelId") in watch:
                 log.info("quota %s remaining=%.2f reset=%s", b.get("modelId"),

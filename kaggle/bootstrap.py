@@ -18,6 +18,9 @@ KAGGLE_KEYS = (
     "ANTIGRAVITY_OAUTH_CLIENT_ID",
     "ANTIGRAVITY_OAUTH_CLIENT_SECRET",
     "ANTIGRAVITY_PROJECT_ID",
+    "NVIDIA_API_KEY",
+    "ANTIGRAVITY_ENABLED",
+    "NIM_ENABLED",
     "ANTIGRAVITY_TEXT_MODEL",
     "ANTIGRAVITY_IMAGE_MODEL",
     "ANTIGRAVITY_IMAGE_FALLBACK_MODEL",
@@ -54,7 +57,9 @@ KAGGLE_KEYS = (
 )
 
 DEFAULT_ENV = {
-    "ANTIGRAVITY_TEXT_MODEL": "gemini-4-hydrogen-sonar",
+    "ANTIGRAVITY_ENABLED": "true",
+    "NIM_ENABLED": "true",
+    "ANTIGRAVITY_TEXT_MODEL": "gemini-helium-high,gemini-4-hydrogen-sonar",
     "ANTIGRAVITY_IMAGE_MODEL": "gemini-3.1-flash-image",
     "ANTIGRAVITY_IMAGE_FALLBACK_MODEL": "gemini-3.1-flash-image",
     "ANTIGRAVITY_IMAGE_MODELS": "gemini-nano-banana-3,gemini-3.1-flash-image",
@@ -89,8 +94,11 @@ def load_secrets() -> None:
             value = client.get_secret(name)
         except Exception:
             continue
+        if not value:
+            continue
+        value = str(value).lstrip("\ufeff").strip()
         if value:
-            os.environ[name] = str(value).strip()
+            os.environ[name] = value
 
 
 def configure_env() -> None:
@@ -114,6 +122,7 @@ def configure_git() -> None:
 
 def apply_injected_env() -> None:
     for key, value in _INJECTED_ENV.items():
+        value = str(value).lstrip("\ufeff").strip() if value else ""
         if value and not os.environ.get(key):
             os.environ[key] = value
 

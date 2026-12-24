@@ -47,7 +47,9 @@ def test_bootstrap_defaults_preserve_explicit_values(monkeypatch):
     monkeypatch.setenv("TTS_BACKEND", "kokoro")
     monkeypatch.setenv("PLAN_CANDIDATES", "5")
     bootstrap.configure_env()
-    assert os.environ["ANTIGRAVITY_TEXT_MODEL"] == "gemini-4-hydrogen-sonar"
+    assert os.environ["ANTIGRAVITY_TEXT_MODEL"] == "gemini-helium-high,gemini-4-hydrogen-sonar"
+    assert os.environ["ANTIGRAVITY_ENABLED"] == "true"
+    assert os.environ["NIM_ENABLED"] == "true"
     assert os.environ["TTS_BACKEND"] == "kokoro"
     assert os.environ["PLAN_CANDIDATES"] == "5"
     assert os.environ["REDDIT_THEORY_FETCH"] == "1"

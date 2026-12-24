@@ -33,7 +33,10 @@ jobs:
           ANTIGRAVITY_OAUTH_CLIENT_ID: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_ID }}
           ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
           ANTIGRAVITY_PROJECT_ID: ${{ vars.ANTIGRAVITY_PROJECT_ID || secrets.ANTIGRAVITY_PROJECT_ID }}
-          ANTIGRAVITY_TEXT_MODEL: ${{ vars.ANTIGRAVITY_TEXT_MODEL || 'gemini-4-hydrogen-sonar' }}
+          ANTIGRAVITY_ENABLED: ${{ vars.ANTIGRAVITY_ENABLED || 'true' }}
+          NIM_ENABLED: ${{ vars.NIM_ENABLED || 'true' }}
+          ANTIGRAVITY_TEXT_MODEL: ${{ vars.ANTIGRAVITY_TEXT_MODEL || 'gemini-helium-high,gemini-4-hydrogen-sonar' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           ANTIGRAVITY_IMAGE_MODEL: ${{ vars.ANTIGRAVITY_IMAGE_MODEL || 'gemini-3.1-flash-image' }}
           ANTIGRAVITY_IMAGE_FALLBACK_MODEL: ${{ vars.ANTIGRAVITY_IMAGE_FALLBACK_MODEL || 'gemini-3.1-flash-image' }}
           ANTIGRAVITY_IMAGE_MODELS: ${{ vars.ANTIGRAVITY_IMAGE_MODELS || 'gemini-nano-banana-3,gemini-3.1-flash-image' }}
