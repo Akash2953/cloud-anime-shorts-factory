@@ -11,3 +11,5 @@ output_short.wav
 __pycache__/
 graphify-out/
 .pytest_cache/
+cloud-anime-shorts-pipeline.log
+repo/

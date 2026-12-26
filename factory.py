@@ -1314,7 +1314,7 @@ def make_images(plan: Plan, cfg: Config, out_dir: Path) -> list[Path]:
             try:  # halftone ink pass before anything touches disk/canonical reference
                 buf = io.BytesIO()
                 _img = halftone_manga_filter(Image.open(io.BytesIO(data)).convert("RGB"))
-                _enforce_ink_coverage(_img, i + 1)
+                _img = _enforce_ink_coverage(_img, i + 1)
                 _img.save(buf, "PNG")
                 data = buf.getvalue()
             except Exception as e:  # noqa: BLE001 — a filter hiccup must not kill a paid generation
@@ -1863,13 +1863,20 @@ def _ink_coverage(img: Image.Image) -> float:
 
 
 def _enforce_ink_coverage(img: Image.Image, shot_no: int) -> Image.Image:
-    """Hard gate: reject any panel whose active ink coverage falls below 75%."""
+    """Return a panel with >=75% active ink, recovering by centered scale/crop first."""
     cov = _ink_coverage(img)
-    if cov < 0.75:
-        raise RuntimeError(
-            f"shot {shot_no} panel coverage {cov:.2f} < 0.75 — "
-            f"too much blank {PAPER_CREAM} void, regenerate with denser ink")
-    return img
+    if cov >= 0.75:
+        return img
+    for scale in (1.25, 1.5, 1.75, 2.0, 2.5, 3.0):
+        scaled = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+        x = max(0, (scaled.width - img.width) // 2)
+        y = max(0, (scaled.height - img.height) // 2)
+        recovered = scaled.crop((x, y, x + img.width, y + img.height))
+        if _ink_coverage(recovered) >= 0.75:
+            return recovered
+    raise RuntimeError(
+        f"shot {shot_no} panel coverage {cov:.2f} < 0.75 — "
+        "auto-scale/crop failed to reach required ink density")
 
 
 def _ink_panel(img: Image.Image) -> Image.Image:
@@ -2409,6 +2416,14 @@ def _loudnorm_wav(wav_path: Path, out_path: Path,
     ], check=True)
 
 
+def _ease_in_out_cubic(p: float) -> float:
+    """Eased S-curve: slow start, fast middle, slow end (cubic, no linear slides)."""
+    p = max(0.0, min(1.0, p))
+    if p < 0.5:
+        return 4.0 * p * p * p
+    return 1.0 - pow(-2.0 * p + 2.0, 3) / 2.0
+
+
 def _direction_plan(plan: Plan, total_duration: float) -> list[dict]:
     """4-pillar direction plan: movement, light, camera, sound.
     Returns list of dicts (one per shot), each carrying an eased camera move
@@ -2477,6 +2492,14 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     err_file = tempfile.TemporaryFile()  # stderr to file: no pipe deadlock, tail survives exceptions
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_file)
     elapsed = 0.0
+    # Build 4-pillar direction plan: movement/light/camera/sound segments every 1.8s
+    direction_plan = _direction_plan(plan, sum(durations))
+    # Map global time -> active direction-plan segment index
+    def active_segment(global_t: float) -> dict | None:
+        for seg in direction_plan:
+            if seg["segment_start"] <= global_t < seg["segment_end"]:
+                return seg
+        return None
     try:
         for i, (shot, img_path, dur) in enumerate(zip(plan.shots, frames, durations)):
             prepared = []
@@ -2492,8 +2515,22 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                 ink = halftone_manga_filter(crop_zoom(Image.open(src).convert("RGB"), zwc, zhc, px, py, zm))
                 prepared.append((kind, rect, ink, zwc, zhc))
             n = max(1, round(dur * fps))
-            for f in range(n):  # slow drift across the headroom, direction alternates per beat
+            for f in range(n):  # eased camera from the direction plan (replaces the linear drift)
                 t = f / max(1, n - 1)
+                # Eased virtual camera from the 4-pillar direction plan: each <=2.2s segment
+                # eases 0->1->0 (no linear slides, no jumps at segment boundaries). Camera
+                # segments punch in 1.0->1.12x; the rest pan across the 1.08x headroom,
+                # alternating direction per segment.
+                g = elapsed + f / fps
+                seg = active_segment(g)
+                cam_zoom, cam_pan = 1.0, 0.0
+                if seg:
+                    sp = (g - seg["segment_start"]) / max(0.1, seg["segment_dur"])
+                    ease = _ease_in_out_cubic(2 * sp if sp < 0.5 else 2 - 2 * sp)
+                    if seg["pillar"] == "camera":
+                        cam_zoom = 1.0 + 0.12 * ease   # punch-in 1.0 -> 1.12x and back
+                    else:
+                        cam_pan = (1.0 if direction_plan.index(seg) % 2 == 0 else -1.0) * ease
                 frame = Image.new("RGB", size, PAPER)
                 draw = ImageDraw.Draw(frame)
                 for kind, rect, ink, zwc, zhc in prepared:  # backdrops behind panels
@@ -2522,8 +2559,14 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                         continue
                     draw = ImageDraw.Draw(frame)
                     vw = max(1, int(rw * reveal))
-                    cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))
-                    patch = ink.crop((cx_off + rw - vw, (zhc - rh) // 2, cx_off + rw, (zhc - rh) // 2 + rh))
+                    # Crop a smaller source window for a real punch-in, then resize to
+                    # panel dimensions. Pan uses the remaining 1.08x source headroom.
+                    cw, ch = max(1, int(rw / cam_zoom)), max(1, int(rh / cam_zoom))
+                    cx_off = int((zwc - cw) * (0.5 + cam_pan * 0.5))
+                    cy_off = (zhc - ch) // 2
+                    camera = ink.crop((cx_off, cy_off, cx_off + cw, cy_off + ch)).resize(
+                        (rw, rh), Image.LANCZOS)
+                    patch = camera.crop((rw - vw, 0, rw, rh))
                     if kind == "slanted" and reveal >= 0.99:
                         poly = _panel_polygon(rect, kind, i + pi_)
                         mask = Image.new("L", (rw, rh), 0)

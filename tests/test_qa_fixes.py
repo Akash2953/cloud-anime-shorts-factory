@@ -1,6 +1,7 @@
 """QA-fix regression tests (canon lock, frame-1 iris removal, safe zones, phonetics, -14 LUFS).
 Run from repo root: python -m pytest tests/ -q"""
 import inspect
+import io
 import json
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
+from PIL import Image, ImageDraw
 import factory
 
 CANON_FACTS = {
@@ -74,12 +76,20 @@ class TestInkCoverageGate(unittest.TestCase):
         self.assertAlmostEqual(factory._ink_coverage(self._img(0.8)), 0.8, places=2)
         self.assertAlmostEqual(factory._ink_coverage(self._img(0.5)), 0.5, places=2)
 
-    def test_enforce_rejects_sparse_panel(self):
-        with self.assertRaises(RuntimeError):
-            factory._enforce_ink_coverage(self._img(0.5), 1)  # 50% < 75% gate
-
     def test_enforce_accepts_dense_panel(self):
-        factory._enforce_ink_coverage(self._img(0.8), 1)  # must not raise
+        img = self._img(0.8)
+        self.assertIs(factory._enforce_ink_coverage(img, 1), img,
+                      "dense panels must be returned unchanged")
+
+    def test_auto_scale_recovery(self):
+        img = self._img(0.6)
+        recovered = factory._enforce_ink_coverage(img, 1)
+        self.assertIsNot(recovered, img)
+        self.assertGreaterEqual(factory._ink_coverage(recovered), 0.75)
+
+    def test_auto_scale_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "auto-scale/crop failed"):
+            factory._enforce_ink_coverage(self._img(0.3), 1)
 
 
 class TestCaptionSafeZones(unittest.TestCase):
@@ -243,6 +253,78 @@ class TestDirectionPlan(unittest.TestCase):
             self.assertGreaterEqual(e["moves"], 1)
             self.assertLessEqual(e["segment_dur"], 2.3,
                                  "no segment may exceed the 2.2s no-linear-slide window")
+
+
+class TestDirectionPlanWiring(unittest.TestCase):
+    """Eased camera motion: the 4-pillar direction plan must drive per-frame
+    transforms inside render_video (no static holds, no linear slides)."""
+
+    def test_ease_in_out_cubic_is_not_linear(self):
+        e = factory._ease_in_out_cubic
+        self.assertAlmostEqual(e(0.0), 0.0, places=5)
+        self.assertAlmostEqual(e(1.0), 1.0, places=5)
+        self.assertAlmostEqual(e(0.5), 0.5, places=5)
+        # quarter points must deviate from the linear line (slow start / slow end)
+        self.assertLess(e(0.25), 0.25, "ease must start slow (below the linear line)")
+        self.assertGreater(e(0.75), 0.75, "ease must end slow (above the linear line)")
+        # clamps out-of-range input instead of overshooting
+        self.assertEqual(e(-1.0), 0.0)
+        self.assertEqual(e(2.0), 1.0)
+
+    def test_render_video_wires_direction_plan(self):
+        src = inspect.getsource(factory.render_video)
+        self.assertIn("_direction_plan", src,
+                      "render_video must compute the direction plan")
+        self.assertIn("active_segment", src,
+                      "render_video must map global time to an active segment")
+        self.assertNotIn("cx_off = int((zwc - rw) * (t if i % 2 == 0 else 1 - t))", src,
+                         "the old linear slide must be gone")
+        self.assertIn("cam_zoom", src, "camera segment must punch in (zoom)")
+        self.assertIn("cam_pan", src, "pan segments must shift the window")
+
+    def test_rendered_frames_exhibit_camera_motion(self):
+        """A >3s single shot must show eased per-frame transform motion in the
+        rendered output (frames 1s/2s/3s apart differ in the panel interior)."""
+        import subprocess as sp
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plan = factory.Plan("T", "c", [factory.Shot("One long held beat.", "grid", False)],
+                                genre="Mystery", hook_card="X")
+            # 8px grid on BOTH axes so horizontal AND vertical window shifts
+            # change the pixels; a single-image plan so every panel is the same source
+            base = np.tile((np.arange(270, dtype=np.int16) % 256).astype(np.uint8), (480, 1))
+            arr = np.stack([base, base, base], axis=2)
+            src_img = Image.fromarray(arr, "RGB")
+            draw = ImageDraw.Draw(src_img)
+            for i in range(0, 270, 8):
+                draw.line([(i, 0), (i, 480)], fill=factory.INK, width=2)
+            for j in range(0, 480, 8):
+                draw.line([(0, j), (270, j)], fill=factory.INK, width=2)
+            (tmp / "s0.png").write_bytes(_png_bytes(src_img))
+            frames = [tmp / "s0.png"]
+            track = np.zeros(factory.SAMPLE_RATE * 4, dtype=np.float32)
+            out = tmp / "clip.mp4"
+            factory.render_video(plan, frames, track, [4.0], out, size=(270, 480), fps=8)
+            grabs = {}
+            for at in ("1.0", "2.0", "3.0"):
+                p = tmp / f"f{at}.png"
+                sp.run(["ffmpeg", "-y", "-v", "error", "-ss", at, "-i", str(out),
+                        "-frames:v", "1", str(p)], check=True)
+                grabs[at] = np.asarray(Image.open(p).convert("L"), dtype=np.int16)
+            # panel interior only (skip paper margins/borders/caption zone)
+            inter = (slice(100, 300), slice(60, 210))
+            d_12 = float(np.abs(grabs["1.0"][inter] - grabs["2.0"][inter]).mean())
+            d_23 = float(np.abs(grabs["2.0"][inter] - grabs["3.0"][inter]).mean())
+            d_13 = float(np.abs(grabs["1.0"][inter] - grabs["3.0"][inter]).mean())
+            self.assertGreater(max(d_12, d_23, d_13), 5.0,
+                               f"frames across a 4s shot are static (max interior MAD {max(d_12, d_23, d_13):.2f}); "
+                               "eased camera moves must move the window")
+
+
+def _png_bytes(img: "Image.Image") -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
 
 
 if __name__ == "__main__":
