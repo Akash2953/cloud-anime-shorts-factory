@@ -408,7 +408,7 @@ class TestAuditFixes(unittest.TestCase):
 
     def test_phonetic_map_tts_only(self):
         out = factory._phonetic("Gege hid Sukuna from Yuji and Ryomen saw it.")
-        self.assertIn("Geh gay", out)
+        self.assertIn("Geh-geh", out)
         self.assertIn("Soo-koo-nah", out)
         self.assertIn("Yoo-jee", out)
         self.assertIn("Ree-oh-men", out)
@@ -429,7 +429,7 @@ class TestAuditFixes(unittest.TestCase):
         with unittest.mock.patch.dict(sys.modules, {"kokoro_onnx": fake}), \
                 unittest.mock.patch.object(factory, "_ensure_kokoro", return_value=("m", "v")):
             factory.narrate(texts, "af_heart")
-        self.assertIn("Geh gay", captured["text"])
+        self.assertIn("Geh-geh", captured["text"])
         self.assertEqual(texts[0], "Did Gege plan Sukuna from Chapter 1?")
 
     def test_script_bans_essay_outline_filler(self):
@@ -909,7 +909,7 @@ class TestMalformedJsonTolerance(unittest.TestCase):
 
     def test_prompt_pronunciation_example_is_concrete_json(self):
         self.assertNotIn("<Japanese proper noun", factory.PROMPT)
-        self.assertIn('"Gege": "Geh gay"', factory.PROMPT)
+        self.assertIn('"Gege": "Geh-geh"', factory.PROMPT)
 
 
 class TestGenericAnimeLock(unittest.TestCase):
@@ -976,7 +976,7 @@ class TestGenericAnimeLock(unittest.TestCase):
 
     def test_audit_pronunciation_pacing_and_canon(self):
         out = factory._phonetic("Mahito healed Mechamaru, Kokichi Muta, before Shibuya; Gege wrote it.")
-        for want in ("Mah-hee-toh", "Meh-kah-mah-roo", "Koh-kee-chee", "Moo-tah", "Shibooya", "Geh gay"):
+        for want in ("Mah-hee-toh", "Meh-kah-mah-roo", "Koh-kee-chee", "Moo-tah", "Shee-boo-yah", "Geh-geh"):
             self.assertIn(want, out)
         self.assertNotIn("Mahito", out)
         self.assertLessEqual(factory.PAUSE_S, 0.15)  # trimmed inter-beat silence (160-175 WPM target)

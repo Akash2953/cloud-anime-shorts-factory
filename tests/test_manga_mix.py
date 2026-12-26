@@ -126,8 +126,8 @@ class TestMangaRender(unittest.TestCase):
             band1 = f1[int(h * 0.08):int(h * 0.12), :int(w * 0.79)]
             exact0 = int(((np.abs(band0 - (220, 20, 60)) < 30).all(axis=2)).sum())
             exact1 = int(((np.abs(band1 - (220, 20, 60)) < 30).all(axis=2)).sum())
-            self.assertGreater(exact0, 100, exact0)
-            self.assertLess(exact1, exact0 * 0.3, (exact0, exact1))
+            self.assertLess(exact0, 30, (exact0, "no hook card at frame 1"))
+            self.assertLess(exact1, 30, (exact0, exact1))
             # panel is B&W ink + spot wash: many near-grey pixels, no raw pure-blue frame color
             panel = f1[int(h * 0.3):int(h * 0.55), int(w * 0.2):int(w * 0.8)]
             grey = (np.abs(panel[:, :, 0] - panel[:, :, 2]) < 12)

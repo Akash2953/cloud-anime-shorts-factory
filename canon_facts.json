@@ -1,0 +1,34 @@
+{
+  "series": "Jujutsu Kaisen",
+  "characters": {
+    "Todo": {
+      "full_name": "Aoi Todo",
+      "visual_spec": "spiky black hair, bandaged hands, dark gakuran uniform, golden eyes",
+      "canon_props": ["Vibraslap", "bento box", "cigarette"],
+      "canon_mechanics": ["Boogie Woogie"]
+    }
+  },
+  "props": {
+    "Vibraslap": {
+      "description": "a small wooden percussion instrument with a springy metal tang that vibrates when shaken",
+      "material": "wood body with a springy metal tang",
+      "geometry": "flat rounded wooden rectangle with a central thumb-hole and a flexible metal tongue",
+      "scene_refs": [
+        {"chapter": "259", "description": "Todo claps the Vibraslap to punctuate a Boogie Woogie swap"},
+        {"chapter": "260", "description": "Todo keeps beat on the Vibraslap during the Boogie Woogie exchange"}
+      ]
+    }
+  },
+  "mechanics": {
+    "Boogie Woogie": {
+      "rule": "exchanges the user's position with any target within 20 meters; the swapped target keeps all momentum and velocity",
+      "limit": "cannot target oneself; trigger is a clap or the Vibraslap's rattle",
+      "audio_cue": "sharp wooden rattle from the Vibraslap"
+    }
+  },
+  "forbidden_continuity_breaks": [
+    "two normal bandaged hands in the final shot",
+    "sci-fi robotic prosthetic hand instead of the wooden Vibraslap",
+    "character speaking without bandages when the scene requires them"
+  ]
+}

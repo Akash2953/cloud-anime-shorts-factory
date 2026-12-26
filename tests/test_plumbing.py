@@ -486,7 +486,7 @@ class TestBedsAndInk(unittest.TestCase):
         t = np.arange(factory.SAMPLE_RATE // 2) / factory.SAMPLE_RATE
         clips = [(0.3 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)] * 2
         mixed, durs = factory.build_mix(clips, "synth")
-        voice, d2 = factory.build_track(clips)
+        voice, d2 = factory.build_track(clips, twist_silence_s=0.18)
         n = int(sum(d2) * factory.SAMPLE_RATE)
         voice = np.pad(voice, (0, max(0, n - len(voice))))[:n].astype(np.float64)
         bed = factory.synth_bed("synth", n / factory.SAMPLE_RATE)
@@ -574,7 +574,7 @@ class TestHookTiming(unittest.TestCase):
                 subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(at), "-i", str(out),
                                 "-frames:v", "1", str(p)], check=True)
                 return np.asarray(Image.open(p).convert("RGB")).astype(int)
-            self.assertGreater(exact_count(grab(1.7)), 100)
+            self.assertLess(exact_count(grab(1.7)), 30)
             self.assertLess(exact_count(grab(1.9)), 30)
 
 

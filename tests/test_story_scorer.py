@@ -153,8 +153,8 @@ class TestAuditUpgrades(unittest.TestCase):
         plan = factory.Plan("Why Did Gojo Let The Prison Realm Close?", "Gojo", "Mystery", [], protagonist_gender="male")
         self.assertEqual(factory.voice_for_plan(plan, factory.Config()), "am_michael")
         self.assertEqual(factory._edge_voice("am_michael"), "en-US-AndrewNeural")
-        self.assertIn("Shibooya", factory._phonetic("Shibuya"))
-        self.assertIn("Geh gay", factory._phonetic("Gege"))
+        self.assertIn("Shee-boo-yah", factory._phonetic("Shibuya"))
+        self.assertIn("Geh-geh", factory._phonetic("Gege"))
 
     def test_evidence_lock_capped_and_template_opener_flagged(self):
         import factory
