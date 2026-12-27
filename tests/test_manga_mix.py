@@ -132,9 +132,12 @@ class TestMangaRender(unittest.TestCase):
             panel = f1[int(h * 0.3):int(h * 0.55), int(w * 0.2):int(w * 0.8)]
             grey = (np.abs(panel[:, :, 0] - panel[:, :, 2]) < 12)
             self.assertGreater(float(grey.mean()), 0.3)
-            # bottom band now holds the spot-coloured end card, not paper
+            # end card sits above the Shorts UI dead zone (y <= 0.74), not in the bottom band
+            moved = f1[int(h * 0.69):int(h * 0.73), int(w * 0.1):int(w * 0.9)]
+            moved_spot = float((np.abs(moved - (220, 20, 60)) < 30).all(axis=2).mean())
+            self.assertGreater(moved_spot, 0.3, moved_spot)
             bottom = f1[int(h * 0.97), w // 2]
-            self.assertTrue(np.allclose(bottom, (220, 20, 60), atol=30), bottom)
+            self.assertTrue(np.allclose(bottom, factory.PAPER, atol=20), bottom)
 
 
 class TestScreentoneAndAnimation(unittest.TestCase):

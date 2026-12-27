@@ -3,9 +3,15 @@
   "characters": {
     "Todo": {
       "full_name": "Aoi Todo",
-      "visual_spec": "spiky black hair, bandaged hands, dark gakuran uniform, golden eyes",
-      "canon_props": ["Vibraslap", "bento box", "cigarette"],
-      "canon_mechanics": ["Boogie Woogie"]
+      "visual_spec": "spiky black hair, bandaged left stump with wooden vibraslap strapped on, never two normal hands, dark gakuran uniform, golden eyes",
+      "canon_props": [
+        "Vibraslap",
+        "bento box",
+        "cigarette"
+      ],
+      "canon_mechanics": [
+        "Boogie Woogie"
+      ]
     }
   },
   "props": {
@@ -14,8 +20,14 @@
       "material": "wood body with a springy metal tang",
       "geometry": "flat rounded wooden rectangle with a central thumb-hole and a flexible metal tongue",
       "scene_refs": [
-        {"chapter": "259", "description": "Todo claps the Vibraslap to punctuate a Boogie Woogie swap"},
-        {"chapter": "260", "description": "Todo keeps beat on the Vibraslap during the Boogie Woogie exchange"}
+        {
+          "chapter": "259",
+          "description": "Todo claps the Vibraslap to punctuate a Boogie Woogie swap"
+        },
+        {
+          "chapter": "260",
+          "description": "Todo keeps beat on the Vibraslap during the Boogie Woogie exchange; bandaged left stump with wooden vibraslap strapped on, never two normal hands"
+        }
       ]
     }
   },

@@ -508,10 +508,13 @@ class TestAuditRender(unittest.TestCase):
                     means.append(float(tile.mean()))
             distinct = len({round(m / 40) for m in means})
             self.assertGreaterEqual(distinct, 3, means)
-            bar = lambda a: float((np.abs(a[int(h * 0.94):int(h * 0.99), int(w * 0.1):int(w * 0.9)]
+            bar = lambda a: float((np.abs(a[int(h * 0.68):int(h * 0.74), int(w * 0.1):int(w * 0.9)]
                                          - factory.VERMILION).max(axis=2) < 30).mean())
+            bottom_bar = lambda a: float((np.abs(a[int(h * 0.94):int(h * 0.99), int(w * 0.1):int(w * 0.9)]
+                                                 - factory.VERMILION).max(axis=2) < 30).mean())
             self.assertLess(bar(self._grab(out, 2.05, tmp)), 0.05)   # final beat, VO still running
-            self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card
+            self.assertGreater(bar(self._grab(out, 2.8, tmp)), 0.3)  # after VO: end card above dead zone
+            self.assertLess(bottom_bar(self._grab(out, 2.8, tmp)), 0.05)
 
 
 class TestGeminiImageStage(unittest.TestCase):

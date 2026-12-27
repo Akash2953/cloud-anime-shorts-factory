@@ -79,6 +79,11 @@ class TestCanonLock(unittest.TestCase):
         facts = factory._load_canon_facts()
         self.assertIsNotNone(facts, "canon_facts.json must exist and parse at repo root")
         self.assertIn("forbidden_continuity_breaks", facts)
+        phrase = "bandaged left stump with wooden vibraslap strapped on, never two normal hands"
+        self.assertIn(phrase, facts["characters"]["Todo"]["visual_spec"])
+        ch260 = [r for r in facts["props"]["Vibraslap"]["scene_refs"] if r["chapter"] == "260"]
+        self.assertTrue(ch260 and phrase in ch260[0]["description"],
+                        "Todo Ch. 260 canon ref must keep the single bandaged left stump + wooden Vibraslap")
 
 
 class TestFrameOneScrollStop(unittest.TestCase):
@@ -169,6 +174,41 @@ class TestCaptionSafeZones(unittest.TestCase):
         self.assertIn("0.14", src)
         self.assertIn("0.74", src)
 
+    def test_impact_caption_box_covers_full_line_including_last_word(self):
+        from PIL import Image, ImageDraw
+        Wd, Hd = 1080, 1920
+        frame = Image.new("RGB", (Wd, Hd), factory.PAPER)
+        draw = ImageDraw.Draw(frame)
+        rects, texts = [], []
+        orig_rect = ImageDraw.ImageDraw.rectangle
+        orig_text = ImageDraw.ImageDraw.text
+
+        def rect_spy(d, box, **kw):
+            rects.append(box)
+            return orig_rect(d, box, **kw)
+
+        def text_spy(d, xy, text, **kw):
+            texts.append((xy, text, kw.get("font")))
+            return orig_text(d, xy, text, **kw)
+
+        ImageDraw.ImageDraw.rectangle = rect_spy
+        ImageDraw.ImageDraw.text = text_spy
+        try:
+            factory._impact_caption(
+                draw, "Extraordinary Sorcerer Channels Cursed Energy",
+                y=1200, Wd=Wd, Hd=Hd, progress=0.0, spot=(218, 41, 28))
+        finally:
+            ImageDraw.ImageDraw.rectangle = orig_rect
+            ImageDraw.ImageDraw.text = orig_text
+        self.assertGreaterEqual(len(rects), 2)
+        self.assertGreaterEqual(len(texts), 2)
+        main_box = rects[-1]  # first rect is the offset shadow, second is the ink box
+        right_edges = [xy[0] + draw.textlength(text, font=font) for xy, text, font in texts]
+        self.assertLessEqual(max(right_edges), main_box[2],
+                             "final highlighted word spills past the black caption box")
+        self.assertGreaterEqual(main_box[2] - max(right_edges), 5,
+                                "black caption box must include right padding after the last word")
+
 
 class TestPhraseAwareCaptions(unittest.TestCase):
     def test_named_entity_never_splits(self):
@@ -191,12 +231,43 @@ class TestPhraseAwareCaptions(unittest.TestCase):
         flat = [w for c in factory._caption_chunks(text) for w in c]
         self.assertEqual(len(flat), len(text.upper().split()))
 
+    def test_chapter_number_never_splits(self):
+        chunks = factory._caption_chunks("You've read Todo's Chapter 260 swap backwards.")
+        self.assertTrue(any("CHAPTER" in c and "260" in c for c in chunks), chunks)
+        self.assertFalse(any("CHAPTER" in c and "260" not in c for c in chunks), chunks)
+        self.assertFalse(any("260" in c and "CHAPTER" not in c for c in chunks), chunks)
+
+    def test_character_and_technique_names_never_split(self):
+        chunks = factory._caption_chunks(
+            "In Shinjuku Showdown, Aoi Todo used Boogie Woogie on Sukuna.")
+        for left, right in (("AOI", "TODO"), ("BOOGIE", "WOOGIE")):
+            self.assertTrue(any(left in c and right in c for c in chunks), chunks)
+            self.assertFalse(any(left in c and right not in c for c in chunks), chunks)
+            self.assertFalse(any(right in c and left not in c for c in chunks), chunks)
+
+    def test_locked_phrase_is_case_insensitive(self):
+        chunks = factory._caption_chunks("aoi todo and boogie woogie changed chapter 260")
+        flat = [" ".join(c) for c in chunks]
+        self.assertTrue(any("AOI TODO" in c for c in flat), flat)
+        self.assertTrue(any("BOOGIE WOOGIE" in c for c in flat), flat)
+        self.assertTrue(any("CHAPTER 260" in c for c in flat), flat)
+
+    def test_initials_and_colon_extended_names_never_split(self):
+        cases = (
+            ("Watch out for Monkey D. Luffy now.", "MONKEY", "LUFFY"),
+            ("Gojo used Cursed Technique Lapse: Blue.", "CURSED TECHNIQUE", "BLUE"),
+            ("Sukuna cast Domain Expansion: Malevolent Shrine.", "DOMAIN EXPANSION", "MALEVOLENT"),
+        )
+        for text, left, right in cases:
+            flat = [" ".join(c) for c in factory._caption_chunks(text)]
+            self.assertTrue(any(left in c and right in c for c in flat), (text, flat))
+
 
 class TestPhonetics(unittest.TestCase):
     def test_required_entries(self):
         want = {"Todo": "Toh-doh", "Shibuya": "Shee-boo-yah",
                 "Shinjuku": "Sheen-joo-koo", "Gege": "Geh-geh",
-                "Vibraslap": "Vee-brah-slap"}
+                "Vibraslap": "Vy-bruh-slap"}
         for name, respelling in want.items():
             self.assertEqual(factory.BASE_PRONUNCIATION.get(name), respelling)
 
@@ -204,7 +275,73 @@ class TestPhonetics(unittest.TestCase):
         out = factory._phonetic("Todo claps the Vibraslap in Shinjuku", factory.BASE_PRONUNCIATION)
         self.assertNotIn("Todo", out)          # replaced by respelling
         self.assertIn("Toh-doh", out)
-        self.assertIn("Vee-brah-slap", out)
+        self.assertIn("Vy-bruh-slap", out)
+        self.assertNotIn("Vee-brah-slap", out)
+
+
+class TestScriptHygieneAndUploadTags(unittest.TestCase):
+    def test_double_punctuation_sanitized_in_script_and_captions(self):
+        self.assertEqual(
+            factory._sanitize_script_text("Did Todo's swap break canon,."),
+            "Did Todo's swap break canon,",
+        )
+        flat = [w for c in factory._caption_chunks("Did Todo's swap break canon,.") for w in c]
+        self.assertIn("CANON,", flat)
+        self.assertNotIn("CANON,.", flat)
+
+    def test_parse_plan_sanitizes_double_punctuation(self):
+        shots = [{"narration": "Did Todo's swap break canon,.", "image_prompt": "panel 1"}]
+        shots += [{"narration": "Chapter 1 hides named scar clue.", "image_prompt": f"panel {i}"}
+                  for i in range(2, 13)]
+        plan = factory.parse_plan(json.dumps({
+            "title": "Why Did Todo Swap 50 Times A Second?", "genre": "Mystery",
+            "hook_card": "NEVER ONE PERSON", "character": "a marked sorcerer", "shots": shots,
+        }))
+        self.assertEqual(plan.shots[0].narration, "Did Todo's swap break canon,")
+
+    def test_improve_plan_never_appends_period_after_colon(self):
+        src = inspect.getsource(factory.improve_plan)
+        self.assertIn('".!?,:;"', src)
+
+    def test_title_case_common_words_not_tagged(self):
+        shots = [factory.Shot("Sukuna fired a cursed strike at Todo in Shinjuku.", "x", True),
+                 factory.Shot("The blow missed when Todo swapped.", "y", False)]
+        plan = factory.Plan("Sukuna Was NEVER One Person", "c", shots, genre="Mystery",
+                            visual_subject={"anime_title": "Jujutsu Kaisen",
+                                            "character_name": "Sukuna"})
+        _, tags = factory.build_upload_text(plan)
+        self.assertNotIn("Person", tags)
+        self.assertNotIn("NEVER", tags)
+
+    def test_upload_tags_filter_stopwords_and_possessives(self):
+        shots = [
+            factory.Shot("You've read Todo's Chapter 260 swap backwards.", "vibraslap", True),
+            factory.Shot("In Shinjuku Showdown, Aoi Todo didn't clap his bandaged hands at all.", "hands", False),
+            factory.Shot("He rattled a Vibraslap.", "vibraslap", False),
+            factory.Shot("Boogie Woogie trades positions within 20 meters, and every target keeps its momentum.", "swap", False),
+            factory.Shot("The Vibraslap's tang doesn't stop.", "rattle", False),
+            factory.Shot("One shake fires 50 swaps per second.", "vibraslap", False),
+            factory.Shot("So Sukuna can't track where any strike actually lands.", "sukuna", False),
+            factory.Shot("Hands never clap.", "hands", False),
+            factory.Shot("Velocity carries over.", "arrows", False),
+            factory.Shot("The beat wins.", "beat", False),
+            factory.Shot("Did Todo's swap break canon,.", "canon", False),
+            factory.Shot("or outsmart Sukuna?", "eyes", False),
+        ]
+        plan = factory.Plan(
+            "Why Did Todo Swap 50 Times A Second?", "bandaged sorcerer", shots,
+            genre="Mystery",
+            visual_subject={"anime_title": "Jujutsu Kaisen", "character_name": "Aoi Todo"},
+        )
+        desc, tags = factory.build_upload_text(plan)
+        self.assertEqual(len(tags), 12)
+        lowered = {t.lower() for t in tags}
+        for bad in ("did", "times", "second", "todo's", "chapter", "swap"):
+            self.assertNotIn(bad, lowered, tags)
+        self.assertTrue(all("'" not in t and "’" not in t for t in tags), tags)
+        self.assertIn("Jujutsu Kaisen", tags)
+        self.assertIn("Vibraslap", tags)
+        self.assertNotIn("canon,.", desc)
 
 
 class TestTrimSilenceMargin(unittest.TestCase):
@@ -267,11 +404,76 @@ class TestLoudnormMastering(unittest.TestCase):
             lufs = float(m["input_i"])
             self.assertLess(abs(lufs - (-14.0)), 2.0,
                             f"normalized loudness {lufs} LUFS is not within 2 LU of -14")
+            self.assertLessEqual(float(m["input_tp"]), -1.0,
+                                 f"normalized true peak {m['input_tp']} dBTP exceeds -1.0")
+
+    def test_loudnorm_true_peak_stays_safe_after_aac(self):
+        import soundfile as sf
+        sr = factory.SAMPLE_RATE
+        t = np.arange(int(2.5 * sr)) / sr
+        audio = 0.06 * np.sin(2 * np.pi * 220.0 * t) + 0.03 * np.sin(2 * np.pi * 1320.0 * t)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            raw, norm, aac = tmp / "raw.wav", tmp / "norm.wav", tmp / "clip.m4a"
+            sf.write(str(raw), audio, sr, subtype="PCM_16")
+            factory._loudnorm_wav(raw, norm)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(norm),
+                            "-c:a", "aac", "-b:a", "192k", str(aac)], check=True)
+            measure = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-nostats", "-i", str(aac), "-af",
+                 "loudnorm=I=-14:TP=-1.0:LRA=7:print_format=json", "-f", "null", "-"],
+                capture_output=True, text=True).stderr
+            m = json.loads(measure[measure.find("{"):measure.rfind("}") + 1])
+            self.assertLessEqual(float(m["input_tp"]), -1.0,
+                                 f"AAC true peak {m['input_tp']} dBTP exceeds -1.0")
 
     def test_render_video_uses_2pass_loudnorm(self):
         src = inspect.getsource(factory.render_video)
         self.assertIn("_loudnorm_wav", src,
                       "render_video must run the 2-pass loudnorm helper before muxing")
+
+    def test_render_video_encodes_crf18_medium(self):
+        src = inspect.getsource(factory.render_video)
+        self.assertIn('"-crf", "18"', src)
+        self.assertIn('"-preset", "medium"', src)
+
+
+class TestTransitionsAndEndBanner(unittest.TestCase):
+    def _grab_frame(self, mp4: Path, frame_idx: int, dest: Path) -> "np.ndarray":
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(mp4),
+             "-vf", f"select=eq(n\\,{frame_idx})", "-frames:v", "1", str(dest)],
+            check=True)
+        return np.asarray(Image.open(dest).convert("RGB")).astype(int)
+
+    def test_final_split_never_blanks_and_end_banner_stays_above_dead_zone(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            plan = factory.Plan("Sukuna Was NEVER One Person", "c", [
+                factory.Shot("First beat stays bright here.", "x", True),
+                factory.Shot("or outsmart Sukuna?", "y", False),
+            ], genre="Mystery", hook_card="X")
+            frames = []
+            for j in range(2):
+                p = tmp / f"s{j}.png"
+                Image.new("RGB", (270, 480), (20, 20, 20)).save(p)
+                frames.append(p)
+            out = tmp / "c.mp4"
+            # 0.5s shot 0 + 1.0s final shot at 10fps => final shot starts on frame 5
+            factory.render_video(plan, frames, np.zeros(factory.SAMPLE_RATE * 2, dtype=np.float32),
+                                 [0.5, 1.0], out, size=(270, 480), fps=10)
+            h, w = 480, 270
+            first_final = self._grab_frame(out, 5, tmp / "f5.png")
+            panel_zone = first_final[int(h * 0.12):int(h * 0.55), int(w * 0.1):int(w * 0.9)]
+            dark_frac = float((panel_zone.mean(axis=2) < 120).mean())
+            self.assertGreater(dark_frac, 0.15,
+                               f"final split opens on a blank beige frame (dark frac {dark_frac:.2f})")
+            late = self._grab_frame(out, 13, tmp / "f13.png")
+            red = np.abs(late - np.array(factory.VERMILION)).max(axis=2) < 30
+            self.assertGreater(float(red[int(h * 0.68):int(h * 0.74), int(w * 0.1):int(w * 0.9)].mean()),
+                               0.1, "TO BE CONTINUED bar should sit above the y=0.74 dead zone")
+            self.assertLess(float(red[int(h * 0.94):int(h * 0.99), int(w * 0.1):int(w * 0.9)].mean()),
+                            0.05, "TO BE CONTINUED bar must stay out of the bottom Shorts UI dead zone")
 
 
 class TestDirectionPlan(unittest.TestCase):

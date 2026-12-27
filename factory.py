@@ -318,6 +318,17 @@ def _derive_hook_card(beats: list) -> str:
     return " ".join(first).upper().strip(".,!?")
 
 
+def _sanitize_script_text(text: str) -> str:
+    """Collapse whitespace and duplicate punctuation (e.g. 'canon,.' -> 'canon,')
+    for narration, TTS input, and caption display."""
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    cleaned = re.sub(r"([,;:])\s*[.!?]+", r"\1", cleaned)
+    cleaned = re.sub(r"([.!?])\s*[,;:]+", r"\1", cleaned)
+    cleaned = re.sub(r"([,;:])\1+", r"\1", cleaned)
+    return cleaned
+
+
 def parse_plan(text: str) -> Plan:
     """JSON reply -> Plan. Raises ValueError on anything unusable; caller aborts the run."""
     text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
@@ -328,7 +339,8 @@ def parse_plan(text: str) -> Plan:
         # fell through to slow OpenRouter). One tolerant retry before giving up on the reply.
         data = json.loads(re.sub(r",(\s*[}\]])", r"\1", text))
     raw_shots = [s for s in data.get("shots") or [] if isinstance(s, dict)]
-    shots = [Shot(str(s.get("narration", "")).strip()[:220], str(s.get("image_prompt", "")).strip()[:500],
+    shots = [Shot(_sanitize_script_text(str(s.get("narration", "")))[:220],
+                  str(s.get("image_prompt", "")).strip()[:500],
                   s.get("character") is True)  # strict: JSON string "false" must not become a character shot
              for s in raw_shots]
     usable = [s for s in shots if s.narration and s.image_prompt and len(s.narration.split()) <= 20]
@@ -751,7 +763,7 @@ def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
     """yt-seo upload text: description is ONLY the clean 2-line search snippet (hook +
     evidence beat) plus 5-6 targeted hashtags; returns a 12-tag disambiguation list
     (proper names/spellings, never a wall of unrelated tags or the script pasted twice)."""
-    beats = [s.narration.strip() for s in plan.shots if s.narration.strip()]
+    beats = [_sanitize_script_text(s.narration) for s in plan.shots if s.narration.strip()]
     first = beats[0] if beats else plan.title
     second = beats[1] if len(beats) > 1 else plan.title
     vs = plan.visual_subject or {}
@@ -774,21 +786,65 @@ def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
     desc = "\n".join([first, second, "", " ".join(f"#{h}" for h in hashtags[:6])])
 
     tags: list[str] = []
+    stopwords = {
+        "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "by",
+        "for", "from", "with", "as", "is", "are", "was", "were", "be", "been",
+        "being", "do", "does", "did", "have", "has", "had", "can", "could", "will",
+        "would", "should", "may", "might", "must", "not", "no", "never", "why",
+        "what", "how", "when", "where", "who", "which", "this", "that", "these",
+        "those", "it", "its", "he", "she", "they", "we", "you", "i", "his", "her",
+        "their", "our", "your", "my", "so", "if", "then", "than", "before", "after",
+        "about", "into", "over", "under", "again", "just", "only", "also", "too",
+        "very", "one", "two", "three", "first", "last", "new", "real", "true",
+        "chapter", "chapters", "episode", "episodes", "vol", "volume", "part",
+        "times", "time", "second", "seconds", "swap", "swaps", "break", "breaks",
+        "actually", "really",
+    }
 
     def _add(tag: str) -> None:
-        tag = re.sub(r"\s+", " ", tag).strip(" .,!?")
-        if tag and len(tags) < 12 and tag.lower() not in {t.lower() for t in tags}:
+        tag = re.sub(r"\s+", " ", tag).strip(" .,!?;:\"'")
+        if re.search(r"['’]s$", tag, flags=re.I):
+            return
+        if not tag or tag.lower() in stopwords:
+            return
+        if len(tags) < 12 and tag.lower() not in {t.lower() for t in tags}:
             tags.append(tag)
 
     for cand in (vs.get("anime_title"), vs.get("character_name")):
         if cand:
             _add(str(cand))
-    for text in [plan.title, *beats]:
+    def _tag_name(raw_tok: str) -> str | None:
+        clean = raw_tok.strip(".,!?;:\"'")
+        if re.search(r"['’]s$", clean, flags=re.I):
+            return None
+        if (len(clean) >= 3 and clean[:1].isupper() and not clean.isupper()
+                and clean.lower() not in stopwords):
+            return clean
+        return None
+
+    for text in beats:
         for sent in re.split(r"[.!?]+", text):
-            for tok in sent.split()[1:]:  # mid-sentence capitals = names/places people search
-                name = tok.strip(".,!?'\"")
-                if len(name) >= 3 and name[:1].isupper() and not name.isupper():
+            toks = sent.split()
+            i = 0
+            while i < len(toks):
+                name = _tag_name(toks[i])
+                if name is None:
+                    i += 1
+                    continue
+                j = i + 1
+                while j < len(toks) and not re.search(r"[.,!?;:]$", toks[j - 1]):
+                    nxt = _tag_name(toks[j])
+                    if nxt is None:
+                        break
+                    j += 1
+                if j - i >= 2:
+                    _add(" ".join(t.strip(".,!?;:\"'") for t in toks[i:j]))
+                    i = j
+                elif i > 0:  # mid-sentence single capitals = names/places people search
                     _add(name)
+                    i += 1
+                else:  # don't tag a sentence-initial ordinary word unless part of a multi-word name
+                    i += 1
     for base in ("anime", "anime shorts", "anime theory", "manga", "anime edit",
                  "manga edit", "anime lore", "anime community", "anime explained",
                  "anime breakdown", "anime recap", "anime discussion"):
@@ -905,9 +961,8 @@ def improve_plan(cfg: Config, gen_fn=None, theory: dict | None = None) -> tuple[
         # Clean whitespace/punctuation without ever chopping sentences mid-clause or padding blanks
         for shot in plan.shots:
             if shot.narration:
-                cleaned = re.sub(r"\s+", " ", shot.narration).strip()
-                cleaned = re.sub(r"\s+([.,!?])", r"\1", cleaned)
-                if cleaned and cleaned[-1] not in ".!?":
+                cleaned = _sanitize_script_text(shot.narration)
+                if cleaned and cleaned[-1] not in ".!?,:;":
                     cleaned += "."
                 shot.narration = cleaned
         s = score_script(plan)
@@ -1418,7 +1473,7 @@ def _ensure_kokoro(voice: str) -> tuple[Path, Path]:
 
 BASE_PRONUNCIATION = {
     "Todo": "Toh-doh", "Shibuya": "Shee-boo-yah", "Shinjuku": "Sheen-joo-koo",
-    "Gege": "Geh-geh", "Vibraslap": "Vee-brah-slap",
+    "Gege": "Geh-geh", "Vibraslap": "Vy-bruh-slap",
     "Yuji": "Yoo-jee", "Ryomen": "Ree-oh-men", "Sukuna": "Soo-koo-nah",
     "Gojo": "Goh-joh", "Megumi": "Meh-goo-mee", "Nobara": "Noh-bah-rah", "Kenjaku": "Ken-jah-koo",
     "Mahito": "Mah-hee-toh", "Mechamaru": "Meh-kah-mah-roo", "Kokichi": "Koh-kee-chee",
@@ -2225,57 +2280,85 @@ def _af_brackets(draw: ImageDraw.ImageDraw, rect: tuple, spot: tuple) -> None:
         draw.line([(cx, cy), (cx, cy + sy * arm)], fill=col, width=4)
 
 
+_CAPTION_LOCKED_PHRASES = (
+    "aoi todo", "boogie woogie", "binding vow", "domain expansion",
+    "cursed energy", "cursed technique", "shinjuku showdown",
+)
+_CAPTION_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "by",
+    "for", "from", "with", "as", "is", "are", "was", "were", "be", "been", "being",
+    "do", "does", "did", "have", "has", "had", "can", "could", "will", "would",
+    "should", "may", "might", "must", "not", "no", "never", "why", "what", "how",
+    "when", "where", "who", "which", "this", "that", "these", "those", "it", "its",
+    "he", "she", "they", "we", "you", "you've", "i", "his", "her", "their", "our",
+    "your", "my", "so", "if", "then", "than", "before", "after", "about", "into",
+    "over", "under", "again", "just", "only", "also", "too", "very", "one", "two",
+    "three", "first", "last", "new", "real", "true", "chapter", "chapters",
+    "episode", "episodes", "vol", "volume", "part", "times", "time", "second",
+    "seconds", "swap", "swaps", "break", "breaks", "actually", "really",
+}
+
+
+def _caption_token_word(word: str) -> str:
+    return word.strip(".,!?;:\"'")
+
+
+def _is_caption_name(word: str) -> bool:
+    clean = _caption_token_word(word)
+    return bool(re.fullmatch(r"[A-Z](?:[a-z]+)?(?:['’][A-Za-z]+)*", clean)) and clean.lower() not in _CAPTION_STOPWORDS
+
+
 def _phrase_groups(text: str) -> list[list[str]]:
-    """Group words into phrase units: proper-named entities and digit+number sequences stay together.
-    e.g. ['BOOGIE', 'WOOGIE'] kept as one unit, 'Chapter 260' kept as one unit, '50 swaps' kept as one."""
-    import re
-    # Tokenize preserving potential multi-word units
-    raw = text.upper().split()
+    """Group words into indivisible phrase units: Chapter/Episode + number, locked
+    multi-word character/technique names, and Title Case name runs stay together."""
+    raw = _sanitize_script_text(text).split()
     groups: list[list[str]] = []
-    i = 0
-    while i < len(raw):
-        w = raw[i]
-        # Check if this word starts a named/group phrase
-        is_cap = w[0].isupper() if w else False
-        # Digit sequences
-        dig = re.match(r'^\d+$', w)
-        # Heuristic: keep consecutive cap words together, or digit+word combos
-        if is_cap or dig:
-            # Look ahead for consecutive cap words
+    i, n = 0, len(raw)
+    while i < n:
+        clean = _caption_token_word(raw[i])
+        if (re.fullmatch(r"(?i)chapter|episode|ep\.?|vol\.?|volume", clean)
+                and i + 1 < n and re.fullmatch(r"\d+", _caption_token_word(raw[i + 1]))):
+            groups.append([raw[i].upper(), raw[i + 1].upper()])
+            i += 2
+            continue
+        phrase = next((p.split() for p in _CAPTION_LOCKED_PHRASES
+                       if i + len(p.split()) <= n and all(
+                           _caption_token_word(raw[i + k]).lower() == part
+                           for k, part in enumerate(p.split()))), None)
+        if phrase:
+            end = i + len(phrase)
+            while end < n and _is_caption_name(raw[end]):
+                end += 1
+            groups.append([raw[k].upper() for k in range(i, end)])
+            i = end
+            continue
+        if _is_caption_name(raw[i]):
             j = i + 1
-            while j < len(raw) and (raw[j][0].isupper() if raw[j] else False):
+            while j < n and _is_caption_name(raw[j]):
                 j += 1
-            # Also include following digit-word if present
-            if j < len(raw) and re.match(r'^\d+$', raw[j]):
-                j += 1
-            groups.append(raw[i:j])
+            groups.append([raw[k].upper() for k in range(i, j)])
             i = j
-        else:
-            groups.append([w])
-            i += 1
+            continue
+        groups.append([raw[i].upper()])
+        i += 1
     return groups
 
 
 def _caption_chunks(text: str, chunk_size: int = 4) -> list[list[str]]:
-    """Split a spoken beat into balanced 3-4 word chunks so the entire line is captioned.
-    Uses phrase-aware grouping so named entities and numbers never split across flashes."""
-    punct = ".,!?;:\"'"
-    # Build phrase groups first
+    """Split a spoken beat into balanced 3-4 word chunks so the entire line is captioned
+    without ever splitting locked names, techniques, or chapter numbers across flashes."""
     groups = _phrase_groups(text)
-    # Now concatenate groups into chunks of chunk_size tokens
-    words: list[str] = []
-    for g in groups:
-        words.extend(g)
-    if not words:
+    if not groups:
         return []
-    if len(words) <= chunk_size:
-        return [words]
-    n_chunks = max(2, (len(words) + chunk_size - 1) // chunk_size)
-    chunks, idx = [], 0
-    for c in range(n_chunks):
-        step = min(chunk_size, len(words) - idx)
-        chunks.append(words[idx:idx + step])
-        idx += step
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    for group in groups:
+        if cur and len(cur) + len(group) > chunk_size:
+            chunks.append(cur)
+            cur = []
+        cur.extend(group)
+    if cur:
+        chunks.append(cur)
     return chunks
 
 
@@ -2288,36 +2371,43 @@ def _impact_caption(draw: ImageDraw.ImageDraw, text: str, y: int, Wd: int, Hd: i
         return
     ci = min(len(chunks) - 1, max(0, int(progress * len(chunks))))
     words = chunks[ci]
-    size = max(18, int(Hd * 0.032))
-    font = _font(size)
-    txt = " ".join(words)
-    while size > 12 and draw.textlength(txt, font=font) > Wd * 0.84:
-        size -= 3; font = _font(size)
-    tw = draw.textlength(txt, font=font)
     # Shorts safe zone: y = 14%..74%, x = 8%..82%
     safe_y0 = int(Hd * 0.14)
     safe_y1 = int(Hd * 0.74)
     safe_x0 = int(Wd * 0.08)
     safe_x1 = int(Wd * 0.82)
-    x = max(safe_x0, min((Wd - tw) / 2, safe_x1 - tw))
-    x = int(x)
-    pad_x, pad_y = max(10, size // 2), max(6, size // 4)
+    safe_w = safe_x1 - safe_x0
+    size = max(18, int(Hd * 0.032))
+    while True:
+        font = _font(size)
+        pad_x, pad_y = max(10, size // 2), max(6, size // 4)
+        space_w = draw.textlength(" ", font=font)
+        word_ws = [draw.textlength(w, font=font) for w in words]
+        tw = sum(word_ws) + space_w * max(0, len(words) - 1)
+        if size <= 12 or tw + 2 * pad_x <= safe_w:
+            break
+        size -= 3
     font_h = font.size if hasattr(font, "size") else size
-    # Clamp y so the caption box stays inside the safe zone
-    y = max(safe_y0, min(y, safe_y1 - font_h - pad_y))
+    box_w = tw + 2 * pad_x
+    box_h = font_h + 2 * pad_y
+    x_box = int(max(safe_x0, min((Wd - box_w) / 2, safe_x1 - box_w)))
+    x = x_box + pad_x
+    y_box = int(max(safe_y0, min(y - pad_y, safe_y1 - box_h)))
+    y_text = y_box + pad_y
     sh = max(3, int(Wd * 5 / 1080))
-    # offset spot shadow + crisp ink box (STYLE.md narration box feel)
-    draw.rectangle([max(safe_x0, x - pad_x + sh), max(safe_y0, y - pad_y + sh),
-                     min(safe_x1, x + tw + pad_x + sh), min(safe_y1, y + font_h + pad_y + sh)], fill=spot)
-    draw.rectangle([max(safe_x0, x - pad_x), max(safe_y0, y - pad_y),
-                     min(safe_x1, x + tw + pad_x), min(safe_y1, y + font_h + pad_y)], fill=INK, outline=PAPER_CREAM, width=max(1, sh // 2))
+    # offset spot shadow + crisp ink box (STYLE.md narration box feel); box includes full
+    # rendered line width (including the final highlighted word) plus horizontal padding.
+    sh_x = max(safe_x0, min(x_box + sh, safe_x1 - box_w))
+    sh_y = max(safe_y0, min(y_box + sh, safe_y1 - box_h))
+    draw.rectangle([sh_x, sh_y, sh_x + box_w, sh_y + box_h], fill=spot)
+    draw.rectangle([x_box, y_box, x_box + box_w, y_box + box_h],
+                   fill=INK, outline=PAPER_CREAM, width=max(1, sh // 2))
     punch_i = next((j for j in range(len(words) - 1, -1, -1)
                     if words[j] not in {"THE", "A", "AN", "OF", "TO", "IN", "ON", "FOR", "AND", "OR", "IT", "IS"}), len(words) - 1)
-    px = x
+    px = float(x)
     for j, word in enumerate(words):
-        draw.text((px, y), word, font=font, fill=spot if j == punch_i else (255, 255, 255))
-        px += draw.textlength(word + " ", font=font)
-
+        draw.text((px, y_text), word, font=font, fill=spot if j == punch_i else (255, 255, 255))
+        px += word_ws[j] + (space_w if j < len(words) - 1 else 0.0)
 
 def _hook_card(draw: ImageDraw.ImageDraw, text: str, rect: tuple, spot: tuple) -> None:
     """Frame-1 flash card: spot-accent fill, ink border, uppercase bold white text."""
@@ -2404,10 +2494,12 @@ def _shake_offset(bt: float, amp: float, seed: int) -> tuple[int, int]:
 
 
 def _loudnorm_wav(wav_path: Path, out_path: Path,
-                  target_i=-14.0, target_tp=-1.0, target_lra=7.0) -> None:
-    """Two-pass loudness normalization for WAV files.
+                  target_i=-14.0, target_tp=-2.0, target_lra=7.0) -> None:
+    """Two-pass loudness normalization + limiter for WAV files.
     Pass 1: measure input_i/input_tp/input_lra/input_thresh/target_offset.
-    Pass 2: apply loudnorm with measured values (linear=true). Silent input is copied untouched."""
+    Pass 2: apply loudnorm with measured values (linear=true) and a -2 dBFS limiter so AAC
+    inter-sample overshoot still lands at or below -1.0 dBTP in the final MP4.
+    Silent input is copied untouched."""
     import subprocess, json, shutil
     stderr = subprocess.run(
         ["ffmpeg", "-y", "-i", str(wav_path), "-af",
@@ -2437,7 +2529,8 @@ def _loudnorm_wav(wav_path: Path, out_path: Path,
         f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:"
         f"measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
         f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:"
-        f"offset={m['target_offset']}:linear=true",
+        f"offset={m['target_offset']}:linear=true,"
+        "alimiter=limit=0.794:attack=5:release=50:level=disabled",
         "-c:a", "pcm_s16le", str(out_path)
     ], check=True)
 
@@ -2514,7 +2607,7 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
     silent = out.with_suffix(".silent.mp4")
     cmd = ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent)]
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", str(silent)]
     err_file = tempfile.TemporaryFile()  # stderr to file: no pipe deadlock, tail survives exceptions
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_file)
     elapsed = 0.0
@@ -2582,9 +2675,8 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     # panel ink-in: wipe from the right (reading direction) over 0.12s,
                     # second montage panel staggered +0.05s (STYLE SS5)
                     stagger = 0.05 if len(prepared) <= 4 else 0.015  # burst grids build in <0.2s
-                    reveal = max(0.0, min(1.0, (f / fps - pi_ * stagger) / 0.12))
-                    if reveal <= 0:
-                        continue
+                    # start partly revealed so shot cuts never flash a blank beige frame
+                    reveal = max(0.45, min(1.0, (f / fps - pi_ * stagger) / 0.12))
                     draw = ImageDraw.Draw(frame)
                     vw = max(1, int(rw * reveal))
                     # Crop a smaller source window for a real punch-in, then resize to
@@ -2647,8 +2739,10 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
                     draw.text((pr[2] - 30, pr[3] - int(Hd * 0.028)), "13", font=pfont, fill=INK)
                     pass  # no speech bubble (audit: finale bubble duplicated the caption)
                 if prepared[0][0] == "page_left" and f / fps >= max(0.0, dur - 0.8):  # end card AFTER the VO line
-                    ex0, ey0, ex1 = main_rect[0], main_rect[3] + int(Hd * 0.018), pr[2] if len(prepared) > 1 else main_rect[2]
-                    ey1 = ey0 + int(Hd * 0.055)
+                    ex0 = main_rect[0]
+                    ex1 = prepared[1][1][2] if len(prepared) > 1 else main_rect[2]
+                    ey0 = int(Hd * 0.68)
+                    ey1 = min(int(Hd * 0.74), ey0 + int(Hd * 0.055))
                     draw.rectangle([ex0, ey0, ex1, ey1], fill=spot, outline=INK, width=bw)
                     font_jp, kana = _font_jp(max(18, int((ey1 - ey0) * 0.58)))
                     label = "つづく TO BE CONTINUED" if kana else "TO BE CONTINUED"
@@ -2896,11 +2990,12 @@ def load_plan(path: Path) -> Plan:
         narration = shot.get("narration")
         if not isinstance(narration, str) or not narration.strip():
             raise ValueError(f"plan {path} shot {i + 1} must have non-empty string narration")
+        narration = _sanitize_script_text(narration)
         image_prompt = shot.get("image_prompt", "manga panel")
         character = shot.get("character", i == 0)
         if not isinstance(image_prompt, str) or not isinstance(character, bool):
             raise ValueError(f"plan {path} shot {i + 1} has invalid image_prompt or character type")
-        shots.append(Shot(narration.strip(), image_prompt.strip(), character))
+        shots.append(Shot(narration, image_prompt.strip(), character))
 
     optional_text = {
         "character": "",
