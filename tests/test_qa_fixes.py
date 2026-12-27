@@ -39,6 +39,42 @@ class TestCanonLock(unittest.TestCase):
         src = inspect.getsource(factory.parse_plan)
         self.assertIn("_validate_canon_lock", src)
 
+    def _plan_payload(self, title, shots):
+        return json.dumps({
+            "title": title, "genre": "Mystery", "hook_card": "NEVER ONE PERSON",
+            "character": "a marked sorcerer", "shots": shots,
+        })
+
+    @staticmethod
+    def _valid_shots():
+        # 12 shots x 6 words = 72, inside the 26-30s spoken band
+        return [{"narration": "Chapter 1 hides named scar clue.", "image_prompt": f"panel {i}"}
+                for i in range(12)]
+
+    def test_parse_plan_rejects_title_over_40_chars(self):
+        with self.assertRaises(ValueError):
+            factory.parse_plan(self._plan_payload(
+                "Luffy Was NEVER Conquering The Sea Before Chapter 1", self._valid_shots()))
+
+    def test_parse_plan_keeps_title_at_40_chars(self):
+        title = "Mahito Was NEVER Healing Souls Today 79!"  # exactly 40
+        self.assertEqual(len(title), 40)
+        plan = factory.parse_plan(self._plan_payload(title, self._valid_shots()))
+        self.assertEqual(plan.title, title)
+
+    def test_parse_plan_rejects_script_outside_65_75_words(self):
+        short = [{"narration": "Beat names Chapter 1.", "image_prompt": "panel"} for _ in range(3)]
+        with self.assertRaises(ValueError):
+            factory.parse_plan(self._plan_payload("Sukuna Was NEVER One Person", short))
+        long = [{"narration": " ".join(["word"] * 20), "image_prompt": "panel"} for _ in range(4)]
+        with self.assertRaises(ValueError):
+            factory.parse_plan(self._plan_payload("Sukuna Was NEVER One Person", long))
+
+    def test_parse_plan_accepts_script_inside_65_75_words(self):
+        plan = factory.parse_plan(self._plan_payload("Sukuna Was NEVER One Person", self._valid_shots()))
+        words = sum(len(s.narration.split()) for s in plan.shots)
+        self.assertTrue(65 <= words <= 75, words)
+
     def test_canon_facts_file_loads(self):
         facts = factory._load_canon_facts()
         self.assertIsNotNone(facts, "canon_facts.json must exist and parse at repo root")
@@ -253,6 +289,13 @@ class TestDirectionPlan(unittest.TestCase):
             self.assertGreaterEqual(e["moves"], 1)
             self.assertLessEqual(e["segment_dur"], 2.3,
                                  "no segment may exceed the 2.2s no-linear-slide window")
+
+    def test_camera_moves_vary(self):
+        plan = factory.Plan("t", "c", [factory.Shot(f"beat {i}", f"img {i}") for i in range(12)])
+        entries = factory._direction_plan(plan, 28.0)
+        directions = {e["direction"] for e in entries}
+        self.assertTrue({"punch_in", "pan", "pullback"} <= directions,
+                        f"camera moves must vary, got {directions}")
 
 
 class TestDirectionPlanWiring(unittest.TestCase):

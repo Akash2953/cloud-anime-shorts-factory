@@ -279,4 +279,5 @@ def theory_prompt_block(theory: dict | None) -> str:
             f"build the Short from THIS thread, do not invent a different topic): "
             f"\"{theory.get('title', '')}\". Evidence: {body}\n"
             "Convert it into the 5-beat script: contradiction, missed canon clue, 2-step deduction, "
-            "twist + 3 punchlines, debate trigger. Title: one of the 3 formulas, under 60 chars.")
+            "twist + 3 punchlines, debate trigger. Title: one of the 3 formulas, under 40 chars. "
+            "Total script: 65-75 spoken words.")

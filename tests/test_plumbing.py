@@ -37,6 +37,7 @@ STRONG_BEATS = [
     "She burned the ribbon, kept the letters, and couldn't speak her name.",
     "Now Mina writes, and her voice lives in every letter she saved.",
 ]
+PARSEABLE_BEATS = [f"Beat {i} keeps story moving forward." for i in range(12)]  # 72 words
 
 
 def _plan(title, beats):
@@ -76,7 +77,7 @@ def _plan_json():
     return json.dumps({"title": "The Voice She Sold", "genre": "Horror",
                        "hook_card": "IT ATE MY MEMORIES", "character": "Mina, red coat",
                        "shots": [{"narration": b, "image_prompt": "scene", "character": False}
-                                 for b in STRONG_BEATS]})
+                                 for b in PARSEABLE_BEATS]})
 
 
 class TestGateBoundaries(unittest.TestCase):
@@ -174,10 +175,7 @@ class TestProviderChains(unittest.TestCase):
             self.assertIn(n, str(ctx.exception))
 
     def test_openrouter_walks_models_past_429_and_stub(self):
-        valid = json.dumps({"title": "The Voice She Sold", "genre": "Horror",
-                            "hook_card": "IT ATE MY MEMORIES", "character": "Mina, red coat",
-                            "shots": [{"narration": b, "image_prompt": "scene", "character": False}
-                                      for b in STRONG_BEATS]})
+        valid = _plan_json()
         def resp(status, payload=None, text=""):
             return SimpleNamespace(status_code=status, text=text,
                                    json=lambda: (_ for _ in ()).throw(ValueError("no json")) if payload is None else payload)
@@ -302,7 +300,7 @@ class TestTheorySpec(unittest.TestCase):
         self.assertIn("Sukuna Was NEVER One Person", text)
         self.assertIn("r/Jujutsushi", text)
         self.assertIn("#DA291C", text)
-        self.assertIn("95–115", text)
+        self.assertIn("65–75", text)
         captured = {}
 
         def fake_ag(cfg, prompt, temp):
@@ -326,14 +324,23 @@ class TestTheorySpec(unittest.TestCase):
             "hook_card": "NEVER ONE PERSON",
             "character": "a pink-haired boy with tattoos",
             "shots": [
-                {"narration": "Sukuna was never one person at all.",
+                {"narration": "Sukuna was never truly one person at all in the canon story.",
                  "image_prompt": "close-up of Sukuna's copyrighted face smiling",
                  "character": True},
-                {"narration": "Chapter 1 already split the name in two.",
+                {"narration": "Chapter 1 already split the name in two across the old shrine.",
                  "image_prompt": "anime screenshot of a shrine",
                  "character": False},
-                {"narration": "Did Gege plan this from Chapter 1?",
+                {"narration": "Did Gege plan this from Chapter 1, or is it really a reach?",
                  "image_prompt": "hands holding a split mask",
+                 "character": False},
+                {"narration": "The dark vessel carried a second voice that nobody heard clearly.",
+                 "image_prompt": "two shadows on a wall diagram",
+                 "character": False},
+                {"narration": "Every careful fan missed the quiet clue hidden inside that first panel.",
+                 "image_prompt": "open manga book with spine",
+                 "character": False},
+                {"narration": "The final panel reveals the split mask hidden beneath the old shrine floor.",
+                 "image_prompt": "split mask under shrine stones",
                  "character": False},
             ],
         }))
@@ -460,13 +467,20 @@ class TestConfigAndParse(unittest.TestCase):
     def test_parse_plan_character_string_false_and_caps(self):
         payload = {"title": "T", "genre": "Horror", "hook_card": "ONE TWO THREE FOUR FIVE SIX",
                    "character": "Mina",
-                   "shots": [{"narration": "Mina sold her voice for 12 letters.", "image_prompt": "box", "character": "false"},
-                             {"narration": "It held 12 only.", "image_prompt": "letters"},
-                             {"narration": "None at all.", "image_prompt": "dark"},
+                   "shots": [{"narration": "Mina sold her voice for 12 letters at the old Harrow Lane shop last night.",
+                              "image_prompt": "box", "character": "false"},
+                             {"narration": "It held 12 only, wrapped in dark blue ink and a knotted red ribbon.",
+                              "image_prompt": "letters"},
+                             {"narration": "None at all remained inside the brass box after midnight that cold morning.",
+                              "image_prompt": "dark"},
+                             {"narration": "Mina knocked 9 times and the heavy brass door opened slowly for her.",
+                              "image_prompt": "door"},
+                             {"narration": "The dark shopkeeper smiled and quietly locked the heavy brass box forever.",
+                              "image_prompt": "shop"},
                              {"narration": "missing prompt shot"},
                              {"narration": " ".join(["word"] * 30), "image_prompt": "too long"}]}
         plan = factory.parse_plan(json.dumps(payload))
-        self.assertEqual(len(plan.shots), 3)          # invalid + overlong dropped
+        self.assertEqual(len(plan.shots), 5)          # invalid + overlong dropped
         self.assertTrue(plan.shots[0].character)      # hybrid rule: shot 1 is always the hero panel
         self.assertEqual(plan.hook_card, "ONE TWO THREE FOUR FIVE")
 

@@ -17,11 +17,11 @@
   evidence object lock ("Canonical evidence appearance: {evidence_visual_spec}") so symbolic panels
   draw the exact source object (e.g. golden eight-handled ritual dharma wheel) instead of a generic
   stand-in; named IP is stripped from those prompts.
-- Runtime: 40–45 seconds (95–115 spoken words)
+- Runtime: 26–30 seconds (65–75 spoken words)
 - Core Angle: Canon-Contradiction Theory (NOT "What If" fanfic, NOT shipping, NOT power-scaling lists)
 
 
-## Proven Title Patterns (pick 1 per Short, < 60 chars)
+## Proven Title Patterns (pick 1 per Short, < 40 chars)
 1. The Impossible Claim: "[Character] Was NEVER [Canon Assumption]"
    - Example: "Sukuna Was NEVER One Person" (3.59x median)
 2. The Question (Lore Paradox): "Why Did [Character] [Contradict Canon Detail]?"
@@ -30,13 +30,13 @@
    - Example: "What Was Asta's True Magic Before He Lost It?" (10.83x median)
 
 
-## 5-Beat Script Structure (42s target)
-- Beat 1 (0–3.5s, Frame-1 Flash): Direct-address open loop in 9–11 words — "You missed why [Subject] was never [Assumption] in Chapter [N]?" (bare declaratives score WEAK in the yt hook scorer: ADDRESS/CURIOSITY floors).
-- Beat 2 (3.2–13s): Give the exact canon detail everyone missed (chapter/arc clue).
-- Beat 3 (13–24.5s): Walk through the Reddit theory's core deduction as punchy spoken lore.
+## 5-Beat Script Structure (26–30s target)
+- Beat 1 (0–4s, Frame-1 Flash): Direct-address open loop in 6–11 words — "You missed why [Subject] was never [Assumption] in Chapter [N]?" (bare declaratives score WEAK in the yt hook scorer: ADDRESS/CURIOSITY floors).
+- Beat 2 (4–10s): Give the exact canon detail everyone missed (chapter/arc clue).
+- Beat 3 (10–18s): Walk through the Reddit theory's core deduction as punchy spoken lore.
   Ban essay-outline filler ("Step one:", "Step two:", "examine...", "notice...").
-- Beat 4 (24.5–37.5s): Drop the twist / implication that reframes a major scene + 3 rapid punchlines.
-- Beat 5 (37.5–42s): End on a 1-line debate trigger ("Did Gege plan this from Chapter 1, or is this a reach?") + TO BE CONTINUED card.
+- Beat 4 (18–24s): Drop the twist / implication that reframes a major scene + 3 rapid punchlines.
+- Beat 5 (24–30s): End on a 1-line debate trigger ("Did Gege plan this from Chapter 1, or is this a reach?") + TO BE CONTINUED card.
 
 
 ## Visual Rule for Manga Panels (hybrid)

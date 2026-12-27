@@ -107,7 +107,7 @@ hook leak / cliffs / slide. The scorer also uses upstream's `hooks.json` formula
 5-property panel (advisory note in HOOK; verdict <40 costs 10), and its title-lint
 checks (≤60 desktop / ≤40 mobile truncation, vague words, no number/name,
 front-loaded subject, hook-card/title word overlap). Upload text is yt-seo shaped
-(`build_upload_text()`: snippet-first description, ≤15 disambiguation tags).
+(`build_upload_text()`: 2-line snippet description + 5-6 hashtags, 12-tag disambiguation list).
 
 `tools/research.py` is the combined competitor-research stage: yt-dlp channel
 collection → swipe ranking (≥4 videos/channel median rule) → download top outliers

@@ -50,10 +50,12 @@ class Smoke(unittest.TestCase):
     def test_parse_plan_rejects_garbage(self):
         with self.assertRaises(ValueError):
             factory.parse_plan('{"title":"x","shots":[]}')
-        p = factory.parse_plan('```json\n{"title":"T","character":"c","shots":['
-                               '{"narration":"a","image_prompt":"b"},'
-                               '{"narration":"a","image_prompt":"b"},'
-                               '{"narration":"a","image_prompt":"b"}]}\n```')
+        payload = json.dumps({
+            "title": "T", "character": "c",
+            "shots": [{"narration": f"Beat {i} keeps the tense story moving forward without any filler words at all.",
+                       "image_prompt": "b"} for i in range(5)],
+        })
+        p = factory.parse_plan(f"```json\n{payload}\n```")
         self.assertEqual(p.title, "T")
 
     def test_track_pause_math(self):

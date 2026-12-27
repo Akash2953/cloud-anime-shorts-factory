@@ -48,26 +48,34 @@ class TestTitleLint(unittest.TestCase):
         messy = score_plan("The Amazing Epic Tale Of Mahito Healing Souls In Chapter 79",
                            ["Never believe Mahito healed Mechamaru in Chapter 79."])
         d = messy["dimensions"]["PACKAGING"]["detail"]
-        self.assertIn("mobile", d)
+        self.assertIn(">40", d)
         self.assertIn("vague", d)
         self.assertLess(messy["dimensions"]["PACKAGING"]["score"], clean["dimensions"]["PACKAGING"]["score"])
 
 
 class TestSeoUploadText(unittest.TestCase):
     def test_snippet_first_description_and_disambiguation_tags(self):
-        plan = factory.Plan("Mahito Was NEVER Healing Souls", "patchwork sorcerer",
-                            [factory.Shot("Never believe Mahito healed Mechamaru in Chapter 79.", "hand", True),
-                             factory.Shot("Kokichi Muta made a Binding Vow in Shibuya's underground.", "seal", False)],
+        shots = [factory.Shot("Never believe Mahito healed Mechamaru in Chapter 79.", "hand", True),
+                 factory.Shot("Kokichi Muta made a Binding Vow in Shibuya's underground.", "seal", False)]
+        shots += [factory.Shot(f"Panel {i} hides scar clue.", f"panel {i}", False)
+                  for i in range(2, 12)]  # 68 spoken words total
+        plan = factory.Plan("Mahito Was NEVER Healing Souls", "patchwork sorcerer", shots,
                             visual_subject={"anime_title": "Jujutsu Kaisen", "character_name": "Mahito",
                                             "character_visual_spec": "patchwork face scars"})
         desc, tags = factory.build_upload_text(plan)
-        lines = desc.splitlines()
+        lines = [ln for ln in desc.splitlines() if ln.strip()]
         self.assertEqual(lines[0], "Never believe Mahito healed Mechamaru in Chapter 79.")
         self.assertIn("Binding Vow", lines[1])  # evidence beat is the snippet's second line
-        self.assertLessEqual(len(tags), 15)
+        self.assertEqual(len(lines), 3, "description is two search lines + one hashtag line only")
+        self.assertNotIn("Panel 2", desc, "full script must not be pasted again")
+        hashtags = lines[2].split()
+        self.assertTrue(all(h.startswith("#") for h in hashtags), hashtags)
+        self.assertTrue(5 <= len(hashtags) <= 6, hashtags)
+        self.assertNotIn("#shorts", desc)
+        self.assertEqual(len(tags), 12)
         self.assertEqual(len(tags), len({t.lower() for t in tags}))
         self.assertIn("Jujutsu Kaisen", tags)
-        self.assertIn("shorts", tags)
+        self.assertNotIn("shorts", tags)  # generic filler is not a targeted tag
 
 
 class TestResearchSeedsBlock(unittest.TestCase):

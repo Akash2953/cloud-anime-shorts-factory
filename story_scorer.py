@@ -73,7 +73,7 @@ def hook_score(text: str) -> dict:
 
 WPM = 165                      # measured narrator pace (~2.75 words/sec)
 WORDS_PER_SEC = WPM / 60
-TARGET_SECONDS = (36.0, 48.0)  # theory band 95-115 words spoken (~35-42s) + inter-beat pauses
+TARGET_SECONDS = (26.0, 30.0)  # theory band 65-75 words spoken (~24-27s) + inter-beat pauses
 TARGET_BEATS = (9, 12)
 MAX_BEAT_SECONDS = 5.8         # ~16 words/beat (prevents mid-clause truncation)
 
@@ -321,12 +321,8 @@ def clean_text_issues(title: str, beats: list[str]) -> list[str]:
 def _packaging(title: str, beats: list[str], hook_card: str | None) -> tuple[int, str, str]:
     score, notes, hints = 100.0, [], []
     t = (title or "").strip()
-    if len(t) > 60:  # theory swipe spec: titles under 60 chars
-        score -= 45; notes.append(f"title is {len(t)} chars (>60)"); hints.append("shorten the title to <60 characters")
-    elif len(t) > 55:
-        score -= 10; notes.append(f"title is {len(t)} chars (>55)"); hints.append("shorten the title to <60 characters")
-    if 40 < len(t) <= 60:  # yt-package title.py: mobile feed truncates near 40 chars (independent of desktop)
-        score -= 10; notes.append(f"title is {len(t)} chars (>40 mobile feed truncates)"); hints.append("front-load the subject inside 40 characters for mobile")
+    if len(t) > 40:  # mobile feed truncates near 40 chars; parse_plan rejects longer titles
+        score -= 45; notes.append(f"title is {len(t)} chars (>40)"); hints.append("shorten the title to <=40 characters")
     caps = [w for w in _words(t) if len(w) > 1 and w.isupper()]
     if len(caps) > 2:
         score -= 10 * (len(caps) - 2); notes.append(f"{len(caps)} ALL-CAPS title words"); hints.append("use at most 2 ALL-CAPS words in the title")

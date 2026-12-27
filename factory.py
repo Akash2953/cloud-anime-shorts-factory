@@ -353,9 +353,14 @@ def parse_plan(text: str) -> Plan:
     shots = usable[:20]
     if len(shots) < 3:
         raise ValueError(f"plan has only {len(shots)} usable shot(s), need >= 3")
-    title = str(data.get("title", "")).strip()[:100]
+    word_count = sum(len(s.narration.split()) for s in shots)
+    if not 65 <= word_count <= 75:
+        raise ValueError(f"plan has {word_count} spoken words, need 65-75 for a 26-30s runtime")
+    title = str(data.get("title", "")).strip()
     if not title:
         raise ValueError("plan has no title")
+    if len(title) > 40:
+        raise ValueError(f"plan title is {len(title)} characters, max 40")
     genre = str(data.get("genre", "")).strip()
     if not any(k.lower() == genre.lower() for k in GENRE_PRESETS):
         genre = infer_genre(title + " " + " ".join(s.narration for s in shots))
@@ -411,23 +416,23 @@ character in the THEORY SOURCE block (any series: Jujutsu Kaisen, One Piece, Dr.
 as JSON only, no prose outside the JSON. NOT What-If fanfic, NOT shipping, NOT a power-scaling list.
 Narrator tone: a calm, low, ominous mystery storyteller addressing the viewer — measured and
 skeptical, never sing-song, bright, or children's storybook.
-Title under 60 characters, one of: "[Character] Was NEVER [Canon Assumption]",
+Title under 40 characters, one of: "[Character] Was NEVER [Canon Assumption]",
 "Why Did [Character] [Contradict Canon Detail]?", or
 "What Was [Character]'s Real [Power/Identity] Before [Event]?".
 5 spoken groups mapped onto exactly {n} shots in this order:
-  Beat 1 (0-3.5s): natural, punchy direct-address or contradiction hook in 6-11 words
+  Beat 1 (0-4s): natural, punchy direct-address or contradiction hook in 6-11 words
   that confirms the title subject and names a tension word or digit chapter (e.g.
   "You read Mahoraga's wheel backwards in Shinjuku." or "Every fan missed what Chapter 79
   actually proved about Mahito."). NEVER force awkward synthetic question grammar like
   "You missed why X was never Y?" — write natural spoken English.
-  Beat 2 (3.2-13s): the specific canon evidence everyone missed (digit chapter, named place/scene).
-  Beat 3 (13-24.5s): the Reddit theory's core deduction as punchy spoken lore grounded in the
+  Beat 2 (4-10s): the specific canon evidence everyone missed (digit chapter, named place/scene).
+  Beat 3 (10-18s): the Reddit theory's core deduction as punchy spoken lore grounded in the
   thread's actual chapter facts — never essay-outline filler (ban "Step one:", "Step two:",
   "examine...", "notice..."; write like a person arguing online, not a school essay).
-  Beat 4 (24.5-37.5s): the twist/implication reframing a major scene, ending with 3 rapid punchlines.
-  Beat 5 (37.5-42s): ONE debate-trigger line that repeats a content word from beat 1 and poses a
-           topic‑specific question (e.g. “Did the author plan X from the start, or is it a retro‑fit?”)
-           — never reuse the template “Did Gege plan … from Chapter 1?”
+  Beat 4 (18-24s): the twist/implication reframing a major scene, ending with 3 rapid punchlines.
+  Beat 5 (24-30s): ONE debate-trigger line that repeats a content word from beat 1 and poses a
+           topic-specific question (e.g. "Did the author plan X from the start, or is it a retro-fit?")
+           — never reuse the template "Did Gege plan … from Chapter 1?"
   that repeats a content word from beat 1.
 {{"title": "...", "genre": "Mystery", "protagonist_gender": "<male|female|neutral>",
   "hook_card": "<3-5 UPPERCASE words flashed on frame 1, e.g. NEVER ONE PERSON>",
@@ -456,7 +461,7 @@ Exactly {n} shots, every beat directly causing the next (because/then) — NEVER
 disconnected filler fragments ("Shadows crawl.", "Run.", "Panic.") to vary length.
 HARD RULE: every beat MUST be a complete, grammatically finished sentence of 5-16 words
 (NEVER chop a sentence mid-clause to hit a word count, and NEVER pad with 1-2 word filler
-fragments like "It remembered." or "They split."). Total script: 95-120 spoken words.
+fragments like "It remembered." or "They split."). Total script: 65-75 spoken words.
 Group targets for exactly {n} shots across a 26‑30s runtime (~65‑75 spoken words total):
  Beat 1 (~0‑4s, shot 1, 6‑11w) hook opens mid‑tension with a tension word or digit chapter.
  Beat 2 (~4‑10s, shots 2‑3, ~16w) canon evidence (digit chapter + named place/scene).
@@ -743,21 +748,38 @@ def _research_seeds_block(path: Path = Path("data/research_seeds.json")) -> str:
 
 
 def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
-    """yt-seo upload text: description's first two lines are the search snippet (hook +
-    evidence beat, in query words), then the full spoken script; tags are disambiguation
-    only (proper names/spellings, <=15) — never a wall of unrelated tags."""
+    """yt-seo upload text: description is ONLY the clean 2-line search snippet (hook +
+    evidence beat) plus 5-6 targeted hashtags; returns a 12-tag disambiguation list
+    (proper names/spellings, never a wall of unrelated tags or the script pasted twice)."""
     beats = [s.narration.strip() for s in plan.shots if s.narration.strip()]
     first = beats[0] if beats else plan.title
     second = beats[1] if len(beats) > 1 else plan.title
-    desc = "\n".join([first, second, "", plan.title, "", *beats, "", "#shorts"])
+    vs = plan.visual_subject or {}
+
+    hashtags: list[str] = []
+
+    def _add_hash(tag: str) -> None:
+        slug = re.sub(r"[^A-Za-z0-9]", "", tag)
+        if slug and len(hashtags) < 6 and slug.lower() not in {h.lower() for h in hashtags}:
+            hashtags.append(slug)
+
+    for cand in (vs.get("anime_title"), vs.get("character_name"), plan.genre,
+                 "AnimeShorts", "AnimeTheory", "AnimeLore"):
+        if cand:
+            _add_hash(str(cand))
+    for cand in ("Anime", "Manga", "AnimeEdit", "MangaEdit", "AnimeCommunity"):
+        if len(hashtags) >= 5:
+            break
+        _add_hash(cand)
+    desc = "\n".join([first, second, "", " ".join(f"#{h}" for h in hashtags[:6])])
+
     tags: list[str] = []
 
     def _add(tag: str) -> None:
         tag = re.sub(r"\s+", " ", tag).strip(" .,!?")
-        if tag and len(tags) < 15 and tag.lower() not in {t.lower() for t in tags}:
+        if tag and len(tags) < 12 and tag.lower() not in {t.lower() for t in tags}:
             tags.append(tag)
 
-    vs = plan.visual_subject or {}
     for cand in (vs.get("anime_title"), vs.get("character_name")):
         if cand:
             _add(str(cand))
@@ -767,7 +789,11 @@ def build_upload_text(plan: Plan) -> tuple[str, list[str]]:
                 name = tok.strip(".,!?'\"")
                 if len(name) >= 3 and name[:1].isupper() and not name.isupper():
                     _add(name)
-    for base in ("anime", "shorts"):
+    for base in ("anime", "anime shorts", "anime theory", "manga", "anime edit",
+                 "manga edit", "anime lore", "anime community", "anime explained",
+                 "anime breakdown", "anime recap", "anime discussion"):
+        if len(tags) >= 12:
+            break
         _add(base)
     return desc[:5000], tags
 
@@ -2445,7 +2471,7 @@ def _direction_plan(plan: Plan, total_duration: float) -> list[dict]:
             "segment_end": end,
             "segment_dur": seg_dur,
             "pillar": pillar,
-            "direction": "punch_in" if pillar == "camera" else "pan",
+            "direction": ("punch_in", "pan", "pullback")[w % 3],
             "moves": moves,
         })
     return plan_entries
@@ -2518,17 +2544,19 @@ def render_video(plan: Plan, frames: list[Path], track: np.ndarray, durations: l
             for f in range(n):  # eased camera from the direction plan (replaces the linear drift)
                 t = f / max(1, n - 1)
                 # Eased virtual camera from the 4-pillar direction plan: each <=2.2s segment
-                # eases 0->1->0 (no linear slides, no jumps at segment boundaries). Camera
-                # segments punch in 1.0->1.12x; the rest pan across the 1.08x headroom,
-                # alternating direction per segment.
+                # eases 0->1->0 (no linear slides, no jumps at segment boundaries). Moves
+                # cycle punch-in 1.0->1.12x, pullback 1.12x->1.0, and pan across the
+                # 1.08x headroom, alternating pan direction per segment.
                 g = elapsed + f / fps
                 seg = active_segment(g)
                 cam_zoom, cam_pan = 1.0, 0.0
                 if seg:
                     sp = (g - seg["segment_start"]) / max(0.1, seg["segment_dur"])
                     ease = _ease_in_out_cubic(2 * sp if sp < 0.5 else 2 - 2 * sp)
-                    if seg["pillar"] == "camera":
+                    if seg["direction"] == "punch_in":
                         cam_zoom = 1.0 + 0.12 * ease   # punch-in 1.0 -> 1.12x and back
+                    elif seg["direction"] == "pullback":
+                        cam_zoom = 1.12 - 0.12 * ease  # pullback 1.12x -> 1.0 and back
                     else:
                         cam_pan = (1.0 if direction_plan.index(seg) % 2 == 0 else -1.0) * ease
                 frame = Image.new("RGB", size, PAPER)

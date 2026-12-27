@@ -142,6 +142,10 @@ class TestHybridPrompts(unittest.TestCase):
                  "image_prompt": "two shadows on a wall diagram", "character": False},
                 {"narration": "Did Gege plan this from Chapter 1, or is this a reach?",
                  "image_prompt": "open manga book with spine", "character": False},
+                {"narration": "The hidden shrine carving proves the vessel always carried two souls.",
+                 "image_prompt": "carved shrine stone with two faces", "character": False},
+                {"narration": "Every fan missed the quiet clue planted inside that very first chapter.",
+                 "image_prompt": "ink-stained chapter page with seal", "character": False},
             ]}))
 
     def test_panel1_is_original_stylized_character(self):
@@ -182,6 +186,10 @@ class TestHybridPrompts(unittest.TestCase):
                 {"narration": "You missed why Mahoraga's wheel kept turning?", "image_prompt": "hero", "character": True},
                 {"narration": "The wheel above its head turns as it adapts.", "image_prompt": "a spinning wheel", "character": False},
                 {"narration": "Every turn brought it closer to cutting Infinity.", "image_prompt": "eyes and wheel", "character": False},
+                {"narration": "The golden wheel adapted to every attack thrown at it that night.", "image_prompt": "golden wheel glowing", "character": False},
+                {"narration": "Each new adaptation made the pale giant harder to defeat again.", "image_prompt": "pale giant silhouette", "character": False},
+                {"narration": "Did Gege plan that wheel from the start or was it pure luck?", "image_prompt": "open manga panel", "character": False},
+                {"narration": "The wheel never stopped turning after that night.", "image_prompt": "wheel in dark shrine", "character": False},
             ]}
         p = factory.parse_plan(json.dumps(data))
         self.assertEqual(p.visual_subject["evidence_visual_spec"],
@@ -902,10 +910,20 @@ class TestMalformedJsonTolerance(unittest.TestCase):
                    ' {"narration": "Chapter 1 already split the name.",'
                    ' "image_prompt": "mask", "character": false,},'
                    ' {"narration": "Did Gege plan this, or is it a reach?",'
-                   ' "image_prompt": "book", "character": false,},],}')
+                   ' "image_prompt": "book", "character": false,},'
+                   ' {"narration": "The dark vessel carried a second voice inside the shrine.",'
+                   ' "image_prompt": "vessel", "character": false,},'
+                   ' {"narration": "Every fan missed the quiet clue hidden in that first panel.",'
+                   ' "image_prompt": "panel", "character": false,},'
+                   ' {"narration": "The old carving proves the vessel always held two separate souls.",'
+                   ' "image_prompt": "carving", "character": false,},'
+                   ' {"narration": "The shrine carving shows two souls inside one body.",'
+                   ' "image_prompt": "shrine", "character": false,},'
+                   ' {"narration": "Every fan missed that quiet clue in Chapter 1.",'
+                   ' "image_prompt": "clue", "character": false,},],}')
         plan = factory.parse_plan(payload)
         self.assertEqual(plan.title, "Sukuna Was NEVER One Person")
-        self.assertEqual(len(plan.shots), 3)
+        self.assertEqual(len(plan.shots), 8)
 
     def test_prompt_pronunciation_example_is_concrete_json(self):
         self.assertNotIn("<Japanese proper noun", factory.PROMPT)
@@ -915,7 +933,7 @@ class TestMalformedJsonTolerance(unittest.TestCase):
 class TestGenericAnimeLock(unittest.TestCase):
     def _generic_plan(self):
         return factory.parse_plan(json.dumps({
-            "title": "Luffy Was NEVER Conquering The Sea Before Chapter 1",
+            "title": "Luffy Was NEVER Free Before Chapter 1",
             "genre": "Adventure", "hook_card": "NEVER BEFORE CHAPTER 1",
             "character": "ignored legacy field",
             "visual_subject": {
@@ -930,6 +948,14 @@ class TestGenericAnimeLock(unittest.TestCase):
                  "image_prompt": "a random smiling sailor face close-up", "character": True},
                 {"narration": "The straw hat carries the whole promise.",
                  "image_prompt": "straw hat on a wooden post", "character": False},
+                {"narration": "The dark ship carried a hidden promise across the quiet sea.",
+                 "image_prompt": "ship under storm clouds", "character": False},
+                {"narration": "Every careful fan missed the quiet clue inside that first panel.",
+                 "image_prompt": "straw hat on a wooden post", "character": False},
+                {"narration": "Did the author plan that promise before the very first chapter began?",
+                 "image_prompt": "old map with a marked scar", "character": False},
+                {"narration": "The quiet clue was hidden inside that very first panel.",
+                 "image_prompt": "open book with hat sketch", "character": False},
             ]}))
 
     def test_subreddits_configurable_list(self):
